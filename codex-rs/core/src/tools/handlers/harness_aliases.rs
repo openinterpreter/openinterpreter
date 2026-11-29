@@ -574,6 +574,13 @@ struct BashArgs {
     run_in_background: bool,
     #[serde(default, rename = "dangerouslyDisableSandbox")]
     dangerously_disable_sandbox: bool,
+    // Qwen's `run_shell_command` sends both of these. They are not
+    // interchangeable with `run_in_background`: the plain-bash alias has no
+    // task store to report a background session with.
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    is_background: bool,
 }
 
 async fn handle_bash(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
@@ -667,18 +674,30 @@ async fn handle_bash(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, 
     )))
 }
 
+fn plain_bash_payload(args: &BashArgs) -> Result<serde_json::Value, FunctionCallError> {
+    if args.is_background {
+        return Err(FunctionCallError::RespondToModel(
+            "run_shell_command does not support is_background; run the command in the foreground instead".to_string(),
+        ));
+    }
+    let mut translated = json!({
+        "cmd": harness_fs::normalize_model_path_text(&args.command),
+        "yield_time_ms": args.timeout.unwrap_or(10_000).min(30_000),
+    });
+    if let Some(directory) = args.directory.as_deref().filter(|value| !value.is_empty()) {
+        translated["workdir"] = json!(harness_fs::normalize_model_path_text(directory));
+    }
+    Ok(translated)
+}
+
 async fn handle_plain_bash(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let arguments = function_arguments(&invocation.payload)?;
     let args: BashArgs = parse_arguments(arguments)?;
-    let command = harness_fs::normalize_model_path_text(&args.command);
+    let translated = plain_bash_payload(&args)?;
     let payload = ToolPayload::Function {
-        arguments: json!({
-            "cmd": command,
-            "yield_time_ms": args.timeout.unwrap_or(10_000).min(30_000),
-        })
-        .to_string(),
+        arguments: translated.to_string(),
     };
     let payload_for_result = payload.clone();
     let result = execute_harness_command(&invocation, payload, &payload_for_result).await?;
@@ -4526,6 +4545,65 @@ mod tests {
         let payload = invocation.payload.clone();
         let output = handler.handle(invocation).await?;
         Ok(output.to_response_item(&call_id, &payload))
+    }
+
+    #[test]
+    fn qwen_plain_bash_payload_honours_directory() {
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "pwd",
+            "directory": "/work/app/nested",
+        }))
+        .expect("parse qwen bash args");
+
+        let payload = plain_bash_payload(&args).expect("payload with directory");
+        assert_eq!(payload["cmd"], "pwd");
+        assert_eq!(payload["workdir"], "/work/app/nested");
+    }
+
+    #[test]
+    fn qwen_plain_bash_payload_omits_empty_directory() {
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "pwd",
+            "directory": "",
+        }))
+        .expect("parse qwen bash args");
+
+        let payload = plain_bash_payload(&args).expect("payload without directory");
+        assert!(payload.get("workdir").is_none());
+    }
+
+    #[test]
+    fn qwen_plain_bash_payload_rejects_is_background() {
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "pwd",
+            "is_background": true,
+        }))
+        .expect("parse qwen bash args");
+
+        let err = plain_bash_payload(&args).expect_err("background is unsupported");
+        assert!(
+            matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("is_background")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qwen_run_shell_command_rejects_is_background() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+
+        let err = handle_text(
+            &workspace,
+            HarnessAliasHandler::QwenRunShellCommand,
+            "run_shell_command",
+            json!({ "command": "pwd", "is_background": true }),
+        )
+        .await
+        .expect_err("background execution is not supported by this alias");
+
+        assert!(
+            matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("is_background")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[tokio::test]
