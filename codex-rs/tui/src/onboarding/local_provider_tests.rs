@@ -74,6 +74,39 @@ fn validate_rejects_credential_bearing_url() {
 }
 
 #[test]
+fn validate_rejects_query_and_fragment_on_http_urls() {
+    for base_url in [
+        "http://localhost:11434/v1?api_key=secret",
+        "https://endpoint.example/v1#token",
+        "http://localhost:11434/v1?a=b#c",
+    ] {
+        let state = fill_form(base_url, "", "llama3.2");
+        let message = state
+            .validate()
+            .expect_err("a query or fragment must be rejected");
+        assert!(
+            message.contains("query string or fragment"),
+            "unexpected error: {message}"
+        );
+    }
+}
+
+#[test]
+fn validate_errors_do_not_echo_the_submitted_url() {
+    for base_url in [
+        "not a url with secret-value",
+        "ftp://user:pass@endpoint.example/v1",
+    ] {
+        let state = fill_form(base_url, "", "llama3.2");
+        let message = state.validate().expect_err("base URL must be rejected");
+        assert!(
+            !message.contains("secret-value") && !message.contains("user:pass"),
+            "validation errors must not echo the submitted value: {message}"
+        );
+    }
+}
+
+#[test]
 fn validate_rejects_invalid_env_key_names() {
     for env_key in ["9BAD", "MY KEY", "MY-KEY", "PATH/TO", "KEY=VALUE"] {
         let state = fill_form("http://localhost:11434/v1", env_key, "llama3.2");

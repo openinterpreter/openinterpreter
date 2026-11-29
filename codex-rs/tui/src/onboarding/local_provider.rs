@@ -152,12 +152,26 @@ impl LocalProviderState {
                             .to_string(),
                     );
                 }
+                // A token rides just as easily in a query or a fragment as in
+                // userinfo, and the endpoint is persisted verbatim, so reject
+                // both instead of writing the secret into config.toml.
+                if url.query().is_some() || url.fragment().is_some() {
+                    return Err(
+                        "Base URL must not carry a query string or fragment; use the env var field instead"
+                            .to_string(),
+                    );
+                }
             }
             Ok(_) => {
-                return Err(format!("Base URL '{base_url}' is not an http(s) endpoint"));
+                return Err(
+                    "Base URL must be an http(s) endpoint (e.g. http://localhost:11434/v1)"
+                        .to_string(),
+                );
             }
             Err(err) => {
-                return Err(format!("Malformed base URL '{base_url}': {err}"));
+                // Never echo the submitted value: a URL that failed to parse can
+                // still hold a secret, and this message is rendered in the UI.
+                return Err(format!("Malformed base URL: {err}"));
             }
         }
         let model = self.values[2].trim();
