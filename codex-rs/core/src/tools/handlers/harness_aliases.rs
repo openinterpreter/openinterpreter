@@ -139,6 +139,13 @@ pub enum HarnessAliasHandler {
     DeepSeekWriteFile,
     OpenCodeTask,
     OpenCodeTodoWrite,
+    QwenShell,
+    QwenCreateFile,
+    QwenGrepSearch,
+    QwenReadFile,
+    QwenRunShellCommand,
+    QwenTodoWrite,
+    QwenWriteFile,
     ZCodeTodoRead,
     ZCodeTodoWrite,
     ZCodeEnterPlanMode,
@@ -186,6 +193,13 @@ impl ToolExecutor<ToolInvocation> for HarnessAliasHandler {
             Self::DeepSeekWriteFile => "write_file",
             Self::OpenCodeTask => "task",
             Self::OpenCodeTodoWrite => "todowrite",
+            Self::QwenShell => "shell",
+            Self::QwenCreateFile => "create_file",
+            Self::QwenGrepSearch => "grep_search",
+            Self::QwenReadFile => "read_file",
+            Self::QwenRunShellCommand => "run_shell_command",
+            Self::QwenTodoWrite => "todo_write",
+            Self::QwenWriteFile => "write_file",
             Self::ZCodeTodoRead => "TodoRead",
             Self::ZCodeTodoWrite => "TodoWrite",
             Self::ZCodeEnterPlanMode => "EnterPlanMode",
@@ -200,7 +214,14 @@ impl ToolExecutor<ToolInvocation> for HarnessAliasHandler {
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
-        !matches!(self, Self::Edit | Self::Write | Self::AskUserQuestion)
+        !matches!(
+            self,
+            Self::Edit
+                | Self::Write
+                | Self::AskUserQuestion
+                | Self::QwenCreateFile
+                | Self::QwenWriteFile
+        )
     }
 
     fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
@@ -250,6 +271,11 @@ impl HarnessAliasHandler {
             Self::DeepSeekWriteFile => handle_deepseek_write_file(invocation).await,
             Self::OpenCodeTask => handle_opencode_task(invocation).await,
             Self::OpenCodeTodoWrite => handle_opencode_todowrite(invocation).await,
+            Self::QwenShell | Self::QwenRunShellCommand => handle_plain_bash(invocation).await,
+            Self::QwenCreateFile | Self::QwenWriteFile => handle_write(invocation).await,
+            Self::QwenGrepSearch => handle_grep(invocation).await,
+            Self::QwenReadFile => handle_read(invocation).await,
+            Self::QwenTodoWrite => handle_opencode_todowrite(invocation).await,
             Self::ZCodeTodoRead => handle_zcode_todo_read(invocation).await,
             Self::ZCodeTodoWrite => handle_zcode_todo_write(invocation).await,
             Self::ZCodeEnterPlanMode => handle_zcode_enter_plan_mode(invocation).await,

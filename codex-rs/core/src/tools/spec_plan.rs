@@ -1121,6 +1121,19 @@ fn add_harness_alias_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
         registry.add_with_exposure(HarnessAliasHandler::OpenCodeTask, hidden);
         registry.add_with_exposure(HarnessAliasHandler::OpenCodeTodoWrite, hidden);
     }
+    if matches!(harness, Harness::QwenCode) {
+        for handler in [
+            HarnessAliasHandler::QwenShell,
+            HarnessAliasHandler::QwenCreateFile,
+            HarnessAliasHandler::QwenGrepSearch,
+            HarnessAliasHandler::QwenReadFile,
+            HarnessAliasHandler::QwenRunShellCommand,
+            HarnessAliasHandler::QwenTodoWrite,
+            HarnessAliasHandler::QwenWriteFile,
+        ] {
+            registry.add_with_exposure(handler, hidden);
+        }
+    }
     if matches!(harness, Harness::ZCode) {
         registry.add_with_exposure(HarnessAliasHandler::Agent, hidden);
         registry.add_with_exposure(HarnessAliasHandler::ZCodeTodoRead, hidden);

@@ -282,6 +282,27 @@ async fn kimi_code_registers_an_executor_for_every_emulated_tool() {
     probe.assert_registered_contains(&tool_names);
 }
 
+#[tokio::test]
+async fn qwen_code_registers_an_executor_for_every_emulated_tool() {
+    let probe = probe(|turn| {
+        update_config(turn, |config| {
+            config.harness = Some("qwen-code".to_string());
+        });
+    })
+    .await;
+    probe.assert_registered_contains(&[
+        "shell",
+        "create_file",
+        "read_file",
+        "write_file",
+        "edit",
+        "glob",
+        "grep_search",
+        "run_shell_command",
+        "todo_write",
+    ]);
+}
+
 fn set_feature(turn: &mut TurnContext, feature: Feature, enabled: bool) {
     let mut config = (*turn.config).clone();
     if enabled {
