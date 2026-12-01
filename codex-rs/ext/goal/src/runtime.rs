@@ -1,9 +1,12 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use chrono::Utc;
 use codex_core::StartIfIdleSubmission;
 use codex_core::ThreadManager;
 use codex_core::TurnInput;
@@ -50,6 +53,8 @@ pub(crate) enum ActiveGoalStopReason {
     EmptyResponse,
 }
 
+const MAX_OVERLOAD_RETRIES: i64 = 5;
+
 struct GoalRuntimeInner {
     thread_id: ThreadId,
     state_dbs: Arc<codex_state::StateRuntime>,
@@ -63,6 +68,7 @@ struct GoalRuntimeInner {
     tools_available_for_thread: bool,
     tools_visible_for_thread: bool,
     goal_state_lock: Semaphore,
+    overload_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 pub(crate) struct AccountedGoalProgress {
@@ -117,12 +123,204 @@ impl GoalRuntimeHandle {
                 tools_available_for_thread: config.tools_available_for_thread,
                 tools_visible_for_thread: config.tools_visible_for_thread,
                 goal_state_lock: Semaphore::new(/*permits*/ 1),
+                overload_timer: Mutex::new(None),
             }),
         }
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.inner.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.cancel_overload_timer();
+        }
+    }
+
+    fn cancel_overload_timer(&self) {
+        if let Some(timer) = self
+            .inner
+            .overload_timer
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+        {
+            timer.abort();
+        }
+    }
+
+    pub(crate) fn stop_overload_timer(&self) {
+        self.cancel_overload_timer();
+    }
+
+    fn arm_overload_timer(&self, retry: &codex_state::GoalOverloadRetry) {
+        self.cancel_overload_timer();
+        let delay = (retry.due_at - Utc::now())
+            .to_std()
+            .unwrap_or(Duration::ZERO);
+        let weak = Arc::downgrade(&self.inner);
+        let expected = retry.clone();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(inner) = weak.upgrade() else { return };
+            let runtime = GoalRuntimeHandle { inner };
+            let current = runtime
+                .inner
+                .state_dbs
+                .thread_goals()
+                .get_thread_goal_overload_retry(runtime.thread_id())
+                .await;
+            if matches!(current, Ok(Some(retry)) if retry == expected) {
+                if let Err(err) = runtime.continue_if_idle().await {
+                    tracing::warn!(thread_id = %runtime.thread_id(), %err, "overload retry was not admitted");
+                }
+            }
+        });
+        *self
+            .inner
+            .overload_timer
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(timer);
+    }
+
+    /// Error callback owns the old turn; persist first, then let the existing
+    /// idle admission submit a fresh Goal continuation (never the old turn).
+    pub(crate) async fn schedule_overload_retry_for_turn(
+        &self,
+        turn_id: &str,
+    ) -> Result<bool, String> {
+        if !self.tools_available() {
+            return Ok(false);
+        }
+        let _permit = self.goal_state_permit().await?;
+        let Some((expected_goal_id, expected_mission, expected_lifecycle)) =
+            self.inner.accounting_state.overload_retry_goal(turn_id)
+        else {
+            return Ok(false);
+        };
+        self.account_active_goal_progress(
+            turn_id,
+            &format!("{turn_id}:overload-progress"),
+            codex_state::GoalAccountingMode::ActiveOnly,
+            BudgetLimitedGoalDisposition::ClearActive,
+        )
+        .await?;
+        let store = self.inner.state_dbs.thread_goals();
+        let Some(goal) = store
+            .get_thread_goal(self.thread_id())
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        if goal.status != codex_state::ThreadGoalStatus::Active || goal.goal_id != expected_goal_id
+        {
+            return Ok(false);
+        }
+        if goal.mission_revision != expected_mission
+            || goal.lifecycle_revision != expected_lifecycle
+        {
+            // A newer Goal version superseded this failed turn. Do not block
+            // the newer version, and do not admit a retry for its old prompt.
+            return Ok(true);
+        }
+        let previous = store
+            .get_thread_goal_overload_retry(self.thread_id())
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(previous) = previous.as_ref()
+            && previous.failed_turn_id == turn_id
+        {
+            self.arm_overload_timer(previous);
+            return Ok(true);
+        }
+        let attempt = previous.as_ref().map_or(1, |old| old.attempt_count + 1);
+        if attempt > MAX_OVERLOAD_RETRIES {
+            return Ok(false);
+        }
+        let delay_seconds = 2_i64.pow(attempt as u32).min(32);
+        let retry = codex_state::GoalOverloadRetry {
+            thread_id: self.thread_id(),
+            goal_id: goal.goal_id,
+            mission_revision: goal.mission_revision,
+            lifecycle_revision: goal.lifecycle_revision,
+            failed_turn_id: turn_id.to_owned(),
+            attempt_count: attempt,
+            due_at: Utc::now() + chrono::Duration::seconds(delay_seconds),
+        };
+        if !store
+            .schedule_thread_goal_overload_retry(&retry, previous.as_ref())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(current) = store
+                .get_thread_goal_overload_retry(self.thread_id())
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                // Another exact-version writer won; use the durable winner.
+                self.arm_overload_timer(&current);
+                return Ok(true);
+            }
+            let current_goal = store
+                .get_thread_goal(self.thread_id())
+                .await
+                .map_err(|e| e.to_string())?;
+            if current_goal.as_ref().is_some_and(|current| {
+                current.goal_id != expected_goal_id
+                    || current.mission_revision != expected_mission
+                    || current.lifecycle_revision != expected_lifecycle
+                    || current.status != codex_state::ThreadGoalStatus::Active
+            }) {
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        // Read back the millisecond-normalized persisted snapshot for timer CAS.
+        if let Some(persisted) = store
+            .get_thread_goal_overload_retry(self.thread_id())
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            self.arm_overload_timer(&persisted);
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn clear_overload_retry_after_success(
+        &self,
+        turn_id: &str,
+    ) -> Result<(), String> {
+        let store = self.inner.state_dbs.thread_goals();
+        if let Some(retry) = store
+            .get_thread_goal_overload_retry(self.thread_id())
+            .await
+            .map_err(|e| e.to_string())?
+            && retry.failed_turn_id != turn_id
+        {
+            store
+                .clear_thread_goal_overload_retry(&retry)
+                .await
+                .map_err(|e| e.to_string())?;
+            self.cancel_overload_timer();
+        }
+        Ok(())
+    }
+
+    /// A host abort is not another overload. Disarm the old failed-turn timer
+    /// so a cancellation cannot be mistaken for an authorized retry attempt.
+    pub(crate) async fn disarm_overload_retry_after_abort(&self) -> Result<(), String> {
+        let store = self.inner.state_dbs.thread_goals();
+        if let Some(retry) = store
+            .get_thread_goal_overload_retry(self.thread_id())
+            .await
+            .map_err(|err| err.to_string())?
+        {
+            store
+                .clear_thread_goal_overload_retry(&retry)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        self.cancel_overload_timer();
+        Ok(())
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -440,6 +638,16 @@ impl GoalRuntimeHandle {
                     .accounting_state
                     .mark_idle_goal_active(goal.goal_id);
                 self.inner.metrics.record_resumed();
+                if let Some(retry) = self
+                    .inner
+                    .state_dbs
+                    .thread_goals()
+                    .get_thread_goal_overload_retry(self.thread_id())
+                    .await
+                    .map_err(|err| err.to_string())?
+                {
+                    self.arm_overload_timer(&retry);
+                }
             }
             Some(_) | None => self.inner.accounting_state.clear_active_goal(),
         }
@@ -454,6 +662,18 @@ impl GoalRuntimeHandle {
         // Hold this through the read/start window so external set/clear cannot
         // change the goal after we read it but before the continuation launches.
         let _goal_state_permit = self.goal_state_permit().await?;
+
+        if let Some(retry) = self
+            .inner
+            .state_dbs
+            .thread_goals()
+            .get_thread_goal_overload_retry(self.thread_id())
+            .await
+            .map_err(|err| err.to_string())?
+            && retry.due_at > Utc::now()
+        {
+            return Ok(());
+        }
 
         if self
             .inner

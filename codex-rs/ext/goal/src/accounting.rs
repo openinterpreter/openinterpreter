@@ -41,6 +41,8 @@ struct GoalTurnAccounting {
     current_token_usage: TokenUsage,
     last_accounted_token_usage: TokenUsage,
     active_goal_id: Option<String>,
+    overload_goal_version: Option<(i64, i64)>,
+    tool_attempted: bool,
     account_tokens: bool,
     failed_execution: bool,
     successful_tool: bool,
@@ -106,6 +108,34 @@ impl GoalAccountingState {
         self.inner().current_turn_id.clone()
     }
 
+    /// Never retry a failed Goal turn after a tool might have caused side effects.
+    pub(crate) fn overload_retry_goal(&self, turn_id: &str) -> Option<(String, i64, i64)> {
+        let inner = self.inner();
+        let turn = inner.turns.get(turn_id)?;
+        if turn.tool_attempted {
+            return None;
+        }
+        let goal_id = turn.active_goal_id.clone()?;
+        let (mission, lifecycle) = turn.overload_goal_version?;
+        Some((goal_id, mission, lifecycle))
+    }
+
+    /// Bind a failed turn's retry to the exact Goal version admitted for it.
+    pub(crate) fn mark_overload_goal_version(
+        &self,
+        turn_id: &str,
+        goal_id: &str,
+        mission_revision: i64,
+        lifecycle_revision: i64,
+    ) {
+        let mut inner = self.inner();
+        if let Some(turn) = inner.turns.get_mut(turn_id)
+            && turn.active_goal_id.as_deref() == Some(goal_id)
+        {
+            turn.overload_goal_version = Some((mission_revision, lifecycle_revision));
+        }
+    }
+
     pub(crate) fn record_tool_outcome(
         &self,
         turn_id: &str,
@@ -117,6 +147,7 @@ impl GoalAccountingState {
         let Some(turn) = inner.turns.get_mut(turn_id) else {
             return;
         };
+        turn.tool_attempted = true;
         turn.has_activity = true;
         if turn.active_goal_id.is_none() {
             return;
@@ -137,6 +168,12 @@ impl GoalAccountingState {
             | ToolCallOutcome::Failed { .. }
             | ToolCallOutcome::Blocked
             | ToolCallOutcome::Aborted => {}
+        }
+    }
+
+    pub(crate) fn record_tool_start(&self, turn_id: &str) {
+        if let Some(turn) = self.inner().turns.get_mut(turn_id) {
+            turn.tool_attempted = true;
         }
     }
 
@@ -165,6 +202,15 @@ impl GoalAccountingState {
         let Some(turn) = inner.turns.get_mut(turn_id) else {
             return;
         };
+        turn.tool_attempted |= matches!(
+            item,
+            TurnItem::FunctionCallOutput(_)
+                | TurnItem::CommandExecution(_)
+                | TurnItem::DynamicToolCall(_)
+                | TurnItem::CollabAgentToolCall(_)
+                | TurnItem::FileChange(_)
+                | TurnItem::McpToolCall(_)
+        );
         match item {
             TurnItem::AgentMessage(message) => {
                 let has_text = message.content.iter().any(|content| match content {
@@ -291,6 +337,7 @@ impl GoalAccountingState {
         }
         if let Some(turn) = inner.turns.get_mut(turn_id) {
             turn.active_goal_id = Some(goal_id.clone());
+            turn.overload_goal_version = None;
             if inner.current_turn_id.as_deref() == Some(turn_id) {
                 if inner.wall_clock.active_goal_id.as_deref() != Some(goal_id.as_str()) {
                     inner.consecutive_empty_turns = 0;
@@ -319,6 +366,7 @@ impl GoalAccountingState {
             turn.successful_tool = false;
         }
         turn.active_goal_id = Some(goal_id.clone());
+        turn.overload_goal_version = None;
         if goal_changed {
             turn.reset_baseline_to_current();
             inner.automatic_goal_turn_id = None;
@@ -349,6 +397,7 @@ impl GoalAccountingState {
         let turn_id = inner.current_turn_id.clone()?;
         if let Some(turn) = inner.turns.get_mut(turn_id.as_str()) {
             turn.active_goal_id = None;
+            turn.overload_goal_version = None;
         }
         inner.wall_clock.clear_active_goal();
         inner.budget_limit_reported_goal_id = None;
@@ -365,6 +414,7 @@ impl GoalAccountingState {
             && let Some(turn) = inner.turns.get_mut(turn_id.as_str())
         {
             turn.active_goal_id = None;
+            turn.overload_goal_version = None;
         }
         inner.wall_clock.clear_active_goal();
         inner.budget_limit_reported_goal_id = None;
@@ -564,6 +614,8 @@ impl GoalTurnAccounting {
             last_accounted_token_usage: current_token_usage.clone(),
             current_token_usage,
             active_goal_id: None,
+            overload_goal_version: None,
+            tool_attempted: false,
             account_tokens,
             failed_execution: false,
             successful_tool: false,
