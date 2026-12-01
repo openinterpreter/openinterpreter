@@ -1947,6 +1947,11 @@ async fn handle_edit(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, 
     let replacements = edit_replacements(&args)?;
     let mut spans = Vec::new();
     for replacement in &replacements {
+        if replacement.old_text.is_empty() && !text.is_empty() {
+            return Err(FunctionCallError::RespondToModel(
+                "Edit failed: old_string is empty; provide the text to replace".to_string(),
+            ));
+        }
         let matches = text
             .match_indices(&replacement.old_text)
             .map(|(start, old)| (start, start + old.len(), replacement.new_text.as_str()))
@@ -4753,6 +4758,64 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).expect("read untouched file"),
             "one two three\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_empty_old_string_on_non_empty_file() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let path = workspace.path().join("notes.txt");
+        std::fs::write(&path, "abc\n").expect("seed file");
+        let invocation = invocation(
+            &workspace,
+            "Edit",
+            json!({
+                "file_path": "notes.txt",
+                "old_string": "",
+                "new_string": "X",
+                "replace_all": true
+            }),
+        )
+        .await;
+
+        let Err(err) = HarnessAliasHandler::Edit.handle(invocation).await else {
+            panic!("empty old_string should fail");
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "Edit failed: old_string is empty; provide the text to replace"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read untouched file"),
+            "abc\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_fills_empty_file_from_empty_old_string() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let path = workspace.path().join("empty.txt");
+        std::fs::write(&path, "").expect("seed file");
+        let invocation = invocation(
+            &workspace,
+            "Edit",
+            json!({
+                "file_path": "empty.txt",
+                "old_string": "",
+                "new_string": "hello\n"
+            }),
+        )
+        .await;
+
+        HarnessAliasHandler::Edit
+            .handle(invocation)
+            .await
+            .expect("edit should succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read edited file"),
+            "hello\n"
         );
     }
 
