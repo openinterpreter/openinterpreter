@@ -22,6 +22,7 @@ use codex_extension_api::ToolExecutor;
 use codex_extension_api::ToolFinishInput;
 use codex_extension_api::ToolLifecycleContributor;
 use codex_extension_api::ToolLifecycleFuture;
+use codex_extension_api::ToolStartInput;
 use codex_extension_api::TurnAbortInput;
 use codex_extension_api::TurnErrorInput;
 use codex_extension_api::TurnLifecycleContributor;
@@ -195,6 +196,7 @@ where
     fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
             if let Some(runtime) = goal_runtime_handle(input.thread_store) {
+                runtime.stop_overload_timer();
                 self.goal_service.unregister_runtime(&runtime);
             }
         })
@@ -307,7 +309,13 @@ where
                         return;
                     }
                 }
-                accounting.mark_turn_goal_active(input.turn_id, goal.goal_id);
+                accounting.mark_turn_goal_active(input.turn_id, goal.goal_id.clone());
+                accounting.mark_overload_goal_version(
+                    input.turn_id,
+                    &goal.goal_id,
+                    goal.mission_revision,
+                    goal.lifecycle_revision,
+                );
             }
         })
     }
@@ -377,6 +385,9 @@ where
                 );
                 return;
             }
+            if let Err(err) = runtime.clear_overload_retry_after_success(turn_id).await {
+                tracing::warn!("failed to clear completed goal overload retry: {err}");
+            }
             let accounting = runtime.accounting_state();
             if accounting
                 .current_active_goal_id_for_turn(turn_id)
@@ -407,6 +418,9 @@ where
 
             let turn_id = input.turn_store.level_id();
             input.thread_store.remove::<TurnStartOptions>();
+            if let Err(err) = runtime.disarm_overload_retry_after_abort().await {
+                tracing::warn!("failed to disarm goal overload retry after turn abort: {err}");
+            }
             if let Err(err) = runtime
                 .account_active_goal_progress(
                     turn_id,
@@ -430,6 +444,19 @@ where
             let Some(runtime) = goal_runtime_handle(input.thread_store) else {
                 return;
             };
+
+            if input.error == CodexErrorInfo::ServerOverloaded {
+                match runtime
+                    .schedule_overload_retry_for_turn(input.turn_id)
+                    .await
+                {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!("failed to schedule bounded goal overload retry: {err}")
+                    }
+                }
+            }
 
             let reason = match input.error {
                 CodexErrorInfo::UsageLimitExceeded => ActiveGoalStopReason::UsageLimit,
@@ -485,6 +512,14 @@ impl<C> ToolLifecycleContributor for GoalExtension<C>
 where
     C: Send + Sync + 'static,
 {
+    fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
+        Box::pin(async move {
+            if let Some(runtime) = goal_runtime_handle(input.thread_store) {
+                runtime.accounting_state().record_tool_start(input.turn_id);
+            }
+        })
+    }
+
     fn on_tool_finish<'a>(&'a self, input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
         Box::pin(async move {
             let Some(runtime) = goal_runtime_handle(input.thread_store) else {

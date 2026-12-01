@@ -2,6 +2,8 @@ use super::*;
 use crate::model::ThreadGoalRow;
 use uuid::Uuid;
 
+mod overload_retry;
+
 #[derive(Clone)]
 pub struct GoalStore {
     pool: Arc<SqlitePool>,

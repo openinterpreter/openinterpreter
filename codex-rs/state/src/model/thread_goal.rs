@@ -76,6 +76,20 @@ pub struct ThreadGoal {
     pub updated_at: DateTime<Utc>,
 }
 
+/// One bounded, durable ServerOverloaded retry for an exact active Goal and
+/// failed turn. A status or mission transition invalidates this snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalOverloadRetry {
+    pub thread_id: ThreadId,
+    pub goal_id: String,
+    pub mission_revision: i64,
+    pub lifecycle_revision: i64,
+    pub failed_turn_id: String,
+    /// Number of retries scheduled for the failed turn (1 through 5).
+    pub attempt_count: i64,
+    pub due_at: DateTime<Utc>,
+}
+
 /// Metadata for the file-backed mission document associated with the current
 /// managed Goal. The path is relative to the StateRuntime home so callers
 /// cannot redirect the runtime to an arbitrary filesystem location.

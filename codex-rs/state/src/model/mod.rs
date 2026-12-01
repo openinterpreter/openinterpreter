@@ -34,6 +34,7 @@ pub use thread_attachment::AddThreadAttachmentOutcome;
 pub use thread_attachment::RemoveThreadAttachmentOutcome;
 pub use thread_attachment::ThreadAttachment;
 pub use thread_attachment::ThreadAttachmentPage;
+pub use thread_goal::GoalOverloadRetry;
 pub use thread_goal::ThreadGoal;
 pub use thread_goal::ThreadGoalCreationReceipt;
 pub use thread_goal::ThreadGoalDocument;
