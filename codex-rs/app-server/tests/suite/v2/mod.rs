@@ -60,6 +60,7 @@ mod hooks_list;
 mod host_skills;
 mod imagegen_extension;
 mod initialize;
+mod interpreter_local;
 mod luna_reserve;
 mod marketplace_add;
 mod marketplace_remove;
