@@ -406,13 +406,9 @@ pub struct AgentCallerPolicyReadResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AgentCallerPolicyRepairValues {
-    #[ts(optional = nullable)]
     pub interpreter_cli_path: Option<String>,
-    #[ts(optional = nullable)]
     pub interpreter_cli_server_connection: Option<String>,
-    #[ts(optional = nullable)]
     pub interpreter_caller_token: Option<String>,
-    #[ts(optional = nullable)]
     pub path: Option<String>,
 }
 
