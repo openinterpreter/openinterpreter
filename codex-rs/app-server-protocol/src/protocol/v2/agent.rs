@@ -510,6 +510,18 @@ mod caller_policy_contract_tests {
         );
         assert_eq!(wire["values"]["interpreterCallerToken"], "private-token");
 
+        let sparse: AgentCallerPolicyRepairParams = serde_json::from_value(serde_json::json!({
+            "threadId": "thread-1",
+            "expectedPolicyGeneration": "sha256:old",
+            "expectedOwnerIdentity": "thread-1",
+            "values": { "path": "/private/path" }
+        }))
+        .expect("repair request accepts a sparse values object");
+        assert_eq!(sparse.values.path.as_deref(), Some("/private/path"));
+        assert!(sparse.values.interpreter_cli_path.is_none());
+        assert!(sparse.values.interpreter_cli_server_connection.is_none());
+        assert!(sparse.values.interpreter_caller_token.is_none());
+
         let response = AgentCallerPolicyRepairResponse {
             contract_version: AGENT_CALLER_POLICY_CONTRACT_VERSION,
             thread_id: "thread-1".to_string(),
