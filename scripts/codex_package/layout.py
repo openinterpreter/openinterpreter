@@ -38,6 +38,8 @@ def verify_llama_server_input(
                 raise RuntimeError("llama-server requires a little-endian 64-bit ELF executable.")
             machine = struct.unpack_from("<H", header, 18)[0]
             expected_machine = 183 if spec.target.startswith("aarch64-") else 62
+            if spec.target.endswith("linux-musl"):
+                verify_musl_elf_interpreter(binary, header, spec)
         elif spec.is_windows:
             if not header.startswith(b"MZ") or len(header) < 64:
                 raise RuntimeError("llama-server is not a Windows PE executable.")
@@ -57,6 +59,40 @@ def verify_llama_server_input(
             expected_machine = 0x0100000C if spec.target.startswith("aarch64-") else 0x01000007
         if machine != expected_machine:
             raise RuntimeError(f"llama-server CPU architecture does not match {spec.target}.")
+
+
+def verify_musl_elf_interpreter(binary, header: bytes, spec: TargetSpec) -> None:
+    """A glibc-linked ELF is not a valid Linux MUSL release input."""
+    program_offset = struct.unpack_from("<Q", header, 32)[0]
+    entry_size = struct.unpack_from("<H", header, 54)[0]
+    entry_count = struct.unpack_from("<H", header, 56)[0]
+    if not entry_count:
+        return  # A statically linked executable has no interpreter.
+    if not program_offset or entry_size < 56:
+        raise RuntimeError("llama-server has an invalid ELF program header table.")
+    for index in range(entry_count):
+        binary.seek(program_offset + index * entry_size)
+        entry = binary.read(56)
+        if len(entry) != 56:
+            raise RuntimeError("llama-server has a truncated ELF program header table.")
+        if struct.unpack_from("<I", entry)[0] != 3:  # PT_INTERP
+            continue
+        offset = struct.unpack_from("<Q", entry, 8)[0]
+        size = struct.unpack_from("<Q", entry, 32)[0]
+        if not 1 <= size <= 4096:
+            raise RuntimeError("llama-server has an invalid ELF interpreter.")
+        binary.seek(offset)
+        interpreter = binary.read(size)
+        if len(interpreter) != size or not interpreter.endswith(b"\0"):
+            raise RuntimeError("llama-server has a truncated ELF interpreter.")
+        expected = (
+            b"/lib/ld-musl-aarch64.so.1\0"
+            if spec.target.startswith("aarch64-")
+            else b"/lib/ld-musl-x86_64.so.1\0"
+        )
+        if interpreter != expected:
+            raise RuntimeError("llama-server Linux MUSL target has an incompatible interpreter.")
+        return
 
 
 def prepare_package_dir(package_dir: Path, *, force: bool) -> None:

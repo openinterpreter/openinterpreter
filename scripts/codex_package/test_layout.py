@@ -22,6 +22,25 @@ from codex_package.targets import TARGET_SPECS
 
 
 class PackageLayoutTest(unittest.TestCase):
+    def test_linux_musl_rejects_glibc_loader_even_when_cpu_and_digest_match(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama-server"
+            spec = TARGET_SPECS["x86_64-unknown-linux-musl"]
+            for interpreter, accepted in (
+                (b"/lib64/ld-linux-x86-64.so.2\0", False),
+                (b"/lib/ld-musl-aarch64.so.1\0", False),
+                (b"/lib/ld-musl-x86_64.so.1\0", True),
+            ):
+                with self.subTest(interpreter=interpreter):
+                    contents = fake_elf_with_interpreter(62, interpreter)
+                    path.write_bytes(contents)
+                    digest = hashlib.sha256(contents).hexdigest()
+                    if accepted:
+                        verify_llama_server_input(path, digest, spec)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "incompatible interpreter"):
+                            verify_llama_server_input(path, digest, spec)
+
     def test_llama_server_binary_must_match_target_cpu_and_format(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "llama-server"
@@ -299,6 +318,18 @@ def fake_elf(machine: int) -> bytes:
     header[:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<H", header, 18, machine)
     return bytes(header)
+
+
+def fake_elf_with_interpreter(machine: int, interpreter: bytes) -> bytes:
+    header = bytearray(fake_elf(machine))
+    struct.pack_into("<Q", header, 32, 64)  # e_phoff
+    struct.pack_into("<H", header, 54, 56)  # e_phentsize
+    struct.pack_into("<H", header, 56, 1)  # e_phnum
+    program_header = bytearray(56)
+    struct.pack_into("<I", program_header, 0, 3)  # PT_INTERP
+    struct.pack_into("<Q", program_header, 8, 120)  # p_offset
+    struct.pack_into("<Q", program_header, 32, len(interpreter))  # p_filesz
+    return bytes(header + program_header + interpreter)
 
 
 def fake_macho(machine: int) -> bytes:
