@@ -537,7 +537,7 @@ impl RolloutRecorder {
             )
             .await
             .map(Into::into)
-            .unwrap_or_default());
+            .ok_or_else(|| IoError::other("state database unavailable during thread listing"))?);
         }
 
         let listing_has_metadata_filters = !allowed_sources.is_empty()
