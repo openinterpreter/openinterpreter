@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "codex-llamacpp"
-version = "0.0.67"
+version = "0.0.68"
 dependencies = [
  "codex-core",
  "codex-model-provider-info",
