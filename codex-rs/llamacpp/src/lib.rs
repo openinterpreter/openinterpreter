@@ -624,32 +624,38 @@ fn model_cache_dir(model: &LocalModelSpec) -> PathBuf {
 }
 
 fn find_llama_server() -> Result<PathBuf, String> {
-    if let Some(path) = std::env::var_os("INTERPRETER_LLAMA_SERVER").map(PathBuf::from)
-        && path.exists()
-    {
-        return Ok(path);
+    if let Some(path) = std::env::var_os("INTERPRETER_LLAMA_SERVER").map(PathBuf::from) {
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "INTERPRETER_LLAMA_SERVER does not point to a file: {}",
+                path.display()
+            ))
+        };
     }
     if let Ok(current_exe) = std::env::current_exe()
         && let Some(dir) = current_exe.parent()
     {
-        let resource_dir = dir.join("..").join("codex-resources").join("llama.cpp");
-        for candidate in llama_server_names()
-            .iter()
-            .flat_map(|name| [dir.join(name), resource_dir.join(name)])
-            .filter(|path| path.exists())
-        {
+        let candidate = bundled_llama_server_path(dir);
+        if candidate.is_file() {
             return Ok(candidate);
         }
     }
     Err("bundled llama-server binary was not found".to_string())
 }
 
-fn llama_server_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["llama-server.exe"]
+fn bundled_llama_server_path(exe_dir: &std::path::Path) -> PathBuf {
+    let name = if cfg!(windows) {
+        "llama-server.exe"
     } else {
-        &["llama-server", "llama-server-metal"]
-    }
+        "llama-server"
+    };
+    exe_dir
+        .join("..")
+        .join("codex-resources")
+        .join("llama.cpp")
+        .join(name)
 }
 
 fn spawn_llama_server(
@@ -703,6 +709,28 @@ fn llama_server_command(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bundled_server_uses_only_the_packaged_resource_path() {
+        let exe_dir = std::path::Path::new("package").join("bin");
+        let expected_name = if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        };
+        assert_eq!(
+            bundled_llama_server_path(&exe_dir),
+            exe_dir
+                .join("..")
+                .join("codex-resources")
+                .join("llama.cpp")
+                .join(expected_name)
+        );
+        assert_ne!(
+            bundled_llama_server_path(&exe_dir),
+            exe_dir.join(expected_name)
+        );
+    }
 
     #[test]
     fn model_download_never_writes_more_than_pinned_size() {
