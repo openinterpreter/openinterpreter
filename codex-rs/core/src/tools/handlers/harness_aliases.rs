@@ -674,7 +674,10 @@ async fn handle_bash(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, 
     )))
 }
 
-fn plain_bash_payload(args: &BashArgs) -> Result<serde_json::Value, FunctionCallError> {
+fn plain_bash_payload(
+    invocation: &ToolInvocation,
+    args: &BashArgs,
+) -> Result<serde_json::Value, FunctionCallError> {
     if args.is_background {
         return Err(FunctionCallError::RespondToModel(
             "run_shell_command does not support is_background; run the command in the foreground instead".to_string(),
@@ -685,7 +688,12 @@ fn plain_bash_payload(args: &BashArgs) -> Result<serde_json::Value, FunctionCall
         "yield_time_ms": args.timeout.unwrap_or(10_000).min(30_000),
     });
     if let Some(directory) = args.directory.as_deref().filter(|value| !value.is_empty()) {
-        translated["workdir"] = json!(harness_fs::normalize_model_path_text(directory));
+        // A model-supplied working directory is a filesystem access like any
+        // other; keep it inside the workspace policy instead of handing an
+        // arbitrary path to the harness sandbox.
+        let directory =
+            harness_fs::checked_read_path(invocation, directory, "run_shell_command")?;
+        translated["workdir"] = json!(directory.to_string_lossy());
     }
     Ok(translated)
 }
@@ -695,7 +703,7 @@ async fn handle_plain_bash(
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let arguments = function_arguments(&invocation.payload)?;
     let args: BashArgs = parse_arguments(arguments)?;
-    let translated = plain_bash_payload(&args)?;
+    let translated = plain_bash_payload(&invocation, &args)?;
     let payload = ToolPayload::Function {
         arguments: translated.to_string(),
     };
@@ -4547,42 +4555,92 @@ mod tests {
         Ok(output.to_response_item(&call_id, &payload))
     }
 
-    #[test]
-    fn qwen_plain_bash_payload_honours_directory() {
+    #[tokio::test]
+    async fn qwen_plain_bash_payload_honours_directory() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let invocation = invocation_with_harness(
+            &workspace,
+            "run_shell_command",
+            json!({}),
+            /*harness*/ Some("qwen-code"),
+        )
+        .await;
         let args: BashArgs = serde_json::from_value(json!({
             "command": "pwd",
-            "directory": "/work/app/nested",
+            "directory": "nested",
         }))
         .expect("parse qwen bash args");
 
-        let payload = plain_bash_payload(&args).expect("payload with directory");
+        let payload = plain_bash_payload(&invocation, &args).expect("payload with directory");
         assert_eq!(payload["cmd"], "pwd");
-        assert_eq!(payload["workdir"], "/work/app/nested");
+        let workdir = payload["workdir"]
+            .as_str()
+            .expect("workdir should be a string");
+        assert!(
+            workdir.ends_with("nested"),
+            "workdir should resolve under the workspace: {workdir}"
+        );
     }
 
-    #[test]
-    fn qwen_plain_bash_payload_omits_empty_directory() {
+    #[tokio::test]
+    async fn qwen_plain_bash_payload_omits_empty_directory() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let invocation = invocation_with_harness(
+            &workspace,
+            "run_shell_command",
+            json!({}),
+            /*harness*/ Some("qwen-code"),
+        )
+        .await;
         let args: BashArgs = serde_json::from_value(json!({
             "command": "pwd",
             "directory": "",
         }))
         .expect("parse qwen bash args");
 
-        let payload = plain_bash_payload(&args).expect("payload without directory");
+        let payload = plain_bash_payload(&invocation, &args).expect("payload without directory");
         assert!(payload.get("workdir").is_none());
     }
 
-    #[test]
-    fn qwen_plain_bash_payload_rejects_is_background() {
+    #[tokio::test]
+    async fn qwen_plain_bash_payload_rejects_is_background() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let invocation = invocation_with_harness(
+            &workspace,
+            "run_shell_command",
+            json!({}),
+            /*harness*/ Some("qwen-code"),
+        )
+        .await;
         let args: BashArgs = serde_json::from_value(json!({
             "command": "pwd",
             "is_background": true,
         }))
         .expect("parse qwen bash args");
 
-        let err = plain_bash_payload(&args).expect_err("background is unsupported");
+        let err = plain_bash_payload(&invocation, &args).expect_err("background is unsupported");
         assert!(
             matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("is_background")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qwen_run_shell_command_denies_directory_outside_workspace_policy() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let outside = tempfile::tempdir().expect("outside temp dir");
+
+        let err = handle_text(
+            &workspace,
+            HarnessAliasHandler::QwenRunShellCommand,
+            "run_shell_command",
+            json!({ "command": "pwd", "directory": outside.path() }),
+        )
+        .await
+        .expect_err("a directory outside the workspace policy should fail");
+
+        assert!(
+            matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("sandbox policy denied read access")),
             "unexpected error: {err:?}"
         );
     }
