@@ -2261,6 +2261,10 @@ mod tests {
                                 | "CollabCloseEndEvent"
                                 | "CollabResumeBeginEvent"
                                 | "CollabResumeEndEvent"
+                                // This is a nested request payload, not a response. Its
+                                // sparse nullable keys are wire-valid because Rust Option
+                                // deserialization defaults omitted keys to None.
+                                | "AgentCallerPolicyRepairValues"
                         )
                 });
 

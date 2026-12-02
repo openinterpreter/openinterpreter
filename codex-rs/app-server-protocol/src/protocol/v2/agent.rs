@@ -406,9 +406,13 @@ pub struct AgentCallerPolicyReadResponse {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AgentCallerPolicyRepairValues {
+    #[ts(optional = nullable)]
     pub interpreter_cli_path: Option<String>,
+    #[ts(optional = nullable)]
     pub interpreter_cli_server_connection: Option<String>,
+    #[ts(optional = nullable)]
     pub interpreter_caller_token: Option<String>,
+    #[ts(optional = nullable)]
     pub path: Option<String>,
 }
 
@@ -505,6 +509,18 @@ mod caller_policy_contract_tests {
             "private-connection"
         );
         assert_eq!(wire["values"]["interpreterCallerToken"], "private-token");
+
+        let sparse: AgentCallerPolicyRepairParams = serde_json::from_value(serde_json::json!({
+            "threadId": "thread-1",
+            "expectedPolicyGeneration": "sha256:old",
+            "expectedOwnerIdentity": "thread-1",
+            "values": { "path": "/private/path" }
+        }))
+        .expect("repair request accepts a sparse values object");
+        assert_eq!(sparse.values.path.as_deref(), Some("/private/path"));
+        assert!(sparse.values.interpreter_cli_path.is_none());
+        assert!(sparse.values.interpreter_cli_server_connection.is_none());
+        assert!(sparse.values.interpreter_caller_token.is_none());
 
         let response = AgentCallerPolicyRepairResponse {
             contract_version: AGENT_CALLER_POLICY_CONTRACT_VERSION,
