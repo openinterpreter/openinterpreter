@@ -432,11 +432,14 @@ async fn ensure_model_downloaded(
         .await
         .map_err(|err| format!("failed to create local model file: {err}"))?;
     let mut response = response;
+    let mut downloaded = 0_u64;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|err| format!("failed while downloading local model: {err}"))?
     {
+        downloaded = checked_download_size(downloaded, chunk.len(), model.expected_bytes)
+            .map_err(|err| format!("{err}; partial file retained at {}", partial_path.display()))?;
         file.write_all(&chunk)
             .await
             .map_err(|err| format!("failed to write local model file: {err}"))?;
@@ -463,6 +466,18 @@ async fn ensure_model_downloaded(
         .await
         .map_err(|err| format!("failed to install local model file: {err}"))?;
     Ok(path)
+}
+
+fn checked_download_size(current: u64, chunk_len: usize, expected: u64) -> Result<u64, String> {
+    let next = current
+        .checked_add(chunk_len as u64)
+        .ok_or_else(|| "GGUF download byte count overflowed".to_string())?;
+    if next > expected {
+        return Err(format!(
+            "GGUF download exceeded the pinned {expected} bytes"
+        ));
+    }
+    Ok(next)
 }
 
 fn validate_gguf_header(path: &PathBuf) -> Result<(), String> {
@@ -688,6 +703,22 @@ fn llama_server_command(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_download_never_writes_more_than_pinned_size() {
+        assert_eq!(checked_download_size(0, 4, 8).unwrap(), 4);
+        assert_eq!(checked_download_size(4, 4, 8).unwrap(), 8);
+        assert!(
+            checked_download_size(8, 1, 8)
+                .unwrap_err()
+                .contains("pinned 8 bytes")
+        );
+        assert!(
+            checked_download_size(u64::MAX, 1, u64::MAX)
+                .unwrap_err()
+                .contains("overflowed")
+        );
+    }
 
     #[cfg(unix)]
     #[test]
