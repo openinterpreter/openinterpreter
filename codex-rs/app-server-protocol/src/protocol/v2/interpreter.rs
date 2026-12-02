@@ -74,9 +74,9 @@ pub struct InterpreterModelListParams {
 pub struct InterpreterModelListResponse {
     pub data: Vec<Model>,
     /// Local GGUF availability is inspected through the same model catalog response.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub local_downloads: Vec<InterpreterLocalModelDownload>,
+    pub local_downloads: Option<Vec<InterpreterLocalModelDownload>>,
 }
 
 /// Explicit, user-initiated acquisition in the existing app-server protocol.
@@ -212,15 +212,27 @@ mod tests {
     fn local_availability_uses_existing_catalog_response() {
         let response: InterpreterModelListResponse =
             serde_json::from_value(serde_json::json!({"data": []})).unwrap();
-        assert!(response.local_downloads.is_empty());
+        assert!(response.local_downloads.is_none());
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({"data": []})
+        );
         let availability = InterpreterLocalModelDownload {
             model: "example".to_string(),
             size_label: "1 GB".to_string(),
             downloaded: false,
         };
         assert_eq!(
-            serde_json::to_value(availability).unwrap(),
+            serde_json::to_value(&availability).unwrap(),
             serde_json::json!({"model": "example", "sizeLabel": "1 GB", "downloaded": false})
+        );
+        let local_response = InterpreterModelListResponse {
+            data: Vec::new(),
+            local_downloads: Some(vec![availability]),
+        };
+        assert_eq!(
+            serde_json::to_value(local_response).unwrap()["localDownloads"][0]["model"],
+            "example"
         );
     }
 

@@ -244,7 +244,7 @@ impl CatalogRequestProcessor {
         Ok(Some(
             InterpreterModelListResponse {
                 data: response.data,
-                local_downloads,
+                local_downloads: inspect_local.then_some(local_downloads),
             }
             .into(),
         ))

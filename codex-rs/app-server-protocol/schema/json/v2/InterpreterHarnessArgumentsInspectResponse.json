@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "arguments": {
+      "description": "Effective, read-only values from core; not a parallel settings store."
+    },
+    "harness": {
+      "type": "string"
+    },
+    "model": {
+      "type": "string"
+    },
+    "providerId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "arguments",
+    "harness",
+    "model",
+    "providerId"
+  ],
+  "title": "InterpreterHarnessArgumentsInspectResponse",
+  "type": "object"
+}
