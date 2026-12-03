@@ -535,7 +535,7 @@ ON CONFLICT(child_thread_id) DO NOTHING
         let mut parent_thread_ids = std::collections::HashMap::new();
         for row in rows {
             let item = ThreadRow::try_from_row(&row).and_then(ThreadMetadata::try_from)?;
-            if relation_filter.is_some()
+            if (relation_filter.is_some() || include_empty_preview)
                 && let Some(parent_thread_id) =
                     row.try_get::<Option<String>, _>("parent_thread_id")?
             {
@@ -549,7 +549,11 @@ ON CONFLICT(child_thread_id) DO NOTHING
                 parent_thread_ids.remove(&overflow_item.id);
             }
             items.last().and_then(|item| {
-                anchor_from_item(item, filters.sort_key, relation_filter.is_some())
+                anchor_from_item(
+                    item,
+                    filters.sort_key,
+                    relation_filter.is_some() || include_empty_preview,
+                )
             })
         } else {
             None
@@ -1273,9 +1277,13 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
         Some(crate::ThreadRelationFilter::DescendantsOf(_)) => builder.push(
             ", subtree.parent_thread_id AS parent_thread_id\nFROM subtree\nCROSS JOIN threads ON threads.id = subtree.child_thread_id",
         ),
+        None if include_empty_preview => builder.push(
+            ", listed_edge.parent_thread_id AS parent_thread_id\nFROM threads\nLEFT JOIN thread_spawn_edges AS listed_edge ON listed_edge.child_thread_id = threads.id",
+        ),
         None => builder.push(" FROM threads"),
     };
-    let include_thread_id_tiebreaker = relation_filter.is_some()
+    let include_thread_id_tiebreaker = include_empty_preview
+        || relation_filter.is_some()
         || matches!(
             filters.sort_key,
             SortKey::RecencyAt | SortKey::SectionPosition

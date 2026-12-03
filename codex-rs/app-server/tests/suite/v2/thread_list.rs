@@ -2822,7 +2822,7 @@ async fn thread_list_complete_state_db_census_includes_empty_previews_on_every_p
     let second = create_fake_rollout(
         codex_home.path(),
         "2025-03-01T10-00-00",
-        "2025-03-01T10:00:00Z",
+        "2025-03-01T09:00:00Z",
         "",
         Some("mock_provider"),
         None,
@@ -2893,7 +2893,9 @@ async fn thread_list_complete_state_db_census_includes_empty_previews_on_every_p
             cursor = page.next_cursor;
             assert_eq!(cursor.is_some(), page_index == 0);
         }
-        assert_eq!(ids, vec![second.clone(), first.clone()]);
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort_unstable_by(|left, right| right.cmp(left));
+        assert_eq!(ids, expected);
         if pass == 0 {
             assert!(mcp.shutdown_gracefully().await?.success());
             mcp = init_mcp(codex_home.path()).await?;
