@@ -2830,6 +2830,13 @@
         "null"
       ]
     },
+    "completeStateDbList": {
+      "description": "Present and true on every page of an accepted complete state DB census. Omitted for ordinary listings and for older servers.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "data": {
       "items": {
         "$ref": "#/definitions/Thread"

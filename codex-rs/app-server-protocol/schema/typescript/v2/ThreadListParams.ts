@@ -48,6 +48,13 @@ cwd?: string | Array<string> | null, /**
  * behavior.
  */
 useStateDbOnly?: boolean, /**
+ * Request a complete metadata-only state DB census, including rows without
+ * a preview. This requires an unfiltered all-provider/all-source listing.
+ */
+includeEmptyPreview?: boolean, /**
+ * Explicitly acknowledge that attached threads belong in this census.
+ */
+includeAttachedThreads?: boolean, /**
  * Optional substring filter for the extracted thread title.
  */
 searchTerm?: string | null};

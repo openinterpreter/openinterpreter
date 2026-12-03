@@ -5,6 +5,11 @@ import type { Thread } from "./Thread";
 
 export type ThreadListResponse = { data: Array<Thread>,
 /**
+ * Present and true on every page of an accepted complete state DB census.
+ * Omitted for ordinary listings and for older servers.
+ */
+completeStateDbList?: boolean | null,
+/**
  * Opaque cursor to pass to the next call to continue after the last item.
  * if None, there are no more items to return.
  */
