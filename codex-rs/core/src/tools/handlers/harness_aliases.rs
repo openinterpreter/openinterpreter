@@ -139,6 +139,13 @@ pub enum HarnessAliasHandler {
     DeepSeekWriteFile,
     OpenCodeTask,
     OpenCodeTodoWrite,
+    QwenShell,
+    QwenCreateFile,
+    QwenGrepSearch,
+    QwenReadFile,
+    QwenRunShellCommand,
+    QwenTodoWrite,
+    QwenWriteFile,
     ZCodeTodoRead,
     ZCodeTodoWrite,
     ZCodeEnterPlanMode,
@@ -186,6 +193,13 @@ impl ToolExecutor<ToolInvocation> for HarnessAliasHandler {
             Self::DeepSeekWriteFile => "write_file",
             Self::OpenCodeTask => "task",
             Self::OpenCodeTodoWrite => "todowrite",
+            Self::QwenShell => "shell",
+            Self::QwenCreateFile => "create_file",
+            Self::QwenGrepSearch => "grep_search",
+            Self::QwenReadFile => "read_file",
+            Self::QwenRunShellCommand => "run_shell_command",
+            Self::QwenTodoWrite => "todo_write",
+            Self::QwenWriteFile => "write_file",
             Self::ZCodeTodoRead => "TodoRead",
             Self::ZCodeTodoWrite => "TodoWrite",
             Self::ZCodeEnterPlanMode => "EnterPlanMode",
@@ -200,7 +214,14 @@ impl ToolExecutor<ToolInvocation> for HarnessAliasHandler {
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
-        !matches!(self, Self::Edit | Self::Write | Self::AskUserQuestion)
+        !matches!(
+            self,
+            Self::Edit
+                | Self::Write
+                | Self::AskUserQuestion
+                | Self::QwenCreateFile
+                | Self::QwenWriteFile
+        )
     }
 
     fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
@@ -250,6 +271,11 @@ impl HarnessAliasHandler {
             Self::DeepSeekWriteFile => handle_deepseek_write_file(invocation).await,
             Self::OpenCodeTask => handle_opencode_task(invocation).await,
             Self::OpenCodeTodoWrite => handle_opencode_todowrite(invocation).await,
+            Self::QwenShell | Self::QwenRunShellCommand => handle_plain_bash(invocation).await,
+            Self::QwenCreateFile | Self::QwenWriteFile => handle_write(invocation).await,
+            Self::QwenGrepSearch => handle_grep(invocation).await,
+            Self::QwenReadFile => handle_read(invocation).await,
+            Self::QwenTodoWrite => handle_opencode_todowrite(invocation).await,
             Self::ZCodeTodoRead => handle_zcode_todo_read(invocation).await,
             Self::ZCodeTodoWrite => handle_zcode_todo_write(invocation).await,
             Self::ZCodeEnterPlanMode => handle_zcode_enter_plan_mode(invocation).await,
@@ -548,6 +574,13 @@ struct BashArgs {
     run_in_background: bool,
     #[serde(default, rename = "dangerouslyDisableSandbox")]
     dangerously_disable_sandbox: bool,
+    // Qwen's `run_shell_command` sends both of these. They are not
+    // interchangeable with `run_in_background`: the plain-bash alias has no
+    // task store to report a background session with.
+    #[serde(default)]
+    directory: Option<String>,
+    #[serde(default)]
+    is_background: bool,
 }
 
 async fn handle_bash(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
@@ -641,18 +674,38 @@ async fn handle_bash(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, 
     )))
 }
 
+fn plain_bash_payload(
+    invocation: &ToolInvocation,
+    args: &BashArgs,
+) -> Result<serde_json::Value, FunctionCallError> {
+    if args.is_background {
+        return Err(FunctionCallError::RespondToModel(
+            "run_shell_command does not support is_background; run the command in the foreground instead".to_string(),
+        ));
+    }
+    let mut translated = json!({
+        "cmd": harness_fs::normalize_model_path_text(&args.command),
+        "yield_time_ms": args.timeout.unwrap_or(10_000).min(30_000),
+    });
+    if let Some(directory) = args.directory.as_deref().filter(|value| !value.is_empty()) {
+        // A model-supplied working directory is a filesystem access like any
+        // other; keep it inside the workspace policy instead of handing an
+        // arbitrary path to the harness sandbox.
+        let directory =
+            harness_fs::checked_read_path(invocation, directory, "run_shell_command")?;
+        translated["workdir"] = json!(directory.to_string_lossy());
+    }
+    Ok(translated)
+}
+
 async fn handle_plain_bash(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
     let arguments = function_arguments(&invocation.payload)?;
     let args: BashArgs = parse_arguments(arguments)?;
-    let command = harness_fs::normalize_model_path_text(&args.command);
+    let translated = plain_bash_payload(&invocation, &args)?;
     let payload = ToolPayload::Function {
-        arguments: json!({
-            "cmd": command,
-            "yield_time_ms": args.timeout.unwrap_or(10_000).min(30_000),
-        })
-        .to_string(),
+        arguments: translated.to_string(),
     };
     let payload_for_result = payload.clone();
     let result = execute_harness_command(&invocation, payload, &payload_for_result).await?;
@@ -4500,6 +4553,115 @@ mod tests {
         let payload = invocation.payload.clone();
         let output = handler.handle(invocation).await?;
         Ok(output.to_response_item(&call_id, &payload))
+    }
+
+    #[tokio::test]
+    async fn qwen_plain_bash_payload_honours_directory() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let invocation = invocation_with_harness(
+            &workspace,
+            "run_shell_command",
+            json!({}),
+            /*harness*/ Some("qwen-code"),
+        )
+        .await;
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "pwd",
+            "directory": "nested",
+        }))
+        .expect("parse qwen bash args");
+
+        let payload = plain_bash_payload(&invocation, &args).expect("payload with directory");
+        assert_eq!(payload["cmd"], "pwd");
+        let workdir = payload["workdir"]
+            .as_str()
+            .expect("workdir should be a string");
+        assert!(
+            workdir.ends_with("nested"),
+            "workdir should resolve under the workspace: {workdir}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qwen_plain_bash_payload_omits_empty_directory() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let invocation = invocation_with_harness(
+            &workspace,
+            "run_shell_command",
+            json!({}),
+            /*harness*/ Some("qwen-code"),
+        )
+        .await;
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "pwd",
+            "directory": "",
+        }))
+        .expect("parse qwen bash args");
+
+        let payload = plain_bash_payload(&invocation, &args).expect("payload without directory");
+        assert!(payload.get("workdir").is_none());
+    }
+
+    #[tokio::test]
+    async fn qwen_plain_bash_payload_rejects_is_background() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let invocation = invocation_with_harness(
+            &workspace,
+            "run_shell_command",
+            json!({}),
+            /*harness*/ Some("qwen-code"),
+        )
+        .await;
+        let args: BashArgs = serde_json::from_value(json!({
+            "command": "pwd",
+            "is_background": true,
+        }))
+        .expect("parse qwen bash args");
+
+        let err = plain_bash_payload(&invocation, &args).expect_err("background is unsupported");
+        assert!(
+            matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("is_background")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qwen_run_shell_command_denies_directory_outside_workspace_policy() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+        let outside = tempfile::tempdir().expect("outside temp dir");
+
+        let err = handle_text(
+            &workspace,
+            HarnessAliasHandler::QwenRunShellCommand,
+            "run_shell_command",
+            json!({ "command": "pwd", "directory": outside.path() }),
+        )
+        .await
+        .expect_err("a directory outside the workspace policy should fail");
+
+        assert!(
+            matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("sandbox policy denied read access")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qwen_run_shell_command_rejects_is_background() {
+        let workspace = tempfile::tempdir().expect("workspace temp dir");
+
+        let err = handle_text(
+            &workspace,
+            HarnessAliasHandler::QwenRunShellCommand,
+            "run_shell_command",
+            json!({ "command": "pwd", "is_background": true }),
+        )
+        .await
+        .expect_err("background execution is not supported by this alias");
+
+        assert!(
+            matches!(&err, FunctionCallError::RespondToModel(message) if message.contains("is_background")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[tokio::test]
