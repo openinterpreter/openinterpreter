@@ -468,6 +468,7 @@ pub async fn list_threads_db_with_preview(
     let mut items = Vec::with_capacity(page_size);
     let mut next_anchor = None;
     let mut num_scanned_rows = 0usize;
+    let mut parent_thread_ids = std::collections::HashMap::new();
     while items.len() < page_size {
         let filters = codex_state::ThreadFilterOptions {
             archived_only: archived,
@@ -495,6 +496,9 @@ pub async fn list_threads_db_with_preview(
         };
         num_scanned_rows = num_scanned_rows.saturating_add(page.num_scanned_rows);
         next_anchor = page.next_anchor;
+        if include_empty_preview {
+            parent_thread_ids.extend(page.parent_thread_ids);
+        }
 
         for item in page.items {
             if include_empty_preview {
@@ -522,7 +526,7 @@ pub async fn list_threads_db_with_preview(
     }
     Some(codex_state::ThreadsPage {
         items,
-        parent_thread_ids: Default::default(),
+        parent_thread_ids,
         next_anchor,
         num_scanned_rows,
     })
