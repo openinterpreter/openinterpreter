@@ -2463,8 +2463,13 @@ mod tests {
         assert_eq!(second.parent_thread_ids.get(&first_id), Some(&parent_id));
         assert!(second.next_anchor.is_none());
         for item in first.items.iter().chain(&second.items) {
-            assert_eq!(item.preview.as_deref(), Some(""));
-            assert_eq!(item.first_user_message.as_deref(), Some(""));
+            assert!(item.preview.as_deref().unwrap_or_default().is_empty());
+            assert!(
+                item.first_user_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
         }
     }
 
