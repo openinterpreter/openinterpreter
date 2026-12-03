@@ -2901,3 +2901,72 @@ async fn thread_list_complete_state_db_census_includes_empty_previews_on_every_p
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn thread_list_complete_state_db_census_recovers_attached_row_without_rollout() -> Result<()>
+{
+    let codex_home = TempDir::new()?;
+    create_minimal_config(codex_home.path())?;
+    let parent_id = ThreadId::new();
+    let child_id = ThreadId::new();
+    let state_db = codex_state::StateRuntime::init(
+        codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
+        "mock_provider".to_string(),
+    )
+    .await?;
+    let mut builder = codex_state::ThreadMetadataBuilder::new(
+        child_id,
+        codex_home.path().join(format!("{child_id}.jsonl")),
+        DateTime::parse_from_rfc3339("2025-03-01T12:00:00Z")?.with_timezone(&Utc),
+        CoreSessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent_id,
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        }),
+    );
+    builder.model_provider = Some("mock_provider".to_string());
+    builder.cwd = codex_home.path().to_path_buf();
+    builder.cli_version = Some("0.0.0".to_string());
+    let metadata = builder.build("mock_provider");
+    state_db.upsert_thread(&metadata).await?;
+    state_db
+        .upsert_thread_spawn_edge(parent_id, child_id, DirectionalThreadSpawnEdgeStatus::Open)
+        .await?;
+    state_db.mark_backfill_complete(None).await?;
+
+    let mut mcp = init_mcp(codex_home.path()).await?;
+    for pass in 0..2 {
+        let request = mcp
+            .send_raw_request(
+                "thread/list",
+                Some(json!({
+                    "includeEmptyPreview": true,
+                    "includeAttachedThreads": true,
+                    "useStateDbOnly": true,
+                    "modelProviders": [],
+                    "sourceKinds": ["cli", "vscode", "exec", "appServer", "subAgent",
+                        "subAgentReview", "subAgentCompact", "subAgentThreadSpawn",
+                        "subAgentOther", "unknown"]
+                })),
+            )
+            .await?;
+        let raw: Value = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+        assert_eq!(raw["completeStateDbList"], true);
+        let page: ThreadListResponse = serde_json::from_value(raw)?;
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.data[0].id, child_id.to_string());
+        assert_eq!(
+            page.data[0].parent_thread_id.as_deref(),
+            Some(parent_id.to_string().as_str())
+        );
+        assert!(page.data[0].preview.is_empty());
+        assert!(page.next_cursor.is_none());
+        if pass == 0 {
+            assert!(mcp.shutdown_gracefully().await?.success());
+            mcp = init_mcp(codex_home.path()).await?;
+        }
+    }
+    Ok(())
+}
