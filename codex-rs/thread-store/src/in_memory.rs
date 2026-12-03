@@ -217,6 +217,7 @@ mod tests {
                 search_term: None,
                 relation_filter: Some(ThreadRelationFilter::DirectChildrenOf(parent_thread_id)),
                 use_state_db_only: false,
+                include_empty_preview: false,
             },
         )
         .await
@@ -246,6 +247,7 @@ mod tests {
                 search_term: None,
                 relation_filter: Some(ThreadRelationFilter::DescendantsOf(parent_thread_id)),
                 use_state_db_only: false,
+                include_empty_preview: false,
             },
         )
         .await
@@ -275,6 +277,7 @@ mod tests {
                 search_term: None,
                 relation_filter: Some(ThreadRelationFilter::DescendantsOf(parent_thread_id)),
                 use_state_db_only: false,
+                include_empty_preview: false,
             },
         )
         .await
@@ -304,6 +307,7 @@ mod tests {
                 search_term: None,
                 relation_filter: Some(ThreadRelationFilter::DescendantsOf(parent_thread_id)),
                 use_state_db_only: false,
+                include_empty_preview: false,
             },
         )
         .await

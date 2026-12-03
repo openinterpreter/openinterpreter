@@ -296,6 +296,7 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
             })
             .await
             .expect("archived listing");

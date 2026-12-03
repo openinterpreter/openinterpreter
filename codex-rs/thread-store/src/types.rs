@@ -334,6 +334,9 @@ pub struct ListThreadsParams {
     pub relation_filter: Option<ThreadRelationFilter>,
     /// Return directly from the state DB without scanning JSONL rollouts to repair metadata.
     pub use_state_db_only: bool,
+    /// Opt-in metadata census including empty-preview rows and missing rollout paths.
+    /// Ordinary listing retains its existing filesystem and preview behavior.
+    pub include_empty_preview: bool,
 }
 
 /// Parameters for searching thread content.

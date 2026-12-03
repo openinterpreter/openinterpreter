@@ -2068,6 +2068,8 @@ fn thread_list_params(
         ancestor_thread_id: None,
         cwd: cwd_filter,
         use_state_db_only,
+        include_empty_preview: false,
+        include_attached_threads: false,
         search_term: None,
     }
 }
