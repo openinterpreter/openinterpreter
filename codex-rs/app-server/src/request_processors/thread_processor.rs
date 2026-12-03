@@ -5595,7 +5595,7 @@ impl ThreadRequestProcessor {
             None => Some(vec![self.config.model_provider_id.clone()]),
         };
         let (allowed_sources_vec, source_kind_filter) =
-            if relation_filter.is_some() && source_kinds.is_none() {
+            if include_empty_preview || (relation_filter.is_some() && source_kinds.is_none()) {
                 (Vec::new(), None)
             } else {
                 compute_source_filters(source_kinds)
