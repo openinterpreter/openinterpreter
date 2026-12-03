@@ -1315,6 +1315,8 @@ async fn thread_list(endpoint: &Endpoint, config_overrides: &[String], limit: u3
             ancestor_thread_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
         })?;
         println!("< thread/list response: {response:?}");

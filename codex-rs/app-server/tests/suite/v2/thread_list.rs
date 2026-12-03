@@ -114,6 +114,8 @@ async fn list_threads_with_sort(
             project_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -154,6 +156,8 @@ async fn list_threads_for_relation(
             project_id: None,
             cwd: None,
             use_state_db_only: true,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id,
             ancestor_thread_id,
@@ -563,6 +567,8 @@ async fn thread_list_respects_cwd_filters() -> Result<()> {
                 second_target_cwd.to_string_lossy().into_owned(),
             ])),
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -674,6 +680,8 @@ sqlite = true
             project_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: Some("needle".to_string()),
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -962,6 +970,8 @@ sqlite = true
             project_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -1001,6 +1011,8 @@ sqlite = true
                 stale_cwd.to_string_lossy().into_owned(),
             )),
             use_state_db_only: true,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -1031,6 +1043,8 @@ sqlite = true
                 stale_cwd.to_string_lossy().into_owned(),
             )),
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -1215,6 +1229,8 @@ async fn thread_list_relation_filters_reject_invalid_requests() -> Result<()> {
             project_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: Some("not-a-thread-id".to_string()),
             ancestor_thread_id: None,
@@ -1242,6 +1258,8 @@ async fn thread_list_relation_filters_reject_invalid_requests() -> Result<()> {
             project_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: Some(thread_id.clone()),
             ancestor_thread_id: Some(thread_id),
@@ -1529,6 +1547,8 @@ async fn thread_list_reports_loaded_subagent_direct_input_capability() -> Result
                 project_id: None,
                 cwd: None,
                 use_state_db_only: true,
+                include_empty_preview: false,
+                include_attached_threads: false,
                 search_term: None,
                 parent_thread_id: None,
                 ancestor_thread_id: Some(parent_thread_id.to_string()),
@@ -2351,6 +2371,8 @@ async fn thread_list_backwards_cursor_can_seed_forward_delta_sync() -> Result<()
                 project_id: None,
                 cwd: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
+                include_attached_threads: false,
                 search_term: None,
                 parent_thread_id: None,
                 ancestor_thread_id: None,
@@ -2393,6 +2415,8 @@ async fn thread_list_backwards_cursor_can_seed_forward_delta_sync() -> Result<()
                 project_id: None,
                 cwd: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
+                include_attached_threads: false,
                 search_term: None,
                 parent_thread_id: None,
                 ancestor_thread_id: None,
@@ -2763,6 +2787,8 @@ async fn thread_list_invalid_cursor_returns_error() -> Result<()> {
             project_id: None,
             cwd: None,
             use_state_db_only: false,
+            include_empty_preview: false,
+            include_attached_threads: false,
             search_term: None,
             parent_thread_id: None,
             ancestor_thread_id: None,
@@ -2776,5 +2802,101 @@ async fn thread_list_invalid_cursor_returns_error() -> Result<()> {
     assert_eq!(error.error.code, -32600);
     assert_eq!(error.error.message, "invalid cursor: not-a-cursor");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_list_complete_state_db_census_includes_empty_previews_on_every_page() -> Result<()>
+{
+    let codex_home = TempDir::new()?;
+    create_minimal_config(codex_home.path())?;
+    let first = create_fake_rollout(
+        codex_home.path(),
+        "2025-03-01T09-00-00",
+        "2025-03-01T09:00:00Z",
+        "",
+        Some("mock_provider"),
+        None,
+    )?;
+    let second = create_fake_rollout(
+        codex_home.path(),
+        "2025-03-01T10-00-00",
+        "2025-03-01T10:00:00Z",
+        "",
+        Some("mock_provider"),
+        None,
+    )?;
+    let mut mcp = init_mcp(codex_home.path()).await?;
+    let kinds = json!([
+        "cli",
+        "vscode",
+        "exec",
+        "appServer",
+        "subAgent",
+        "subAgentReview",
+        "subAgentCompact",
+        "subAgentThreadSpawn",
+        "subAgentOther",
+        "unknown"
+    ]);
+    fs::remove_file(rollout_path(
+        codex_home.path(),
+        "2025-03-01T09-00-00",
+        &first,
+    ))?;
+    for invalid in [
+        json!({"includeEmptyPreview": true}),
+        json!({"includeEmptyPreview": true, "useStateDbOnly": true,
+            "includeAttachedThreads": true, "modelProviders": [], "sourceKinds": ["cli"]}),
+    ] {
+        let request = mcp.send_raw_request("thread/list", Some(invalid)).await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(request)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32602);
+    }
+    let ordinary_request = mcp
+        .send_raw_request(
+            "thread/list",
+            Some(json!({"useStateDbOnly": true, "modelProviders": [], "sourceKinds": kinds})),
+        )
+        .await?;
+    let ordinary: Value =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(ordinary_request)).await??;
+    assert!(ordinary.get("completeStateDbList").is_none());
+    assert!(ordinary["data"].as_array().is_some_and(Vec::is_empty));
+
+    for pass in 0..2 {
+        let mut cursor = None;
+        let mut ids = Vec::new();
+        for page_index in 0..2 {
+            let request = mcp
+                .send_raw_request(
+                    "thread/list",
+                    Some(
+                        json!({"includeEmptyPreview": true, "includeAttachedThreads": true,
+                        "useStateDbOnly": true, "modelProviders": [], "sourceKinds": kinds,
+                        "limit": 1, "cursor": cursor}),
+                    ),
+                )
+                .await?;
+            let raw: Value = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+            assert_eq!(raw["completeStateDbList"], true);
+            let page: ThreadListResponse = serde_json::from_value(raw)?;
+            assert_eq!(page.data.len(), 1);
+            assert!(page.data[0].preview.is_empty());
+            assert_eq!(page.data[0].name, None);
+            ids.push(page.data[0].id.clone());
+            cursor = page.next_cursor;
+            assert_eq!(cursor.is_some(), page_index == 0);
+        }
+        assert_eq!(ids, vec![second.clone(), first.clone()]);
+        if pass == 0 {
+            assert!(mcp.shutdown_gracefully().await?.success());
+            mcp = init_mcp(codex_home.path()).await?;
+        }
+    }
     Ok(())
 }

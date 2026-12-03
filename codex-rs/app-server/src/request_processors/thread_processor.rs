@@ -82,6 +82,7 @@ struct ThreadListFilters {
     cwd_filters: Option<Vec<PathBuf>>,
     search_term: Option<String>,
     use_state_db_only: bool,
+    include_empty_preview: bool,
     relation_filter: Option<StoreThreadRelationFilter>,
 }
 
@@ -2558,10 +2559,54 @@ impl ThreadRequestProcessor {
             project_id,
             cwd,
             use_state_db_only,
+            include_empty_preview,
+            include_attached_threads,
             search_term,
             parent_thread_id,
             ancestor_thread_id,
         } = params;
+        if include_empty_preview {
+            let all_sources = [
+                ThreadSourceKind::Cli,
+                ThreadSourceKind::VsCode,
+                ThreadSourceKind::Exec,
+                ThreadSourceKind::AppServer,
+                ThreadSourceKind::SubAgent,
+                ThreadSourceKind::SubAgentReview,
+                ThreadSourceKind::SubAgentCompact,
+                ThreadSourceKind::SubAgentThreadSpawn,
+                ThreadSourceKind::SubAgentOther,
+                ThreadSourceKind::Unknown,
+            ];
+            if !use_state_db_only
+                || !include_attached_threads
+                || archived.unwrap_or(false)
+                || model_providers.as_deref() != Some(&[])
+                || source_kinds.as_ref().is_none_or(|kinds| {
+                    kinds.len() != all_sources.len()
+                        || !all_sources.iter().all(|kind| kinds.contains(kind))
+                })
+                || originators
+                    .as_ref()
+                    .is_some_and(|values| !values.is_empty())
+                || section_id.is_some()
+                || project_id.is_some()
+                || cwd.is_some()
+                || search_term.is_some()
+                || parent_thread_id.is_some()
+                || ancestor_thread_id.is_some()
+                || sort_key == Some(ThreadSortKey::SectionPosition)
+            {
+                return Err(invalid_params(
+                    "includeEmptyPreview requires an unfiltered state DB census: useStateDbOnly, includeAttachedThreads, modelProviders: [], and all sourceKinds",
+                ));
+            }
+            if self.state_db.is_none() || !self.thread_store.as_any().is::<LocalThreadStore>() {
+                return Err(unsupported_thread_store_operation(
+                    "complete state DB listing",
+                ));
+            }
+        }
         if originators
             .as_ref()
             .is_some_and(|values| !values.is_empty())
@@ -2639,6 +2684,7 @@ impl ThreadRequestProcessor {
                     cwd_filters,
                     search_term,
                     use_state_db_only,
+                    include_empty_preview,
                     relation_filter,
                 },
             )
@@ -2658,15 +2704,23 @@ impl ThreadRequestProcessor {
             data.push(thread);
         }
 
-        enrich_loaded_threads(
-            &self.thread_manager,
-            &self.thread_watch_manager,
-            data.as_mut_slice(),
-            |thread| thread,
-        )
-        .await;
+        if include_empty_preview {
+            for thread in &mut data {
+                thread.preview.clear();
+                thread.name = None;
+            }
+        } else {
+            enrich_loaded_threads(
+                &self.thread_manager,
+                &self.thread_watch_manager,
+                data.as_mut_slice(),
+                |thread| thread,
+            )
+            .await;
+        }
         Ok(ThreadListResponse {
             data,
+            complete_state_db_list: include_empty_preview.then_some(true),
             next_cursor,
             backwards_cursor,
         })
@@ -5520,6 +5574,7 @@ impl ThreadRequestProcessor {
             cwd_filters,
             search_term,
             use_state_db_only,
+            include_empty_preview,
             relation_filter,
         } = filters;
         let mut cursor_obj = cursor;
@@ -5568,6 +5623,7 @@ impl ThreadRequestProcessor {
                     project_id: project_id.clone(),
                     search_term: search_term.clone(),
                     use_state_db_only,
+                    include_empty_preview,
                     relation_filter,
                 })
                 .await

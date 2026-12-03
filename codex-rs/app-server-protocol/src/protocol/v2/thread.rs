@@ -1673,6 +1673,13 @@ pub struct ThreadListParams {
     /// behavior.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_state_db_only: bool,
+    /// Request a complete metadata-only state DB census, including rows without
+    /// a preview. This requires an unfiltered all-provider/all-source listing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_empty_preview: bool,
+    /// Explicitly acknowledge that attached threads belong in this census.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_attached_threads: bool,
     /// Optional substring filter for the extracted thread title.
     #[ts(optional = nullable)]
     pub search_term: Option<String>,
@@ -1772,6 +1779,10 @@ pub enum SortDirection {
 #[ts(export_to = "v2/")]
 pub struct ThreadListResponse {
     pub data: Vec<Thread>,
+    /// Present and true on every page of an accepted complete state DB census.
+    /// Omitted for ordinary listings and for older servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complete_state_db_list: Option<bool>,
     /// Opaque cursor to pass to the next call to continue after the last item.
     /// if None, there are no more items to return.
     pub next_cursor: Option<String>,

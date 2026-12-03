@@ -108,6 +108,7 @@ pub(super) async fn search_threads(
         search_term: None,
         relation_filter: None,
         use_state_db_only: state_db.is_some(),
+        include_empty_preview: false,
     };
     let mut remaining_rollouts = matching_rollouts
         .into_iter()

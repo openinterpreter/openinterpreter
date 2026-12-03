@@ -451,6 +451,8 @@ async fn execute_inner(
                             project_id: None,
                             cwd: None,
                             use_state_db_only: true,
+                            include_empty_preview: false,
+                            include_attached_threads: false,
                             search_term: None,
                             parent_thread_id: None,
                             ancestor_thread_id: None,

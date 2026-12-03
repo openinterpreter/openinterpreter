@@ -365,6 +365,45 @@ pub async fn list_threads_db(
     project_id: Option<Option<&str>>,
     search_term: Option<&str>,
 ) -> Option<codex_state::ThreadsPage> {
+    list_threads_db_with_preview(
+        context,
+        sqlite,
+        page_size,
+        cursor,
+        sort_key,
+        sort_direction,
+        allowed_sources,
+        model_providers,
+        cwd_filters,
+        relation_filter,
+        archived,
+        section,
+        project_id,
+        search_term,
+        false,
+    )
+    .await
+}
+
+/// Opt-in state-only listing that includes persisted rows with empty previews.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_threads_db_with_preview(
+    context: Option<&codex_state::StateRuntime>,
+    sqlite: &codex_state::SqliteConfig,
+    page_size: usize,
+    cursor: Option<&Cursor>,
+    sort_key: ThreadSortKey,
+    sort_direction: SortDirection,
+    allowed_sources: &[SessionSource],
+    model_providers: Option<&[String]>,
+    cwd_filters: Option<&[PathBuf]>,
+    relation_filter: Option<codex_state::ThreadRelationFilter>,
+    archived: bool,
+    section: Option<Option<&str>>,
+    project_id: Option<Option<&str>>,
+    search_term: Option<&str>,
+    include_empty_preview: bool,
+) -> Option<codex_state::ThreadsPage> {
     let ctx = context?;
     if ctx.sqlite() != sqlite {
         warn!(
@@ -442,7 +481,12 @@ pub async fn list_threads_db(
             sort_direction: state_sort_direction,
             search_term,
         };
-        let page = match ctx.list_threads(page_size - items.len(), filters).await {
+        let page = match if include_empty_preview {
+            ctx.list_threads_including_empty_preview(page_size - items.len(), filters)
+                .await
+        } else {
+            ctx.list_threads(page_size - items.len(), filters).await
+        } {
             Ok(page) => page,
             Err(err) => {
                 warn!("state db list_threads failed: {err}");
@@ -453,7 +497,9 @@ pub async fn list_threads_db(
         next_anchor = page.next_anchor;
 
         for item in page.items {
-            if let Some(existing_path) =
+            if include_empty_preview {
+                items.push(item);
+            } else if let Some(existing_path) =
                 crate::compression::existing_rollout_path(item.rollout_path.as_path()).await
             {
                 let mut item = item;
