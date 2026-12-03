@@ -2598,7 +2598,7 @@ impl ThreadRequestProcessor {
                 || sort_key == Some(ThreadSortKey::SectionPosition)
             {
                 return Err(invalid_params(
-                    "includeEmptyPreview requires an unfiltered state DB census: useStateDbOnly, includeAttachedThreads, modelProviders: [], and all sourceKinds",
+                    "includeEmptyPreview requires an unarchived-only, unfiltered state DB census: archived false, useStateDbOnly, includeAttachedThreads, modelProviders: [], and all sourceKinds",
                 ));
             }
             if self.state_db.is_none() || !self.thread_store.as_any().is::<LocalThreadStore>() {

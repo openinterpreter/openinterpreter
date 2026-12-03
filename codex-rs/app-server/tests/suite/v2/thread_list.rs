@@ -2849,14 +2849,22 @@ async fn thread_list_complete_state_db_census_includes_empty_previews_on_every_p
         json!({"includeEmptyPreview": true}),
         json!({"includeEmptyPreview": true, "useStateDbOnly": true,
             "includeAttachedThreads": true, "modelProviders": [], "sourceKinds": ["cli"]}),
+        json!({"includeEmptyPreview": true, "useStateDbOnly": true,
+            "includeAttachedThreads": true, "modelProviders": [], "sourceKinds": kinds,
+            "archived": true}),
     ] {
-        let request = mcp.send_raw_request("thread/list", Some(invalid)).await?;
+        let request = mcp
+            .send_raw_request("thread/list", Some(invalid.clone()))
+            .await?;
         let error = timeout(
             DEFAULT_READ_TIMEOUT,
             mcp.read_stream_until_error_message(RequestId::Integer(request)),
         )
         .await??;
         assert_eq!(error.error.code, -32602);
+        if invalid.get("archived") == Some(&json!(true)) {
+            assert!(error.error.message.contains("unarchived-only"));
+        }
     }
     let ordinary_request = mcp
         .send_raw_request(
@@ -2972,5 +2980,25 @@ async fn thread_list_complete_state_db_census_recovers_attached_row_without_roll
             mcp = init_mcp(codex_home.path()).await?;
         }
     }
+    state_db
+        .mark_archived(child_id, metadata.rollout_path.as_path(), Utc::now())
+        .await?;
+    let request = mcp
+        .send_raw_request(
+            "thread/list",
+            Some(json!({
+                "includeEmptyPreview": true,
+                "includeAttachedThreads": true,
+                "useStateDbOnly": true,
+                "modelProviders": [],
+                "sourceKinds": ["cli", "vscode", "exec", "appServer", "subAgent",
+                    "subAgentReview", "subAgentCompact", "subAgentThreadSpawn",
+                    "subAgentOther", "unknown"]
+            })),
+        )
+        .await?;
+    let raw: Value = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request)).await??;
+    assert_eq!(raw["completeStateDbList"], true);
+    assert!(raw["data"].as_array().is_some_and(Vec::is_empty));
     Ok(())
 }
