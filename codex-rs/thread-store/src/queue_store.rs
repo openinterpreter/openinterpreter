@@ -72,6 +72,14 @@ pub trait QueueStore: Send + Sync {
         thread_id: ThreadId,
     ) -> ThreadStoreFuture<'_, Vec<QueuedAdmissionRecord>>;
 
+    /// List durable dispatch claims whose native response may have been lost
+    /// between Core acceptance and queue receipt persistence. These rows are
+    /// reconciled by exact client-message identity and are never retried.
+    fn list_starting_admissions(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Vec<QueuedAdmissionRecord>>;
+
     /// Mark an admission as dispatched, retaining the row as the durable
     /// receipt. Returns false when it was already terminally marked.
     fn mark_admission_dispatched(
@@ -316,6 +324,20 @@ impl QueueStore for LocalQueueStore {
         Box::pin(async move {
             self.queue()
                 .list_dispatched_admissions(thread_id)
+                .await
+                .map_err(|error| ThreadStoreError::Internal {
+                    message: format!("queue storage failed: {error}"),
+                })
+        })
+    }
+
+    fn list_starting_admissions(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreFuture<'_, Vec<QueuedAdmissionRecord>> {
+        Box::pin(async move {
+            self.queue()
+                .list_starting_admissions(thread_id)
                 .await
                 .map_err(|error| ThreadStoreError::Internal {
                     message: format!("queue storage failed: {error}"),
