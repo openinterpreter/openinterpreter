@@ -48,8 +48,10 @@ cwd?: string | Array<string> | null, /**
  * behavior.
  */
 useStateDbOnly?: boolean, /**
- * Request a complete metadata-only state DB census, including rows without
- * a preview. This requires an unfiltered all-provider/all-source listing.
+ * Request an unarchived-only, metadata-only state DB census, including
+ * unarchived rows without a preview. This is not an inventory of archived
+ * persisted threads. Requires `archived: false` (or omitted) and an
+ * unfiltered all-provider/all-source listing.
  */
 includeEmptyPreview?: boolean, /**
  * Explicitly acknowledge that attached threads belong in this census.

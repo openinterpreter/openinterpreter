@@ -2831,7 +2831,7 @@
       ]
     },
     "completeStateDbList": {
-      "description": "Present and true on every page of an accepted complete state DB census. Omitted for ordinary listings and for older servers.",
+      "description": "Present and true on every page of an accepted unarchived-only state DB census. Does not attest to archived persisted threads, detached live runtimes, or in-flight work. Omitted for ordinary listings and older servers.",
       "type": [
         "boolean",
         "null"

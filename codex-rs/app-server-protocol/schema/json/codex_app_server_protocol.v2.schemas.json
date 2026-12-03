@@ -21152,7 +21152,7 @@
           "type": "boolean"
         },
         "includeEmptyPreview": {
-          "description": "Request a complete metadata-only state DB census, including rows without a preview. This requires an unfiltered all-provider/all-source listing.",
+          "description": "Request an unarchived-only, metadata-only state DB census, including unarchived rows without a preview. This is not an inventory of archived persisted threads. Requires `archived: false` (or omitted) and an unfiltered all-provider/all-source listing.",
           "type": "boolean"
         },
         "limit": {
@@ -21249,7 +21249,7 @@
           ]
         },
         "completeStateDbList": {
-          "description": "Present and true on every page of an accepted complete state DB census. Omitted for ordinary listings and for older servers.",
+          "description": "Present and true on every page of an accepted unarchived-only state DB census. Does not attest to archived persisted threads, detached live runtimes, or in-flight work. Omitted for ordinary listings and older servers.",
           "type": [
             "boolean",
             "null"

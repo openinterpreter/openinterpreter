@@ -5,8 +5,9 @@ import type { Thread } from "./Thread";
 
 export type ThreadListResponse = { data: Array<Thread>,
 /**
- * Present and true on every page of an accepted complete state DB census.
- * Omitted for ordinary listings and for older servers.
+ * Present and true on every page of an accepted unarchived-only state DB
+ * census. Does not attest to archived persisted threads, detached live
+ * runtimes, or in-flight work. Omitted for ordinary listings and older servers.
  */
 completeStateDbList?: boolean | null,
 /**
