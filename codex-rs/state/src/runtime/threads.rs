@@ -2409,6 +2409,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_census_masks_text_and_keeps_attached_parent_across_equal_timestamps() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(
+            crate::SqliteConfig::new_for_testing(codex_home.as_path().abs()),
+            "test-provider".to_string(),
+        )
+        .await
+        .expect("state db should initialize");
+        let parent_id = ThreadId::new();
+        let first_id =
+            ThreadId::from_string("00000000-0000-0000-0000-000000000001").expect("valid id");
+        let second_id =
+            ThreadId::from_string("00000000-0000-0000-0000-000000000002").expect("valid id");
+        for id in [first_id, second_id] {
+            let mut metadata = test_thread_metadata(&codex_home, id, codex_home.clone());
+            metadata.created_at =
+                DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("valid timestamp");
+            metadata.updated_at = metadata.created_at;
+            metadata.preview = Some("private preview".to_string());
+            metadata.first_user_message = Some("private first message".to_string());
+            runtime
+                .upsert_thread(&metadata)
+                .await
+                .expect("thread insert");
+        }
+        runtime
+            .upsert_thread_spawn_edge(parent_id, first_id, DirectionalThreadSpawnEdgeStatus::Open)
+            .await
+            .expect("child edge insert");
+        let filters = |anchor| ThreadFilterOptions {
+            archived_only: false,
+            allowed_sources: &[],
+            model_providers: None,
+            cwd_filters: None,
+            section: None,
+            project_id: None,
+            anchor,
+            sort_key: SortKey::CreatedAt,
+            sort_direction: SortDirection::Desc,
+            search_term: None,
+        };
+        let first = runtime
+            .list_threads_including_empty_preview(1, filters(None))
+            .await
+            .expect("first census page");
+        assert_eq!(first.items[0].id, second_id);
+        let second = runtime
+            .list_threads_including_empty_preview(1, filters(first.next_anchor.as_ref()))
+            .await
+            .expect("second census page");
+        assert_eq!(second.items[0].id, first_id);
+        assert_eq!(second.parent_thread_ids.get(&first_id), Some(&parent_id));
+        assert!(second.next_anchor.is_none());
+        for item in first.items.iter().chain(&second.items) {
+            assert_eq!(item.preview.as_deref(), Some(""));
+            assert_eq!(item.first_user_message.as_deref(), Some(""));
+        }
+    }
+
+    #[tokio::test]
     async fn list_threads_by_relation_filters_spawn_graph_with_keyset_pagination() {
         let codex_home = unique_temp_dir();
         let runtime = StateRuntime::init(
