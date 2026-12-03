@@ -427,7 +427,7 @@ ON CONFLICT(child_thread_id) DO NOTHING
         cwd: Option<&Path>,
     ) -> anyhow::Result<Option<crate::ThreadMetadata>> {
         let mut builder = QueryBuilder::<Sqlite>::new("");
-        push_thread_select_columns(&mut builder);
+        push_thread_select_columns(&mut builder, false);
         builder.push(" FROM threads");
         push_thread_filters(
             &mut builder,
@@ -1267,7 +1267,7 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
 "#,
         );
     }
-    push_thread_select_columns(builder);
+    push_thread_select_columns(builder, include_empty_preview);
     // SQLite may otherwise reorder these joins and scan the global timestamp index before
     // checking the relationship. CROSS JOIN keeps the selective edge/subtree traversal first.
     match relation_filter {
@@ -1325,7 +1325,7 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
     );
 }
 
-pub(super) fn push_thread_select_columns(builder: &mut QueryBuilder<Sqlite>) {
+pub(super) fn push_thread_select_columns(builder: &mut QueryBuilder<Sqlite>, metadata_only: bool) {
     builder.push(
         r#"
 SELECT
@@ -1346,13 +1346,27 @@ SELECT
     threads.reasoning_effort,
     threads.cwd,
     threads.cli_version,
-    threads.title,
-    threads.name,
-    threads.preview,
+"#,
+    );
+    if metadata_only {
+        builder.push("    '' AS title, NULL AS name, '' AS preview,\n");
+    } else {
+        builder.push("    threads.title, threads.name, threads.preview,\n");
+    }
+    builder.push(
+        r#"
     threads.sandbox_policy,
     threads.approval_mode,
     threads.tokens_used,
-    threads.first_user_message,
+"#,
+    );
+    if metadata_only {
+        builder.push("    '' AS first_user_message,\n");
+    } else {
+        builder.push("    threads.first_user_message,\n");
+    }
+    builder.push(
+        r#"
     threads.archived_at,
     threads.thread_section_id AS section,
     (

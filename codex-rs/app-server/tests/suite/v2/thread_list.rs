@@ -2931,7 +2931,9 @@ async fn thread_list_complete_state_db_census_recovers_attached_row_without_roll
     builder.model_provider = Some("mock_provider".to_string());
     builder.cwd = codex_home.path().to_path_buf();
     builder.cli_version = Some("0.0.0".to_string());
-    let metadata = builder.build("mock_provider");
+    let mut metadata = builder.build("mock_provider");
+    metadata.preview = Some("must not return stored preview".to_string());
+    metadata.first_user_message = metadata.preview.clone();
     state_db.upsert_thread(&metadata).await?;
     state_db
         .upsert_thread_spawn_edge(parent_id, child_id, DirectionalThreadSpawnEdgeStatus::Open)
