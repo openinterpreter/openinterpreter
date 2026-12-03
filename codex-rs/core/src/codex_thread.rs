@@ -333,6 +333,14 @@ impl CodexThread {
         self.session.services.session_telemetry.clone()
     }
 
+    /// Return the durable in-process/reconstructed turn receipt for one client
+    /// message ID without starting, steering, or otherwise mutating the turn.
+    /// Queue recovery uses this after a response-loss window to attach a
+    /// persisted admission to the native turn that already accepted it.
+    pub fn accepted_turn_id_for_client_id(&self, client_id: &str) -> Option<String> {
+        self.session.input_queue.accepted_turn_id(client_id)
+    }
+
     /// Whether analytics is enabled for this thread after configuration and host overrides.
     pub fn analytics_enabled(&self) -> bool {
         self.session.services.analytics_events_client.is_enabled()
