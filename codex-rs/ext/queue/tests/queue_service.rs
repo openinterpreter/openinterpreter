@@ -36,6 +36,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 use codex_protocol::user_input::UserInput;
 use codex_queue_extension::QueueAdmissionCompletionProof;
+use codex_queue_extension::QueueAdmissionState;
 use codex_queue_extension::QueueAdmissionValidation;
 use codex_queue_extension::QueueAdmissionValidator;
 use codex_queue_extension::QueueServiceError;
@@ -1356,6 +1357,74 @@ async fn queued_text_limit_counts_characters_and_ignores_non_text_items() -> any
     let queued = service.enqueue(ThreadId::new(), input.clone()).await?;
     assert_eq!(input, queued.input);
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_loss_reconciles_native_client_receipt_without_resubmitting() -> anyhow::Result<()>
+{
+    let server = start_mock_server().await;
+    let response =
+        responses::mount_sse_once(&server, responses::sse_completed("reconciled-turn")).await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+    let thread_id = test.session_configured.thread_id;
+    let queue = loaded_thread_queue(&test)?;
+    let service = QueuedItemService::new(
+        Arc::clone(&queue),
+        Arc::downgrade(&test.thread_manager),
+        Arc::new(NoopExtensionEventSink),
+    );
+    let admission_id = "response-loss-admission";
+    let input = TurnInput::UserInput {
+        content: vec![UserInput::Text {
+            text: "already accepted".to_string(),
+            text_elements: Vec::new(),
+        }],
+        client_id: Some(admission_id.to_string()),
+    };
+    let admission = service
+        .enqueue_admission(
+            thread_id,
+            input.clone(),
+            admission_id.to_string(),
+            r#"{"goal_id":"goal-a","mission_revision":1,"objective":"mission A","status":"active"}"#
+                .to_string(),
+            None,
+        )
+        .await?;
+    assert!(
+        queue
+            .mark_admission_starting(thread_id, admission.item.id.clone())
+            .await?
+    );
+
+    // Simulate the native call succeeding while the queue response is lost.
+    // The same client ID is recorded by Core on the accepted turn, but the
+    // queue row is intentionally left in `starting`.
+    let started = test
+        .codex
+        .start_turn_if_idle(TurnInputRequest::new(input))
+        .await?;
+    let StartIfIdleSubmission::Started { turn_id } = started else {
+        anyhow::bail!("native start unexpectedly declined")
+    };
+
+    wait_for_event_match(test.codex.as_ref(), |event| {
+        matches!(event, EventMsg::TurnComplete(_)).then_some(())
+    })
+    .await;
+
+    // The normal idle path performs the same reconciliation used after a
+    // cold/resumed thread. It attaches Core's exact receipt and never calls
+    // start_turn_if_idle a second time.
+    emit_idle(&service, thread_id).await;
+    let reconciled = service
+        .find_admission(thread_id, admission_id)
+        .await?
+        .context("starting admission disappeared")?;
+    assert_eq!(QueueAdmissionState::Dispatched, reconciled.state);
+    assert_eq!(Some(turn_id), reconciled.dispatch_turn_id);
+    assert_eq!(1, response.requests().len());
     Ok(())
 }
 

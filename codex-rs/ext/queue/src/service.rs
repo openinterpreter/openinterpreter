@@ -959,6 +959,19 @@ impl QueuedItemService {
             return Ok(());
         };
 
+        // A process can die after Core accepts a turn but before the durable
+        // queue row receives its native turn ID. Reconcile only from Core's
+        // exact client-ID receipt; never reset an unresolved `starting` row or
+        // submit it again after response loss.
+        for record in self.queue.list_starting_admissions(thread_id).await? {
+            if let Some(turn_id) = thread.accepted_turn_id_for_client_id(&record.admission_id) {
+                let _ = self
+                    .queue
+                    .mark_admission_started(thread_id, record.id, turn_id)
+                    .await?;
+            }
+        }
+
         loop {
             let Some(record) = self
                 .queue
