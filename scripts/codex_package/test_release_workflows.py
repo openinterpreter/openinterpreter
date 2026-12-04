@@ -1,0 +1,76 @@
+"""Keep every Open Interpreter release archive wired to its local engine."""
+
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RELEASE_WORKFLOWS = (
+    ROOT / ".github/workflows/rust-release.yml",
+    ROOT / ".github/workflows/rust-release-windows.yml",
+)
+
+
+class LocalEngineReleaseInputsTest(unittest.TestCase):
+    def test_opt_in_open_interpreter_archives_receive_pinned_engine(self) -> None:
+        invocations = []
+        for workflow in RELEASE_WORKFLOWS:
+            content = workflow.read_text(encoding="utf-8")
+            for match in re.finditer(r"--bundle open-interpreter[ \t]*\\\n", content):
+                # The first shell line without a continuation ends this invocation.
+                lines = []
+                for line in content[match.end() :].splitlines():
+                    lines.append(line)
+                    if not line.rstrip().endswith("\\"):
+                        break
+                command = "\n".join(lines)
+                invocations.append((workflow.name, command))
+                with self.subTest(workflow=workflow.name, invocation=len(invocations)):
+                    self.assertIn('"${llama_args[@]}"', command)
+                    self.assertIn('llama_args+=(--llama-server-bin "$LLAMA_SERVER_BIN" --llama-server-sha256 "$LLAMA_SERVER_SHA256")', content)
+        self.assertEqual(len(invocations), 3, "Linux, macOS, and Windows archives must be checked")
+
+    def test_engine_is_default_off_for_all_release_targets(self) -> None:
+        linux_macos = RELEASE_WORKFLOWS[0].read_text(encoding="utf-8")
+        windows = RELEASE_WORKFLOWS[1].read_text(encoding="utf-8")
+        self.assertIn("include_llama_server:\n        description:", linux_macos)
+        self.assertIn("default: false", linux_macos.split("include_llama_server:", 1)[1].split("env:", 1)[0])
+        self.assertIn("include_llama_server: ${{ inputs.include_llama_server == true }}", linux_macos)
+        self.assertIn("include_llama_server:\n        description:", windows)
+        self.assertIn("default: false", windows.split("include_llama_server:", 1)[1].split("env:", 1)[0])
+        self.assertEqual(linux_macos.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary'"), 2)
+        self.assertEqual(windows.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' }}"), 1)
+        self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', linux_macos)
+        self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', windows)
+        self.assertIn("RELEASE_MANIFEST_SHA256 =", (ROOT / ".github/scripts/llama_server_artifacts.py").read_text())
+
+    def test_engine_release_is_pinned_to_six_host_targets_and_verified_fetch(self) -> None:
+        build = (ROOT / ".github/workflows/rust-release-llama-server.yml").read_text(encoding="utf-8")
+        helper = (ROOT / ".github/scripts/llama_server_artifacts.py").read_text(encoding="utf-8")
+        build_script = (ROOT / ".github/scripts/build-llama-server-artifact.sh").read_text(encoding="utf-8")
+        smoke = (ROOT / ".github/workflows/public-ci.yml").read_text(encoding="utf-8")
+        self.assertIn('"rust-release-llama-server.yml" => %w[pull_request push]', smoke)
+        self.assertIn("  verify:\n    needs: build", build)
+        self.assertIn("  publish:\n    if: github.event_name != 'pull_request'\n    needs: verify", build)
+        self.assertIn("171527522610996f5f0acf12334e185156ca8f44", build)
+        self.assertIn("171527522610996f5f0acf12334e185156ca8f44", helper)
+        self.assertIn("171527522610996f5f0acf12334e185156ca8f44", build_script)
+        for target in (
+            "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin", "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(len(re.findall(r"target: " + target + r"\b", build)), 1)
+        self.assertIn("-DBUILD_SHARED_LIBS=OFF", build_script)
+        self.assertIn("-DGGML_METAL_EMBED_LIBRARY=ON", build_script)
+        self.assertIn("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", build_script)
+        self.assertIn('if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then\n      cmake_args+=(-DGGML_NATIVE=ON)', build_script)
+        self.assertIn("-static", build_script)
+        for workflow in RELEASE_WORKFLOWS:
+            self.assertIn('llama_server_artifacts.py" fetch', workflow.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

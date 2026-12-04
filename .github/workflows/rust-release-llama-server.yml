@@ -1,0 +1,139 @@
+name: rust-release-llama-server
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/rust-release-llama-server.yml
+      - .github/scripts/build-llama-server-artifact.sh
+      - .github/scripts/llama_server_artifacts.py
+  push:
+    tags:
+      - llama-server-b12774-v1
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 171527522610996f5f0acf12334e185156ca8f44 # b12774
+          path: llama.cpp
+          persist-credentials: false
+      - name: Prepare Linux C++ musl toolchain
+        if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.14.0
+      - name: Build static server and verify target and dependencies
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash .github/scripts/build-llama-server-artifact.sh
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: llama-server-${{ matrix.target }}
+          path: dist/llama-server/${{ matrix.target }}/*
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist/llama-server
+      - name: Assemble verified six-target manifest and notices
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find dist/llama-server -type f -name 'llama-server-*' -exec cp {} release/ \;
+          for target_dir in dist/llama-server/llama-server-*; do
+            cmp "$target_dir/LICENSE-llama.cpp" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-llama.cpp
+            cmp "$target_dir/LICENSE-jsonhpp" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp
+            cmp "$target_dir/LICENSE-httplib" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib
+            cmp "$target_dir/LICENSE-vendors" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors
+          done
+          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-llama.cpp release/
+          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp release/
+          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib release/
+          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors release/
+          python3 .github/scripts/llama_server_artifacts.py create release release/manifest.json
+          cd release
+          sha256sum llama-server-* LICENSE-* manifest.json > SHA256SUMS
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: llama-server-release-candidate
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate existing annotated tag and absent release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/tags/llama-server-b12774-v1 ]]
+          [[ "$(git cat-file -t "$GITHUB_REF")" == tag ]]
+          [[ "$(git rev-parse "$GITHUB_REF^{commit}")" == "$(git rev-parse HEAD)" ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo 'Engine release tag must point to a protected-main commit' >&2
+            exit 1
+          }
+          response="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer ${GH_TOKEN}" \
+            --header 'Accept: application/vnd.github+json' \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/llama-server-b12774-v1")"
+          [[ "$response" == 404 ]] || {
+            echo "Pinned release exists or its absence could not be verified ($response)" >&2
+            exit 1
+          }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: llama-server-release-candidate
+          path: release
+      - uses: softprops/action-gh-release@153bb8e04406b158c6c84fc1615b65b24149a1fe # v2.6.1
+        with:
+          tag_name: llama-server-b12774-v1
+          name: llama-server b12774 standalone CPU and Metal
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: release/*

@@ -15,6 +15,11 @@ on:
         description: Verified release tag name from the parent workflow.
         required: true
         type: string
+      include_llama_server:
+        description: Explicit opt-in for bundled local inference engine.
+        required: false
+        type: boolean
+        default: false
 
 env:
   RELEASE_TAG: ${{ inputs.release_tag }}
@@ -499,12 +504,31 @@ jobs:
             --entrypoint-dir "$CARGO_TARGET_DIR/$target/release" \
             --archive-dir "dist/$target"
 
+      - name: Fetch pinned llama-server for Open Interpreter
+        if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "${{ matrix.target }}"
+
+      - name: Build Open Interpreter package archive
+        if: ${{ matrix.bundle == 'primary' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          archive_script="${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh"
           temp_root="${RUNNER_TEMP}/codex-package-archives"
           mkdir -p "$temp_root/open-interpreter"
+          llama_args=()
+          if [[ "${{ inputs.include_llama_server }}" == "true" ]]; then
+            llama_args+=(--llama-server-bin "$LLAMA_SERVER_BIN" --llama-server-sha256 "$LLAMA_SERVER_SHA256")
+          fi
           env TMPDIR="$temp_root/open-interpreter" TMP="$temp_root/open-interpreter" TEMP="$temp_root/open-interpreter" \
             bash "$archive_script" \
               --target "$target" \
               --bundle open-interpreter \
+              "${llama_args[@]}" \
               --entrypoint-dir "$CARGO_TARGET_DIR/$target/release" \
               --archive-dir "dist/$target"
 

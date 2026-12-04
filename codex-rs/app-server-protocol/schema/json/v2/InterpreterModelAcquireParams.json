@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Explicit, user-initiated acquisition in the existing app-server protocol.",
+  "properties": {
+    "model": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "model"
+  ],
+  "title": "InterpreterModelAcquireParams",
+  "type": "object"
+}

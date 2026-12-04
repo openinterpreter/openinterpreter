@@ -1,8 +1,11 @@
 """Canonical Codex package directory layout."""
 
+import hashlib
 import json
+import re
 import shutil
 import stat
+import struct
 from pathlib import Path
 
 from .targets import PackageInputs
@@ -12,6 +15,85 @@ from .zsh import ZSH_RESOURCE_PATH
 
 
 LAYOUT_VERSION = 1
+LLAMA_CPP_RESOURCE_PATH = Path("llama.cpp")
+LLAMA_CPP_NOTICES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors")
+
+
+def verify_llama_server_input(
+    binary_path: Path | None, expected: str | None, spec: TargetSpec
+) -> None:
+    if binary_path is None:
+        raise RuntimeError("open-interpreter packages require a llama-server binary.")
+    if expected is None or re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None:
+        raise RuntimeError("open-interpreter packages require a pinned llama-server SHA-256.")
+    with binary_path.open("rb") as binary:
+        actual = hashlib.file_digest(binary, "sha256").hexdigest()
+    if actual != expected.lower():
+        raise RuntimeError("llama-server binary SHA-256 does not match the pinned digest.")
+    with binary_path.open("rb") as binary:
+        header = binary.read(64)
+        if spec.is_linux:
+            if not header.startswith(b"\x7fELF") or len(header) < 20:
+                raise RuntimeError("llama-server is not an ELF executable for this target.")
+            if header[4:6] != b"\x02\x01":
+                raise RuntimeError("llama-server requires a little-endian 64-bit ELF executable.")
+            machine = struct.unpack_from("<H", header, 18)[0]
+            expected_machine = 183 if spec.target.startswith("aarch64-") else 62
+            if spec.target.endswith("linux-musl"):
+                verify_musl_elf_interpreter(binary, header, spec)
+        elif spec.is_windows:
+            if not header.startswith(b"MZ") or len(header) < 64:
+                raise RuntimeError("llama-server is not a Windows PE executable.")
+            pe_offset = struct.unpack_from("<I", header, 60)[0]
+            if pe_offset > 1_048_576:
+                raise RuntimeError("llama-server has an invalid PE header offset.")
+            binary.seek(pe_offset)
+            pe_header = binary.read(6)
+            if not pe_header.startswith(b"PE\0\0") or len(pe_header) < 6:
+                raise RuntimeError("llama-server has an invalid PE header.")
+            machine = struct.unpack_from("<H", pe_header, 4)[0]
+            expected_machine = 0xAA64 if spec.target.startswith("aarch64-") else 0x8664
+        else:
+            if header[:4] != b"\xcf\xfa\xed\xfe" or len(header) < 8:
+                raise RuntimeError("llama-server requires a thin 64-bit macOS Mach-O executable.")
+            machine = struct.unpack_from("<I", header, 4)[0]
+            expected_machine = 0x0100000C if spec.target.startswith("aarch64-") else 0x01000007
+        if machine != expected_machine:
+            raise RuntimeError(f"llama-server CPU architecture does not match {spec.target}.")
+
+
+def verify_musl_elf_interpreter(binary, header: bytes, spec: TargetSpec) -> None:
+    """A glibc-linked ELF is not a valid Linux MUSL release input."""
+    program_offset = struct.unpack_from("<Q", header, 32)[0]
+    entry_size = struct.unpack_from("<H", header, 54)[0]
+    entry_count = struct.unpack_from("<H", header, 56)[0]
+    if not entry_count:
+        return  # A statically linked executable has no interpreter.
+    if not program_offset or entry_size < 56:
+        raise RuntimeError("llama-server has an invalid ELF program header table.")
+    for index in range(entry_count):
+        binary.seek(program_offset + index * entry_size)
+        entry = binary.read(56)
+        if len(entry) != 56:
+            raise RuntimeError("llama-server has a truncated ELF program header table.")
+        if struct.unpack_from("<I", entry)[0] != 3:  # PT_INTERP
+            continue
+        offset = struct.unpack_from("<Q", entry, 8)[0]
+        size = struct.unpack_from("<Q", entry, 32)[0]
+        if not 1 <= size <= 4096:
+            raise RuntimeError("llama-server has an invalid ELF interpreter.")
+        binary.seek(offset)
+        interpreter = binary.read(size)
+        if len(interpreter) != size or not interpreter.endswith(b"\0"):
+            raise RuntimeError("llama-server has a truncated ELF interpreter.")
+        expected = (
+            b"/lib/ld-musl-aarch64.so.1\0"
+            if spec.target.startswith("aarch64-")
+            else b"/lib/ld-musl-x86_64.so.1\0"
+        )
+        if interpreter != expected:
+            raise RuntimeError("llama-server Linux MUSL target has an incompatible interpreter.")
+        return
 
 
 def prepare_package_dir(package_dir: Path, *, force: bool) -> None:
@@ -38,6 +120,12 @@ def build_package_dir(
     spec: TargetSpec,
     inputs: PackageInputs,
 ) -> None:
+    if inputs.llama_server_bin is not None:
+        if not variant.llama_cpp_allowed:
+            raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
+        verify_llama_server_input(inputs.llama_server_bin, inputs.llama_server_sha256, spec)
+    elif inputs.llama_server_sha256 is not None:
+        raise RuntimeError("Bundling llama-server requires both binary and SHA-256.")
     bin_dir = package_dir / "bin"
     resources_dir = package_dir / "codex-resources"
     path_dir = package_dir / "codex-path"
@@ -98,6 +186,23 @@ def build_package_dir(
             is_windows=True,
         )
 
+    if inputs.llama_server_bin is not None:
+        copy_executable(
+            inputs.llama_server_bin,
+            resources_dir / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name,
+            is_windows=spec.is_windows,
+        )
+        for name in LLAMA_CPP_NOTICES:
+            notice = inputs.llama_server_bin.parent / name
+            if not notice.is_file() or not notice.read_bytes().strip():
+                raise RuntimeError(
+                    f"llama-server requires the nonempty MIT notice {name} "
+                    "beside its executable."
+                )
+            shutil.copyfile(notice, resources_dir / LLAMA_CPP_RESOURCE_PATH / name)
+    elif inputs.llama_server_bin is not None:
+        raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
+
     metadata = {
         "layoutVersion": LAYOUT_VERSION,
         "version": version,
@@ -109,6 +214,17 @@ def build_package_dir(
     }
     if variant.managed_codex_required:
         metadata["managedCodex"] = f"bin/{variant.managed_codex_name(spec)}"
+    if inputs.llama_server_bin is not None:
+        metadata["llamaServer"] = str(
+            Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name
+        )
+        metadata["llamaServerSha256"] = inputs.llama_server_sha256.lower()
+        metadata["llamaServerNotices"] = {
+            name: hashlib.sha256(
+                (resources_dir / LLAMA_CPP_RESOURCE_PATH / name).read_bytes()
+            ).hexdigest()
+            for name in LLAMA_CPP_NOTICES
+        }
     write_json(package_dir / "codex-package.json", metadata)
 
 
@@ -167,6 +283,23 @@ def validate_package_dir(
         required_files.append(managed_codex_path)
         executable_files.append(managed_codex_path)
 
+    if "llamaServer" in metadata:
+        if not variant.llama_cpp_allowed:
+            raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
+        llama_server_path = (
+            Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name
+        )
+        required_files.append(llama_server_path)
+        executable_files.append(llama_server_path)
+        required_files.extend(
+            Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / name
+            for name in LLAMA_CPP_NOTICES
+        )
+    elif variant.llama_cpp_allowed:
+        unexpected = package_dir / "codex-resources" / LLAMA_CPP_RESOURCE_PATH
+        if unexpected.exists():
+            raise RuntimeError("Unbundled Open Interpreter package contains llama-server resources")
+
     if include_zsh:
         zsh_path = Path("codex-resources") / ZSH_RESOURCE_PATH
         required_files.append(zsh_path)
@@ -188,6 +321,26 @@ def validate_package_dir(
         path = package_dir / relative_file
         if not path.is_file():
             raise RuntimeError(f"Missing package file: {relative_file}")
+
+    if "llamaServer" in metadata:
+        if metadata.get("llamaServer") != str(llama_server_path):
+            raise RuntimeError("Invalid packaged llama-server path in metadata")
+        for name in LLAMA_CPP_NOTICES:
+            notice = package_dir / llama_server_path.parent / name
+            if not notice.read_bytes().strip():
+                raise RuntimeError(f"Empty packaged MIT notice: {name}")
+        verify_llama_server_input(
+            package_dir / llama_server_path, metadata.get("llamaServerSha256"), spec
+        )
+        notices = metadata.get("llamaServerNotices")
+        if not isinstance(notices, dict) or set(notices) != set(LLAMA_CPP_NOTICES):
+            raise RuntimeError("Missing packaged llama-server notice digests")
+        for name in LLAMA_CPP_NOTICES:
+            actual = hashlib.sha256(
+                (package_dir / llama_server_path.parent / name).read_bytes()
+            ).hexdigest()
+            if notices[name] != actual:
+                raise RuntimeError(f"Packaged llama-server notice SHA-256 mismatch: {name}")
 
     if not spec.is_windows:
         for relative_file in executable_files:

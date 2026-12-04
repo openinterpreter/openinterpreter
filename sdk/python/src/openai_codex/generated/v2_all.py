@@ -108,6 +108,46 @@ class AdditionalNetworkPermissions(BaseModel):
     enabled: bool | None = None
 
 
+class AgentCallerPolicyAvailability(Enum):
+    available = "available"
+    unavailable = "unavailable"
+    notfound = "notfound"
+
+
+class AgentCallerPolicyKeyPresence(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    interpreter_caller_token: Annotated[bool, Field(alias="interpreterCallerToken")]
+    interpreter_cli_path: Annotated[bool, Field(alias="interpreterCliPath")]
+    interpreter_cli_server_connection: Annotated[
+        bool, Field(alias="interpreterCliServerConnection")
+    ]
+    path: bool
+
+
+class AgentCallerPolicyRepairValues(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    interpreter_caller_token: Annotated[str | None, Field(alias="interpreterCallerToken")] = None
+    interpreter_cli_path: Annotated[str | None, Field(alias="interpreterCliPath")] = None
+    interpreter_cli_server_connection: Annotated[
+        str | None, Field(alias="interpreterCliServerConnection")
+    ] = None
+    path: str | None = None
+
+
+class AgentCallerPolicyUnavailableReason(Enum):
+    caller_not_owner = "caller_not_owner"
+    thread_not_loaded = "thread_not_loaded"
+    thread_active = "thread_active"
+    pending_incompatible_work = "pending_incompatible_work"
+    stale_generation = "stale_generation"
+    runtime_unsupported = "runtime_unsupported"
+    state_unavailable = "state_unavailable"
+
+
 class AgentGoalAvailability(Enum):
     available = "available"
     unavailable = "unavailable"
@@ -2295,6 +2335,28 @@ class InterpreterHarness(BaseModel):
     label: str
 
 
+class InterpreterHarnessArgumentsInspectParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    harness: str | None = None
+    model: str
+    provider_id: Annotated[str, Field(alias="providerId")]
+
+
+class InterpreterHarnessArgumentsInspectResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    arguments: Annotated[
+        Any,
+        Field(description="Effective, read-only values from core; not a parallel settings store."),
+    ]
+    harness: str
+    model: str
+    provider_id: Annotated[str, Field(alias="providerId")]
+
+
 class InterpreterHarnessListParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -2323,6 +2385,30 @@ class InterpreterHarnessSetResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+
+
+class InterpreterLocalModelDownload(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    downloaded: bool
+    model: str
+    size_label: Annotated[str, Field(alias="sizeLabel")]
+
+
+class InterpreterModelAcquireParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    model: str
+
+
+class InterpreterModelAcquireResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    model: str
+    size_bytes: Annotated[int, Field(alias="sizeBytes", ge=0)]
 
 
 class InterpreterModelListParams(BaseModel):
@@ -5429,6 +5515,28 @@ class ThreadGoalDocument(BaseModel):
     sha256: str
 
 
+class ThreadGoalDocumentCreateAdmissionState(RootModel[Literal["noGoal"]]):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    root: Annotated[
+        Literal["noGoal"],
+        Field(
+            description="The initial-create admission state is intentionally closed: the caller must say it observed a genuine absent Goal, not send null fields."
+        ),
+    ]
+
+
+class ThreadGoalDocumentCreatePrecondition1(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    admission_state: Annotated[
+        ThreadGoalDocumentCreateAdmissionState, Field(alias="admissionState")
+    ]
+    kind: Literal["absent"]
+
+
 class ThreadGoalGetParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7523,6 +7631,17 @@ class InterpreterModelListRequest(BaseModel):
     params: InterpreterModelListParams
 
 
+class InterpreterModelAcquireRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/model/acquire"], Field(title="Interpreter/model/acquireRequestMethod")
+    ]
+    params: InterpreterModelAcquireParams
+
+
 class InterpreterHarnessListRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7532,6 +7651,18 @@ class InterpreterHarnessListRequest(BaseModel):
         Literal["interpreter/harness/list"], Field(title="Interpreter/harness/listRequestMethod")
     ]
     params: InterpreterHarnessListParams
+
+
+class InterpreterHarnessArgumentsInspectRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/harness/arguments/inspect"],
+        Field(title="Interpreter/harness/arguments/inspectRequestMethod"),
+    ]
+    params: InterpreterHarnessArgumentsInspectParams
 
 
 class InterpreterHarnessSetRequest(BaseModel):
@@ -8626,6 +8757,7 @@ class HooksListResponse(BaseModel):
 
 class InterpreterModelSetParams(BaseModel):
     model_config = ConfigDict(
+        extra="forbid",
         populate_by_name=True,
     )
     model: str
@@ -9909,6 +10041,31 @@ class ThreadGoalClearParams(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
+class ThreadGoalDocumentCreatePrecondition2(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    expected_goal_id: Annotated[str, Field(alias="expectedGoalId")]
+    expected_lifecycle_revision: Annotated[int, Field(alias="expectedLifecycleRevision")]
+    expected_mission_revision: Annotated[int, Field(alias="expectedMissionRevision")]
+    expected_status: Annotated[ThreadGoalStatus, Field(alias="expectedStatus")]
+    kind: Literal["completed"]
+
+
+class ThreadGoalDocumentCreatePrecondition(
+    RootModel[ThreadGoalDocumentCreatePrecondition1 | ThreadGoalDocumentCreatePrecondition2]
+):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    root: Annotated[
+        ThreadGoalDocumentCreatePrecondition1 | ThreadGoalDocumentCreatePrecondition2,
+        Field(
+            description="The one canonical file-backed Goal creation precondition. `absent` is an explicit authenticated no-Goal admission state; it is never inferred from an unavailable, denied, timed-out, or unloaded read. `completed` requires the exact four-field predecessor tuple."
+        ),
+    ]
+
+
 class ThreadGoalRevision(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9927,7 +10084,7 @@ class ThreadGoalSetParams(BaseModel):
         str | None,
         Field(
             alias="expectedGoalId",
-            description="All four expected fields are required together for an atomic Goal CAS. Objective and token-budget edits are included in the same transaction; mission_revision advances for those edits and lifecycle_revision advances for every successful mutation. Omit all four for legacy unconditional set.",
+            description="All four expected fields are required together for an atomic Goal CAS when an existing Goal is being changed. Objective and token-budget edits are included in the same transaction; mission_revision advances for those edits and lifecycle_revision advances for every successful mutation. Omit all four only when the authoritative read found no Goal and this request is creating the first Goal.",
         ),
     ] = None
     expected_lifecycle_revision: Annotated[int | None, Field(alias="expectedLifecycleRevision")] = (
@@ -11054,6 +11211,13 @@ class InterpreterModelListResponse(BaseModel):
         populate_by_name=True,
     )
     data: list[Model]
+    local_downloads: Annotated[
+        list[InterpreterLocalModelDownload] | None,
+        Field(
+            alias="localDownloads",
+            description="Local GGUF availability is inspected through the same model catalog response.",
+        ),
+    ] = None
 
 
 class ListMcpServerStatusResponse(BaseModel):
@@ -12716,8 +12880,10 @@ class ClientRequest(
         | InterpreterProviderListRequest
         | InterpreterProviderSetRequest
         | InterpreterModelListRequest
+        | InterpreterModelAcquireRequest
         | InterpreterModelSetRequest
         | InterpreterHarnessListRequest
+        | InterpreterHarnessArgumentsInspectRequest
         | InterpreterHarnessSetRequest
         | ExperimentalFeatureListRequest
         | PermissionProfileListRequest
@@ -12829,8 +12995,10 @@ class ClientRequest(
         | InterpreterProviderListRequest
         | InterpreterProviderSetRequest
         | InterpreterModelListRequest
+        | InterpreterModelAcquireRequest
         | InterpreterModelSetRequest
         | InterpreterHarnessListRequest
+        | InterpreterHarnessArgumentsInspectRequest
         | InterpreterHarnessSetRequest
         | ExperimentalFeatureListRequest
         | PermissionProfileListRequest

@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Inspect effective harness inputs without changing the active configuration.",
+  "properties": {
+    "harness": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "model": {
+      "type": "string"
+    },
+    "providerId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "model",
+    "providerId"
+  ],
+  "title": "InterpreterHarnessArgumentsInspectParams",
+  "type": "object"
+}
