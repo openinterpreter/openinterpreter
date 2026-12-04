@@ -297,6 +297,30 @@
     }
   },
   "provider_model_metadata_overrides": {
+    "minimax": {
+      "MiniMax-M4": {
+        "description": "Reasoning \u2022 Tool calling",
+        "input_modalities": ["text"]
+      }
+    },
+    "minimax-cn": {
+      "MiniMax-M4": {
+        "description": "Reasoning \u2022 Tool calling",
+        "input_modalities": ["text"]
+      }
+    },
+    "minimax-coding-plan": {
+      "MiniMax-M4": {
+        "description": "Reasoning \u2022 Tool calling",
+        "input_modalities": ["text"]
+      }
+    },
+    "minimax-cn-coding-plan": {
+      "MiniMax-M4": {
+        "description": "Reasoning \u2022 Tool calling",
+        "input_modalities": ["text"]
+      }
+    },
     "moonshotai": {
       "kimi-k3": {
         "thinking_toggle": true,
