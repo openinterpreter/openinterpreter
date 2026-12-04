@@ -50,6 +50,7 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
         self.assertIn("-DBUILD_SHARED_LIBS=OFF", build_script)
         self.assertIn("-DGGML_METAL_EMBED_LIBRARY=ON", build_script)
         self.assertIn("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", build_script)
+        self.assertIn('if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then\n      cmake_args+=(-DGGML_NATIVE=ON)', build_script)
         self.assertIn("-static", build_script)
         for workflow in RELEASE_WORKFLOWS:
             self.assertIn('llama_server_artifacts.py" fetch', workflow.read_text(encoding="utf-8"))

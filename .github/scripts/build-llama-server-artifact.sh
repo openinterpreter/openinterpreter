@@ -41,6 +41,11 @@ case "$TARGET" in
     ;;
   x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
     cmake_args+=(-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DGGML_METAL=OFF)
+    # Upstream's MSVC ARM backend requires native ARM code generation; it
+    # rejects GGML_NATIVE=OFF at configure time on windows-11-arm.
+    if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
+      cmake_args+=(-DGGML_NATIVE=ON)
+    fi
     ;;
   *) echo "Unsupported target: $TARGET" >&2; exit 1 ;;
 esac
