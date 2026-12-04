@@ -230,7 +230,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (m.method === 'turn/interrupt') {
     send({ id: m.id, result: {} });
-    send({ method: 'turn/completed', params: { threadId: 't', turn: { id: m.params.turnId, status: 'interrupted' } } });
+    setTimeout(() => send({ method: 'turn/completed', params: { threadId: 't', turn: { id: m.params.turnId, status: 'interrupted' } } }), 1000);
   }
 }`,
   );
@@ -252,23 +252,31 @@ for await (const line of createInterface({ input: process.stdin })) {
     ).unref();
   });
   await ready;
-  async function turn(prompt) {
-    const result = await fetch("http://127.0.0.1:8787/chat", {
-      method: "POST",
-      headers: {
-        "Host": "127.0.0.1:8787",
-        "Origin": "http://127.0.0.1:8787",
-        "Content-Type": "text/plain",
-      },
-      body: prompt,
-    });
+  async function turn(prompt, { waitForDrain = false } = {}) {
+    let result;
+    for (let attempt = 0; ; attempt++) {
+      result = await fetch("http://127.0.0.1:8787/chat", {
+        method: "POST",
+        headers: {
+          "Host": "127.0.0.1:8787",
+          "Origin": "http://127.0.0.1:8787",
+          "Content-Type": "text/plain",
+        },
+        body: prompt,
+      });
+      if (!waitForDrain || result.status !== 409 || attempt >= 40) break;
+      // A 409 means this request was not admitted; wait for the prior
+      // interruption's terminal notification before trying it again.
+      assert.equal(await result.text(), "Wait for the current turn");
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
     assert.equal(result.status, 200);
     return (await result.text()).trim().split("\n").map(JSON.parse);
   }
   assert.equal((await turn("short")).at(-1).type, "done");
   assert.match((await turn("large")).at(-1).text, /64 KiB/);
-  assert.match((await turn("early")).at(-1).text, /Too many early events/);
-  assert.equal((await turn("short")).at(-1).type, "done");
+  assert.match((await turn("early", { waitForDrain: true })).at(-1).text, /Too many early events/);
+  assert.equal((await turn("short", { waitForDrain: true })).at(-1).type, "done");
 } finally {
   child?.kill();
   rmSync(dir, { recursive: true, force: true });

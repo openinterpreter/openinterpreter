@@ -153,6 +153,78 @@ async fn admission_claim_is_unique_across_runtimes_and_survives_dispatch() {
 }
 
 #[tokio::test]
+async fn starting_admission_is_reconciled_without_returning_to_pending_queue() {
+    let (runtime, thread_id) = runtime_with_thread().await;
+    let admission = runtime
+        .thread_queue()
+        .enqueue_admission(
+            thread_id,
+            r#"{"task":"response-loss"}"#,
+            "response-loss",
+            r#"{"goal_id":"goal-a","mission_revision":1,"objective":"mission A","status":"active"}"#,
+            "queue",
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        runtime
+            .thread_queue()
+            .mark_admission_starting(thread_id, &admission.id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        runtime
+            .thread_queue()
+            .list_page(thread_id, 0, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a claimed admission must never be retried as pending"
+    );
+    let starting = runtime
+        .thread_queue()
+        .list_starting_admissions(thread_id)
+        .await
+        .unwrap();
+    assert_eq!(1, starting.len());
+    assert_eq!("response-loss", starting[0].admission_id);
+
+    // A cold reopen must retain the claim so recovery can reconcile the
+    // native client receipt without moving the row back to the pending queue.
+    let reopened = StateRuntime::init(runtime.sqlite().clone(), "test-provider".to_string())
+        .await
+        .unwrap();
+    let reopened_starting = reopened
+        .thread_queue()
+        .list_starting_admissions(thread_id)
+        .await
+        .unwrap();
+    assert_eq!(1, reopened_starting.len());
+    assert_eq!(admission.id, reopened_starting[0].id);
+
+    // Reconciliation attaches the exact native receipt later; it is not a
+    // permission to enqueue the same admission again.
+    assert!(
+        reopened
+            .thread_queue()
+            .mark_admission_started(thread_id, &admission.id, "native-turn")
+            .await
+            .unwrap()
+    );
+    assert!(
+        reopened
+            .thread_queue()
+            .list_starting_admissions(thread_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn terminal_completion_proof_survives_reopen_and_cannot_be_borrowed_by_goal_b() {
     let (runtime, thread_id) = runtime_with_thread().await;
     let other = StateRuntime::init(runtime.sqlite().clone(), "test-provider".to_string())

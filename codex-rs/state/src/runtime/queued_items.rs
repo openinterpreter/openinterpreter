@@ -265,6 +265,35 @@ impl SqliteQueueStore {
             .collect()
     }
 
+    /// List claims persisted immediately before Core was called. A resumed
+    /// thread may reconcile these rows against Core's reconstructed client-ID
+    /// receipt; the rows are deliberately excluded from pending dispatch.
+    pub async fn list_starting_admissions(
+        &self,
+        thread_id: ThreadId,
+    ) -> anyhow::Result<Vec<QueuedAdmissionRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, thread_id, payload_json, admission_id,
+                    admission_goal_binding_json, admission_state,
+                    admission_blocker, dispatched_at_ms,
+                    dispatch_attempt_at_ms, dispatch_turn_id,
+                    admission_dispatch_mode, admission_expected_turn_id,
+                    admission_terminal_outcome, admission_terminal_turn_id,
+                    admission_terminal_goal_id, admission_terminal_mission_revision,
+                    admission_terminal_lifecycle_revision, admission_terminal_objective,
+                    admission_terminal_at_ms
+             FROM queued_items
+             WHERE thread_id = ? AND admission_state = 'starting'
+             ORDER BY queue_order, created_at_ms, id",
+        )
+        .bind(thread_id.to_string())
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        rows.iter()
+            .map(QueuedAdmissionRecord::try_from_row)
+            .collect()
+    }
+
     pub async fn mark_admission_dispatched(
         &self,
         thread_id: ThreadId,

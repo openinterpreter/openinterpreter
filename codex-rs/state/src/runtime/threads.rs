@@ -427,7 +427,7 @@ ON CONFLICT(child_thread_id) DO NOTHING
         cwd: Option<&Path>,
     ) -> anyhow::Result<Option<crate::ThreadMetadata>> {
         let mut builder = QueryBuilder::<Sqlite>::new("");
-        push_thread_select_columns(&mut builder);
+        push_thread_select_columns(&mut builder, false);
         builder.push(" FROM threads");
         push_thread_filters(
             &mut builder,
@@ -471,7 +471,18 @@ ON CONFLICT(child_thread_id) DO NOTHING
         page_size: usize,
         filters: ThreadFilterOptions<'_>,
     ) -> anyhow::Result<crate::ThreadsPage> {
-        self.list_threads_matching(page_size, filters, /*relation_filter*/ None)
+        self.list_threads_matching(page_size, filters, /*relation_filter*/ None, false)
+            .await
+    }
+
+    /// Metadata-only census, including rows with no extracted preview. Callers
+    /// must opt in explicitly; ordinary UI listing keeps its preview filter.
+    pub async fn list_threads_including_empty_preview(
+        &self,
+        page_size: usize,
+        filters: ThreadFilterOptions<'_>,
+    ) -> anyhow::Result<crate::ThreadsPage> {
+        self.list_threads_matching(page_size, filters, /*relation_filter*/ None, true)
             .await
     }
 
@@ -497,7 +508,7 @@ ON CONFLICT(child_thread_id) DO NOTHING
         relation_filter: crate::ThreadRelationFilter,
         filters: ThreadFilterOptions<'_>,
     ) -> anyhow::Result<crate::ThreadsPage> {
-        self.list_threads_matching(page_size, filters, Some(relation_filter))
+        self.list_threads_matching(page_size, filters, Some(relation_filter), false)
             .await
     }
 
@@ -506,18 +517,25 @@ ON CONFLICT(child_thread_id) DO NOTHING
         page_size: usize,
         filters: ThreadFilterOptions<'_>,
         relation_filter: Option<crate::ThreadRelationFilter>,
+        include_empty_preview: bool,
     ) -> anyhow::Result<crate::ThreadsPage> {
         let limit = page_size.saturating_add(1);
 
         let mut builder = QueryBuilder::<Sqlite>::new("");
-        push_list_threads_query(&mut builder, filters, relation_filter, limit);
+        push_list_threads_query_with_preview(
+            &mut builder,
+            filters,
+            relation_filter,
+            limit,
+            include_empty_preview,
+        );
 
         let rows = builder.build().fetch_all(self.pool.as_ref()).await?;
         let mut items = Vec::with_capacity(rows.len());
         let mut parent_thread_ids = std::collections::HashMap::new();
         for row in rows {
             let item = ThreadRow::try_from_row(&row).and_then(ThreadMetadata::try_from)?;
-            if relation_filter.is_some()
+            if (relation_filter.is_some() || include_empty_preview)
                 && let Some(parent_thread_id) =
                     row.try_get::<Option<String>, _>("parent_thread_id")?
             {
@@ -531,7 +549,11 @@ ON CONFLICT(child_thread_id) DO NOTHING
                 parent_thread_ids.remove(&overflow_item.id);
             }
             items.last().and_then(|item| {
-                anchor_from_item(item, filters.sort_key, relation_filter.is_some())
+                anchor_from_item(
+                    item,
+                    filters.sort_key,
+                    relation_filter.is_some() || include_empty_preview,
+                )
             })
         } else {
             None
@@ -1215,6 +1237,16 @@ fn push_list_threads_query(
     relation_filter: Option<crate::ThreadRelationFilter>,
     limit: usize,
 ) {
+    push_list_threads_query_with_preview(builder, filters, relation_filter, limit, false);
+}
+
+fn push_list_threads_query_with_preview(
+    builder: &mut QueryBuilder<Sqlite>,
+    filters: ThreadFilterOptions<'_>,
+    relation_filter: Option<crate::ThreadRelationFilter>,
+    limit: usize,
+    include_empty_preview: bool,
+) {
     if let Some(crate::ThreadRelationFilter::DescendantsOf(ancestor_thread_id)) = relation_filter {
         builder.push(
             r#"
@@ -1235,7 +1267,7 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
 "#,
         );
     }
-    push_thread_select_columns(builder);
+    push_thread_select_columns(builder, include_empty_preview);
     // SQLite may otherwise reorder these joins and scan the global timestamp index before
     // checking the relationship. CROSS JOIN keeps the selective edge/subtree traversal first.
     match relation_filter {
@@ -1245,9 +1277,13 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
         Some(crate::ThreadRelationFilter::DescendantsOf(_)) => builder.push(
             ", subtree.parent_thread_id AS parent_thread_id\nFROM subtree\nCROSS JOIN threads ON threads.id = subtree.child_thread_id",
         ),
+        None if include_empty_preview => builder.push(
+            ", listed_edge.parent_thread_id AS parent_thread_id\nFROM threads\nLEFT JOIN thread_spawn_edges AS listed_edge ON listed_edge.child_thread_id = threads.id",
+        ),
         None => builder.push(" FROM threads"),
     };
-    let include_thread_id_tiebreaker = relation_filter.is_some()
+    let include_thread_id_tiebreaker = include_empty_preview
+        || relation_filter.is_some()
         || matches!(
             filters.sort_key,
             SortKey::RecencyAt | SortKey::SectionPosition
@@ -1256,7 +1292,7 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
         builder,
         filters,
         include_thread_id_tiebreaker,
-        /*include_empty_preview*/ relation_filter.is_some(),
+        include_empty_preview || relation_filter.is_some(),
     );
     match relation_filter {
         Some(crate::ThreadRelationFilter::DirectChildrenOf(parent_thread_id)) => {
@@ -1289,7 +1325,7 @@ WITH RECURSIVE subtree(child_thread_id, parent_thread_id) AS (
     );
 }
 
-pub(super) fn push_thread_select_columns(builder: &mut QueryBuilder<Sqlite>) {
+pub(super) fn push_thread_select_columns(builder: &mut QueryBuilder<Sqlite>, metadata_only: bool) {
     builder.push(
         r#"
 SELECT
@@ -1310,13 +1346,27 @@ SELECT
     threads.reasoning_effort,
     threads.cwd,
     threads.cli_version,
-    threads.title,
-    threads.name,
-    threads.preview,
+"#,
+    );
+    if metadata_only {
+        builder.push("    '' AS title, NULL AS name, '' AS preview,\n");
+    } else {
+        builder.push("    threads.title, threads.name, threads.preview,\n");
+    }
+    builder.push(
+        r#"
     threads.sandbox_policy,
     threads.approval_mode,
     threads.tokens_used,
-    threads.first_user_message,
+"#,
+    );
+    if metadata_only {
+        builder.push("    '' AS first_user_message,\n");
+    } else {
+        builder.push("    threads.first_user_message,\n");
+    }
+    builder.push(
+        r#"
     threads.archived_at,
     threads.thread_section_id AS section,
     (
@@ -2355,6 +2405,71 @@ mod tests {
                     "unexpected sorting plan: {plan_details:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_census_masks_text_and_keeps_attached_parent_across_equal_timestamps() {
+        let codex_home = unique_temp_dir();
+        let runtime = StateRuntime::init(
+            crate::SqliteConfig::new_for_testing(codex_home.as_path().abs()),
+            "test-provider".to_string(),
+        )
+        .await
+        .expect("state db should initialize");
+        let parent_id = ThreadId::new();
+        let first_id =
+            ThreadId::from_string("00000000-0000-0000-0000-000000000001").expect("valid id");
+        let second_id =
+            ThreadId::from_string("00000000-0000-0000-0000-000000000002").expect("valid id");
+        for id in [first_id, second_id] {
+            let mut metadata = test_thread_metadata(&codex_home, id, codex_home.clone());
+            metadata.created_at =
+                DateTime::<Utc>::from_timestamp(1_700_000_000, 0).expect("valid timestamp");
+            metadata.updated_at = metadata.created_at;
+            metadata.preview = Some("private preview".to_string());
+            metadata.first_user_message = Some("private first message".to_string());
+            runtime
+                .upsert_thread(&metadata)
+                .await
+                .expect("thread insert");
+        }
+        runtime
+            .upsert_thread_spawn_edge(parent_id, first_id, DirectionalThreadSpawnEdgeStatus::Open)
+            .await
+            .expect("child edge insert");
+        let filters = |anchor| ThreadFilterOptions {
+            archived_only: false,
+            allowed_sources: &[],
+            model_providers: None,
+            cwd_filters: None,
+            section: None,
+            project_id: None,
+            anchor,
+            sort_key: SortKey::CreatedAt,
+            sort_direction: SortDirection::Desc,
+            search_term: None,
+        };
+        let first = runtime
+            .list_threads_including_empty_preview(1, filters(None))
+            .await
+            .expect("first census page");
+        assert_eq!(first.items[0].id, second_id);
+        let second = runtime
+            .list_threads_including_empty_preview(1, filters(first.next_anchor.as_ref()))
+            .await
+            .expect("second census page");
+        assert_eq!(second.items[0].id, first_id);
+        assert_eq!(second.parent_thread_ids.get(&first_id), Some(&parent_id));
+        assert!(second.next_anchor.is_none());
+        for item in first.items.iter().chain(&second.items) {
+            assert!(item.preview.as_deref().unwrap_or_default().is_empty());
+            assert!(
+                item.first_user_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .is_empty()
+            );
         }
     }
 

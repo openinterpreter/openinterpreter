@@ -1188,6 +1188,114 @@ async fn append_rollout_item_to_path_assigns_next_paginated_ordinal() -> std::io
 }
 
 #[tokio::test]
+async fn state_db_only_listing_reports_unavailable_or_mismatched_db() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let rollout = write_session_file(home.path(), "2025-01-03T12-00-00", Uuid::new_v4())?;
+    let other_home = TempDir::new().expect("other temp dir");
+    let mismatched_runtime = codex_state::StateRuntime::init(
+        codex_state::SqliteConfig::new_for_testing(other_home.path().abs()),
+        config.model_provider_id.clone(),
+    )
+    .await
+    .expect("other state db should initialize");
+
+    for context in [None, Some(mismatched_runtime)] {
+        for archived in [false, true] {
+            let result = if archived {
+                RolloutRecorder::list_archived_threads_from_state_db(
+                    context.clone(),
+                    &config,
+                    10,
+                    None,
+                    ThreadSortKey::CreatedAt,
+                    SortDirection::Desc,
+                    &[],
+                    None,
+                    None,
+                    &config.model_provider_id,
+                    None,
+                )
+                .await
+            } else {
+                RolloutRecorder::list_threads_from_state_db(
+                    context.clone(),
+                    &config,
+                    10,
+                    None,
+                    ThreadSortKey::CreatedAt,
+                    SortDirection::Desc,
+                    &[],
+                    None,
+                    None,
+                    &config.model_provider_id,
+                    None,
+                )
+                .await
+            };
+            let err = result.expect_err("unavailable state db must not appear as an empty page");
+            assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        }
+    }
+
+    let valid_runtime =
+        codex_state::StateRuntime::init(config.sqlite.clone(), config.model_provider_id.clone())
+            .await
+            .expect("matching state db should initialize");
+    let empty_archived_page = RolloutRecorder::list_archived_threads_from_state_db(
+        Some(valid_runtime.clone()),
+        &config,
+        10,
+        None,
+        ThreadSortKey::CreatedAt,
+        SortDirection::Desc,
+        &[],
+        None,
+        None,
+        &config.model_provider_id,
+        None,
+    )
+    .await?;
+    assert!(empty_archived_page.items.is_empty());
+
+    valid_runtime.close().await;
+    let query_error = RolloutRecorder::list_threads_from_state_db(
+        Some(valid_runtime),
+        &config,
+        10,
+        None,
+        ThreadSortKey::CreatedAt,
+        SortDirection::Desc,
+        &[],
+        None,
+        None,
+        &config.model_provider_id,
+        None,
+    )
+    .await
+    .expect_err("failed database query must not appear as an empty page");
+    assert_eq!(query_error.kind(), std::io::ErrorKind::Other);
+
+    let fallback = RolloutRecorder::list_threads(
+        None,
+        &config,
+        10,
+        None,
+        ThreadSortKey::CreatedAt,
+        SortDirection::Desc,
+        &[],
+        None,
+        None,
+        &config.model_provider_id,
+        None,
+    )
+    .await?;
+    assert_eq!(fallback.items.len(), 1);
+    assert_eq!(fallback.items[0].path, rollout);
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_threads_db_disabled_does_not_skip_paginated_items() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
     let config = test_config(home.path());

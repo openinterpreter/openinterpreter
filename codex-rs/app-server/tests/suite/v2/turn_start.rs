@@ -4682,6 +4682,8 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
                 project_id: None,
                 cwd: None,
                 use_state_db_only: true,
+                include_empty_preview: false,
+                include_attached_threads: false,
                 search_term: None,
                 parent_thread_id: Some(thread.id.clone()),
                 ancestor_thread_id: None,

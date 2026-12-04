@@ -357,6 +357,8 @@ async fn thread_delete_with_non_local_thread_store_does_not_create_local_persist
                 project_id: None,
                 cwd: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
+                include_attached_threads: false,
                 search_term: None,
                 parent_thread_id: None,
                 ancestor_thread_id: None,

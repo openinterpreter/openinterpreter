@@ -856,6 +856,8 @@ fn latest_session_lookup_params(
             LatestSessionLookupMode::StateDbOnly => true,
             LatestSessionLookupMode::ScanAndRepair => false,
         },
+        include_attached_threads: false,
+        include_empty_preview: false,
         search_term: None,
     }
 }

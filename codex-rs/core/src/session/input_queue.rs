@@ -106,7 +106,7 @@ impl InputQueue {
     }
 
     /// Returns the turn holding input with `client_id`, if this thread accepted it.
-    pub(super) fn accepted_turn_id(&self, client_id: &str) -> Option<String> {
+    pub(crate) fn accepted_turn_id(&self, client_id: &str) -> Option<String> {
         self.accepted_client_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

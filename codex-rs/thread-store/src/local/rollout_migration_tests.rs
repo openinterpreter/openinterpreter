@@ -2255,6 +2255,7 @@ async fn migration_preserves_legacy_displayed_thread_names() {
             search_term: None,
             relation_filter: None,
             use_state_db_only: true,
+            include_empty_preview: false,
         })
         .await
         .expect("list migrated threads");

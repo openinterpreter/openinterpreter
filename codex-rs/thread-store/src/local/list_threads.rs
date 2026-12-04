@@ -87,7 +87,11 @@ pub(super) async fn list_threads(
         .iter()
         .map(|thread| (thread.thread_id, thread.history_mode))
         .collect::<HashMap<_, _>>();
-    let names = resolve_thread_names(store, &thread_history_modes).await;
+    let names = if params.include_empty_preview {
+        HashMap::new()
+    } else {
+        resolve_thread_names(store, &thread_history_modes).await
+    };
     for thread in &mut items {
         if let Some(name) = names.get(&thread.thread_id).cloned() {
             set_thread_name(thread, name);
@@ -253,6 +257,30 @@ pub(super) async fn list_rollout_threads(
     sort_key: codex_rollout::ThreadSortKey,
     sort_direction: codex_rollout::SortDirection,
 ) -> ThreadStoreResult<codex_rollout::ThreadsPage> {
+    if params.include_empty_preview {
+        let page = codex_rollout::state_db::list_threads_db_with_preview(
+            state_db.as_deref(),
+            &config.sqlite,
+            params.page_size,
+            cursor,
+            sort_key,
+            sort_direction,
+            params.allowed_sources.as_slice(),
+            params.model_providers.as_deref(),
+            params.cwd_filters.as_deref(),
+            /*relation_filter*/ None,
+            params.archived,
+            params.section.as_ref().map(Option::as_deref),
+            params.project_id.as_ref().map(Option::as_deref),
+            params.search_term.as_deref(),
+            true,
+        )
+        .await
+        .ok_or_else(|| ThreadStoreError::Internal {
+            message: "complete state DB listing unavailable".to_string(),
+        })?;
+        return Ok(page.into());
+    }
     if params.relation_filter.is_some() || params.section.is_some() || params.project_id.is_some() {
         let relation_filter = params
             .relation_filter
@@ -405,6 +433,7 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
@@ -467,6 +496,7 @@ mod tests {
                 search_term: Some("needle".to_string()),
                 relation_filter: None,
                 use_state_db_only: true,
+                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
@@ -541,6 +571,7 @@ mod tests {
                 search_term: Some("canonical".to_string()),
                 relation_filter: None,
                 use_state_db_only: true,
+                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
@@ -579,6 +610,7 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
             })
             .await
             .expect("active listing");
@@ -597,6 +629,7 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
             })
             .await
             .expect("archived listing");
@@ -651,6 +684,7 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
@@ -730,6 +764,7 @@ mod tests {
             search_term: None,
             relation_filter: None,
             use_state_db_only: true,
+            include_empty_preview: false,
         };
         let page = store
             .list_threads(params.clone())
@@ -784,6 +819,7 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
+                include_empty_preview: false,
             })
             .await
             .expect_err("invalid cursor should fail");

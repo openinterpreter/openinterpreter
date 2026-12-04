@@ -23593,6 +23593,14 @@
             ],
             "description": "Optional cwd filter or filters; when set, only threads whose session cwd exactly matches one of these paths are returned."
           },
+          "includeAttachedThreads": {
+            "description": "Explicitly acknowledge that attached threads belong in this census.",
+            "type": "boolean"
+          },
+          "includeEmptyPreview": {
+            "description": "Request an unarchived-only, metadata-only state DB census, including unarchived rows without a preview. This is not an inventory of archived persisted threads. Requires `archived: false` (or omitted) and an unfiltered all-provider/all-source listing.",
+            "type": "boolean"
+          },
           "limit": {
             "description": "Optional page size; defaults to a reasonable server-side value.",
             "format": "uint32",
@@ -23683,6 +23691,13 @@
             "description": "Opaque cursor to pass as `cursor` when reversing `sortDirection`. This is only populated when the page contains at least one thread. Use it with the opposite `sortDirection`; for timestamp sorts it anchors at the start of the page timestamp so same-second updates are not skipped.",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "completeStateDbList": {
+            "description": "Present and true on every page of an accepted unarchived-only state DB census. Does not attest to archived persisted threads, detached live runtimes, or in-flight work. Omitted for ordinary listings and older servers.",
+            "type": [
+              "boolean",
               "null"
             ]
           },
