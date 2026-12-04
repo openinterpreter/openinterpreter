@@ -147,9 +147,7 @@ fn strip_frontmatter(contents: &str) -> &str {
 }
 
 fn escape_xml_attribute(value: &str) -> String {
-    escape_xml_tags(value)
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
+    escape_xml_tags(&value.replace('&', "&amp;")).replace('"', "&quot;")
 }
 
 fn escape_xml_tags(value: &str) -> String {
@@ -181,6 +179,46 @@ mod tests {
     #[test]
     fn replaces_arguments_placeholder() {
         assert_eq!(expand_skill_body("Raw: $ARGUMENTS", "a & b"), "Raw: a & b");
+    }
+
+    #[tokio::test]
+    async fn loaded_skill_args_attribute_escapes_each_character_once() {
+        let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let session = std::sync::Arc::new(session);
+        let turn = std::sync::Arc::new(turn);
+        let invocation = ToolInvocation {
+            session: std::sync::Arc::clone(&session),
+            turn: std::sync::Arc::clone(&turn),
+            step_context: crate::session::step_context::StepContext::for_test(turn),
+            cancellation_token: tokio_util::sync::CancellationToken::new(),
+            tracker: std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::turn_diff_tracker::TurnDiffTracker::new(),
+            )),
+            call_id: "call-skill".to_string(),
+            tool_name: codex_tools::ToolName::plain("Skill"),
+            source: crate::tools::context::ToolCallSource::Direct,
+            payload: ToolPayload::Function {
+                arguments: serde_json::json!({
+                    "skill": "write-goal",
+                    "args": "Vec<u8> & \"bytes\"",
+                })
+                .to_string(),
+            },
+        };
+
+        handle(invocation).await.expect("builtin skill loads");
+
+        let history = session.clone_history().await;
+        let Some(ResponseItem::Message { content, .. }) = history.raw_items().last() else {
+            panic!("Skill should record the loaded instructions");
+        };
+        let [ContentItem::InputText { text }] = content.as_slice() else {
+            panic!("loaded skill message should be one text item");
+        };
+        assert!(
+            text.contains(r#"args="Vec&lt;u8&gt; &amp; &quot;bytes&quot;">"#),
+            "{text}"
+        );
     }
 
     #[test]
