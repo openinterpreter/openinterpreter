@@ -20,6 +20,15 @@ spec.loader.exec_module(artifacts)
 
 
 class LlamaServerArtifactTest(unittest.TestCase):
+    def test_notice_normalization_preserves_text_across_windows_and_unix(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in artifacts.NOTICE_FILES:
+                (root / name).write_bytes(b"MIT license\r\nCopyright holders\r\n")
+            artifacts.normalize_notices(root)
+            for name in artifacts.NOTICE_FILES:
+                self.assertEqual((root / name).read_bytes(), b"MIT license\nCopyright holders\n")
+
     def test_six_exact_release_targets_and_pinned_source(self) -> None:
         self.assertEqual(len(artifacts.TARGETS), 6)
         self.assertNotIn("x86_64-unknown-linux-gnu", artifacts.TARGETS)

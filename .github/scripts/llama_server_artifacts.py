@@ -24,6 +24,16 @@ TARGETS = frozenset(HOST_RELEASE_TARGETS.values())
 NOTICE_FILES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib")
 
 
+def normalize_notices(directory: Path) -> None:
+    """Keep the exact MIT text identical across Windows and Unix checkouts."""
+    for name in NOTICE_FILES:
+        path = directory / name
+        contents = path.read_bytes().replace(b"\r\n", b"\n")
+        if not contents.strip():
+            raise ValueError(f"empty MIT notice: {name}")
+        path.write_bytes(contents)
+
+
 def binary_name(target: str) -> str:
     if target not in TARGETS:
         raise ValueError(f"unsupported release target: {target}")
@@ -133,8 +143,12 @@ def main() -> None:
     check.add_argument("binary", type=Path)
     fetch = sub.add_parser("fetch")
     fetch.add_argument("target", choices=sorted(TARGETS))
+    normalize = sub.add_parser("normalize-notices")
+    normalize.add_argument("directory", type=Path)
     args = parser.parse_args()
-    if args.operation == "create":
+    if args.operation == "normalize-notices":
+        normalize_notices(args.directory)
+    elif args.operation == "create":
         hashes = {}
         for target in sorted(TARGETS):
             path = args.directory / binary_name(target)
