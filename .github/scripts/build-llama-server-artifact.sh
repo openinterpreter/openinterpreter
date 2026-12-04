@@ -59,6 +59,11 @@ if [[ "$TARGET" == *windows* ]]; then
   suffix=.exe
 fi
 [[ -f "$binary" ]] || { echo "Build did not create $binary" >&2; exit 1; }
+python_command=python3
+if ! command -v python3 >/dev/null 2>&1; then python_command=python; fi
+# Preserve the pre-strip defined-symbol inventory in the target CI log. A
+# negative result cannot prove absence of optimized or header-only components.
+"$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" symbol-linkage "$binary"
 case "$TARGET" in
   *apple*) strip -x "$binary" ;;
   *windows*)
@@ -71,8 +76,6 @@ cp "${source_dir}/LICENSE" "${artifact_dir}/LICENSE-llama.cpp"
 cp "${source_dir}/licenses/LICENSE-jsonhpp" "${artifact_dir}/LICENSE-jsonhpp"
 cp "${source_dir}/vendor/cpp-httplib/LICENSE" "${artifact_dir}/LICENSE-httplib"
 
-python_command=python3
-if ! command -v python3 >/dev/null 2>&1; then python_command=python; fi
 "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" vendor-notices \
   "$source_dir" "${artifact_dir}/LICENSE-vendors"
 "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" normalize-notices "$artifact_dir"

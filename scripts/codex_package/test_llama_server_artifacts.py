@@ -20,6 +20,16 @@ spec.loader.exec_module(artifacts)
 
 
 class LlamaServerArtifactTest(unittest.TestCase):
+    def test_vendor_symbol_inventory_reports_only_defined_prefixes(self) -> None:
+        from subprocess import CompletedProcess
+        with patch.object(artifacts.shutil, "which", return_value="nm"), patch.object(
+            artifacts.subprocess, "run", return_value=CompletedProcess(
+                ["nm"], 0, "0001 T _stbi_load\n         U _ma_init\n0002 T subprocess_create\n", ""
+            ),
+        ):
+            self.assertEqual(artifacts.report_symbol_linkage(Path("llama-server")),
+                             {"stbi_": True, "ma_": False, "subprocess_": True})
+
     def test_thin_macho_dependency_parser_rejects_non_system_dylib(self) -> None:
         def macho(dependency: str) -> bytes:
             name = dependency.encode() + b"\0"
@@ -63,10 +73,18 @@ class LlamaServerArtifactTest(unittest.TestCase):
             notice = dest.read_text(encoding="utf-8")
             self.assertIn("vendor/hash/xxhash/LICENSE", notice)
             self.assertIn("vendor/hash/rotate-bits/LICENSE.md", notice)
+            for name, (repository, blob) in artifacts.UPSTREAM_VENDOR_LICENSES.items():
+                self.assertIn(f"upstream {repository}/LICENSE (Git blob {blob})", notice)
+                self.assertIn(artifacts.upstream_license_text(name, blob), notice)
+            self.assertIn("not independently confirmed byte-identical", notice)
             self.assertNotIn("\r", notice)
             (root / "vendor/hash/xxhash/LICENSE").unlink()
             with self.assertRaises(FileNotFoundError):
                 artifacts.assemble_vendor_notices(root, dest)
+
+    def test_upstream_license_blob_guard_rejects_changed_source(self) -> None:
+        with self.assertRaisesRegex(ValueError, "without source review"):
+            artifacts.upstream_license_text("stb", "0" * 40)
 
     def test_six_exact_release_targets_and_pinned_source(self) -> None:
         self.assertEqual(len(artifacts.TARGETS), 6)

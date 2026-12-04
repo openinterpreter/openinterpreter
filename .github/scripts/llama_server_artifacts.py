@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -32,6 +33,46 @@ VENDOR_LICENSE_PATHS = (
     "licenses/LICENSE-jsonhpp",
 )
 VENDOR_COMPONENTS = ("hash", "miniaudio", "nlohmann", "sheredom", "stb", "cpp-httplib")
+SYMBOL_PREFIXES = ("stbi_", "ma_", "subprocess_")
+# These are separately reviewed upstream default-branch LICENSE resources,
+# not assertions that the held vendored headers contain byte-identical text.
+# Git blob IDs are from the independently checked public upstream resources.
+UPSTREAM_VENDOR_LICENSES = {
+    "miniaudio": ("mackron/miniaudio", "2f9423addfe68aa01449ba885d56d832f04b5e8e"),
+    "stb": ("nothings/stb", "48b774af49c4a552d5593e005da685af27be2f20"),
+    "subprocess": ("sheredom/subprocess.h", "68a49daad8ff7e35068f2b7a97d643aab440eaec"),
+}
+
+
+def upstream_license_text(name: str, blob: str) -> str:
+    path = ROOT / ".github/licenses/llama-server" / f"{name}.LICENSE"
+    contents = path.read_bytes()
+    # The miniaudio upstream blob has no final newline; the checked-in text
+    # adds one for a normal source file without changing the license prose.
+    original = contents[:-1] if name == "miniaudio" else contents
+    git_blob = hashlib.sha1(b"blob " + str(len(original)).encode() + b"\0" + original).hexdigest()
+    if git_blob != blob:
+        raise ValueError(f"upstream {name} license changed without source review")
+    return contents.decode("utf-8")
+
+
+def report_symbol_linkage(binary: Path) -> dict[str, bool]:
+    """Record visible, defined vendor symbols before stripping the release binary.
+
+    An absent symbol is not proof that an optimized or inlined component was
+    never linked; the third-party notices are bundled regardless of this report.
+    """
+    nm = shutil.which("llvm-nm") or shutil.which("nm")
+    if nm is None:
+        raise ValueError("nm or llvm-nm is required for pre-strip vendor linkage inventory")
+    result = subprocess.run([nm, "-C", str(binary)], check=True, text=True,
+                            capture_output=True)
+    lines = result.stdout.splitlines()
+    report = {prefix: any(re.search(r"\s_?" + re.escape(prefix), line) and
+                          not re.search(r"\s[Uu]\s", line) for line in lines)
+              for prefix in SYMBOL_PREFIXES}
+    print(json.dumps({"binary": binary.name, "defined_symbol_prefixes": report}, sort_keys=True))
+    return report
 
 
 def assemble_vendor_notices(source: Path, destination: Path) -> None:
@@ -44,13 +85,16 @@ def assemble_vendor_notices(source: Path, destination: Path) -> None:
                     *(str(path.relative_to(source)) for path in (source / "vendor").rglob("LICENSE*"))})
     pieces = ["llama.cpp b12774 third-party vendor license inventory\n",
               "Bundled source components: " + ", ".join(VENDOR_COMPONENTS) + "\n",
-              "Header-only public-domain declarations require separate source review.\n"]
+              "Supplemental default-branch upstream LICENSE texts are not independently confirmed byte-identical to b12774 vendored header notices.\n"]
     for name in paths:
         path = source / name
         contents = path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
         if not contents.strip():
             raise ValueError(f"empty upstream vendor notice: {name}")
         pieces.extend((f"\n===== {name} =====\n", contents, "\n"))
+    for name, (repository, blob) in UPSTREAM_VENDOR_LICENSES.items():
+        pieces.extend((f"\n===== upstream {repository}/LICENSE (Git blob {blob}) =====\n",
+                       upstream_license_text(name, blob), "\n"))
     destination.write_text("".join(pieces), encoding="utf-8")
 
 
@@ -210,11 +254,15 @@ def main() -> None:
     vendor = sub.add_parser("vendor-notices")
     vendor.add_argument("source", type=Path)
     vendor.add_argument("destination", type=Path)
+    linkage = sub.add_parser("symbol-linkage")
+    linkage.add_argument("binary", type=Path)
     args = parser.parse_args()
     if args.operation == "normalize-notices":
         normalize_notices(args.directory)
     elif args.operation == "vendor-notices":
         assemble_vendor_notices(args.source, args.destination)
+    elif args.operation == "symbol-linkage":
+        report_symbol_linkage(args.binary)
     elif args.operation == "create":
         hashes = {}
         for target in sorted(TARGETS):
