@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Fail-closed manifest and target checks for the pinned llama-server release."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+os.environ.setdefault("CODEX_REPO_ROOT", str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+from codex_package.layout import verify_llama_server_input  # noqa: E402
+from codex_package.targets import HOST_RELEASE_TARGETS, TARGET_SPECS  # noqa: E402
+
+SOURCE_COMMIT = "171527522610996f5f0acf12334e185156ca8f44"
+SOURCE_TAG = "b12774"
+RELEASE_TAG = "llama-server-b12774-v1"
+TARGETS = frozenset(HOST_RELEASE_TARGETS.values())
+NOTICE_FILES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib")
+
+
+def binary_name(target: str) -> str:
+    if target not in TARGETS:
+        raise ValueError(f"unsupported release target: {target}")
+    return f"llama-server-{target}{TARGET_SPECS[target].exe_suffix}"
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def windows_imports(path: Path) -> set[str]:
+    data = path.read_bytes()
+    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+    if data[pe_offset : pe_offset + 4] != b"PE\0\0":
+        raise ValueError("invalid Windows PE header")
+    sections = struct.unpack_from("<H", data, pe_offset + 6)[0]
+    optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
+    optional = pe_offset + 24
+    if struct.unpack_from("<H", data, optional)[0] != 0x20B:
+        raise ValueError("Windows llama-server must be PE32+")
+    import_rva, import_size = struct.unpack_from("<II", data, optional + 112 + 8)
+    if not import_rva or not import_size:
+        raise ValueError("Windows llama-server has no import directory")
+    section_table = optional + optional_size
+    section_info = [struct.unpack_from("<IIII", data, section_table + index * 40 + 8)
+                    for index in range(sections)]
+
+    def offset(rva: int) -> int:
+        for virtual_size, address, raw_size, raw_offset in section_info:
+            if address <= rva < address + max(virtual_size, raw_size):
+                result = raw_offset + rva - address
+                if result < len(data):
+                    return result
+        raise ValueError(f"invalid Windows import RVA: {rva}")
+
+    imports = set()
+    start = offset(import_rva)
+    for pos in range(start, min(start + import_size, len(data) - 19), 20):
+        descriptor = struct.unpack_from("<IIIII", data, pos)
+        if not any(descriptor):
+            return imports
+        name_offset = offset(descriptor[3])
+        end = data.find(b"\0", name_offset)
+        if end < 0:
+            raise ValueError("unterminated Windows import name")
+        imports.add(data[name_offset:end].decode("ascii").lower())
+    raise ValueError("unterminated Windows import table")
+
+
+def check_closure(path: Path, target: str) -> None:
+    if "linux" in target:
+        dynamic = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True, check=False)
+        if dynamic.returncode and "There is no dynamic section" not in dynamic.stderr:
+            raise ValueError(f"readelf could not inspect {path}: {dynamic.stderr}")
+        if re.search(r"\(NEEDED\)|\(RPATH\)|\(RUNPATH\)", dynamic.stdout):
+            raise ValueError("Linux llama-server must have no external shared-library dependencies")
+    elif "apple" in target:
+        lines = subprocess.check_output(["otool", "-L", str(path)], text=True).splitlines()[1:]
+        for line in lines:
+            dependency = line.strip().split(" ", 1)[0]
+            if not dependency.startswith(("/usr/lib/", "/System/Library/")):
+                raise ValueError(f"macOS llama-server needs a non-system dylib: {dependency}")
+    else:
+        # The static MSVC CRT and no-OpenMP flags are enforced at build time;
+        # inspect the import table as well so they cannot silently regress.
+        imports = windows_imports(path)
+        forbidden = {"vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcrt.dll",
+                     "ucrtbase.dll", "libomp.dll", "llama-server-impl.dll"}
+        runtime_imports = {name for name in imports if name in forbidden or
+                           name.startswith(("api-ms-win-crt-", "libggml", "libllama"))}
+        if runtime_imports:
+            raise ValueError(f"Windows llama-server has non-standalone imports: {sorted(runtime_imports)}")
+
+
+def check_binary(path: Path, target: str, sha256: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        raise ValueError("manifest SHA256 must be lower-case hex")
+    verify_llama_server_input(path, sha256, TARGET_SPECS[target])
+    check_closure(path, target)
+
+
+def load_manifest(path: Path) -> dict:
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if manifest.get("sourceTag") != SOURCE_TAG or manifest.get("sourceCommit") != SOURCE_COMMIT:
+        raise ValueError("llama.cpp source revision differs from pinned build")
+    if manifest.get("releaseTag") != RELEASE_TAG:
+        raise ValueError("llama-server release tag differs from pinned build")
+    if set(manifest.get("sha256", {})) != TARGETS:
+        raise ValueError("manifest must cover exactly the six release targets")
+    if set(manifest.get("notices", {})) != set(NOTICE_FILES):
+        raise ValueError("manifest must pin all bundled MIT notices")
+    return manifest
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="operation", required=True)
+    create = sub.add_parser("create")
+    create.add_argument("directory", type=Path)
+    create.add_argument("manifest", type=Path)
+    verify = sub.add_parser("verify")
+    verify.add_argument("manifest", type=Path)
+    verify.add_argument("target", choices=sorted(TARGETS))
+    verify.add_argument("binary", type=Path)
+    check = sub.add_parser("check")
+    check.add_argument("target", choices=sorted(TARGETS))
+    check.add_argument("binary", type=Path)
+    fetch = sub.add_parser("fetch")
+    fetch.add_argument("target", choices=sorted(TARGETS))
+    args = parser.parse_args()
+    if args.operation == "create":
+        hashes = {}
+        for target in sorted(TARGETS):
+            path = args.directory / binary_name(target)
+            sha256 = digest(path)
+            check_binary(path, target, sha256)
+            hashes[target] = sha256
+        manifest = {"sourceTag": SOURCE_TAG, "sourceCommit": SOURCE_COMMIT,
+                    "releaseTag": RELEASE_TAG, "sha256": hashes,
+                    "notices": {name: digest(args.directory / name) for name in NOTICE_FILES}}
+        args.manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    elif args.operation == "check":
+        sha256 = digest(args.binary)
+        check_binary(args.binary, args.target, sha256)
+        print(sha256)
+    elif args.operation == "fetch":
+        if not os.environ.get("GH_TOKEN") or not os.environ.get("GITHUB_REPOSITORY"):
+            raise ValueError("GitHub workflow token and repository are required")
+        directory = Path(os.environ["RUNNER_TEMP"]) / "llama-server" / args.target
+        directory.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["gh", "release", "download", RELEASE_TAG, "--repo", os.environ["GITHUB_REPOSITORY"],
+                        "--dir", str(directory), "--pattern", "manifest.json", "--pattern", binary_name(args.target),
+                        *[option for name in NOTICE_FILES for option in ("--pattern", name)]], check=True)
+        manifest = load_manifest(directory / "manifest.json")
+        binary = directory / binary_name(args.target)
+        sha256 = manifest["sha256"][args.target]
+        check_binary(binary, args.target, sha256)
+        for name in NOTICE_FILES:
+            if digest(directory / name) != manifest["notices"][name]:
+                raise ValueError(f"MIT notice digest mismatch: {name}")
+        output = Path(os.environ["GITHUB_ENV"])
+        with output.open("a", encoding="utf-8") as env_file:
+            env_file.write(f"LLAMA_SERVER_BIN={binary}\nLLAMA_SERVER_SHA256={sha256}\n")
+            env_file.write(f"LLAMA_SERVER_NOTICE_DIR={directory}\n")
+    else:
+        manifest = load_manifest(args.manifest)
+        if args.binary.name != binary_name(args.target):
+            raise ValueError("binary filename does not match target")
+        sha256 = manifest["sha256"][args.target]
+        check_binary(args.binary, args.target, sha256)
+        print(sha256)
+
+
+if __name__ == "__main__":
+    main()

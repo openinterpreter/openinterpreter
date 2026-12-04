@@ -16,6 +16,7 @@ from .zsh import ZSH_RESOURCE_PATH
 
 LAYOUT_VERSION = 1
 LLAMA_CPP_RESOURCE_PATH = Path("llama.cpp")
+LLAMA_CPP_NOTICES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib")
 
 
 def verify_llama_server_input(
@@ -187,6 +188,14 @@ def build_package_dir(
             resources_dir / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name,
             is_windows=spec.is_windows,
         )
+        for name in LLAMA_CPP_NOTICES:
+            notice = inputs.llama_server_bin.parent / name
+            if not notice.is_file() or not notice.read_bytes().strip():
+                raise RuntimeError(
+                    f"llama-server requires the nonempty MIT notice {name} "
+                    "beside its executable."
+                )
+            shutil.copyfile(notice, resources_dir / LLAMA_CPP_RESOURCE_PATH / name)
     elif inputs.llama_server_bin is not None:
         raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
 
@@ -206,6 +215,12 @@ def build_package_dir(
             Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name
         )
         metadata["llamaServerSha256"] = inputs.llama_server_sha256.lower()
+        metadata["llamaServerNotices"] = {
+            name: hashlib.sha256(
+                (resources_dir / LLAMA_CPP_RESOURCE_PATH / name).read_bytes()
+            ).hexdigest()
+            for name in LLAMA_CPP_NOTICES
+        }
     write_json(package_dir / "codex-package.json", metadata)
 
 
@@ -270,6 +285,10 @@ def validate_package_dir(
         )
         required_files.append(llama_server_path)
         executable_files.append(llama_server_path)
+        required_files.extend(
+            Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / name
+            for name in LLAMA_CPP_NOTICES
+        )
 
     if include_zsh:
         zsh_path = Path("codex-resources") / ZSH_RESOURCE_PATH
@@ -296,9 +315,22 @@ def validate_package_dir(
     if variant.llama_cpp_required:
         if metadata.get("llamaServer") != str(llama_server_path):
             raise RuntimeError("Invalid packaged llama-server path in metadata")
+        for name in LLAMA_CPP_NOTICES:
+            notice = package_dir / llama_server_path.parent / name
+            if not notice.read_bytes().strip():
+                raise RuntimeError(f"Empty packaged MIT notice: {name}")
         verify_llama_server_input(
             package_dir / llama_server_path, metadata.get("llamaServerSha256"), spec
         )
+        notices = metadata.get("llamaServerNotices")
+        if not isinstance(notices, dict) or set(notices) != set(LLAMA_CPP_NOTICES):
+            raise RuntimeError("Missing packaged llama-server notice digests")
+        for name in LLAMA_CPP_NOTICES:
+            actual = hashlib.sha256(
+                (package_dir / llama_server_path.parent / name).read_bytes()
+            ).hexdigest()
+            if notices[name] != actual:
+                raise RuntimeError(f"Packaged llama-server notice SHA-256 mismatch: {name}")
 
     if not spec.is_windows:
         for relative_file in executable_files:

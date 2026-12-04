@@ -31,6 +31,27 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
                     self.assertIn("--llama-server-sha256", command)
         self.assertEqual(len(invocations), 3, "Linux, macOS, and Windows archives must be checked")
 
+    def test_engine_release_is_pinned_to_six_host_targets_and_verified_fetch(self) -> None:
+        build = (ROOT / ".github/workflows/rust-release-llama-server.yml").read_text(encoding="utf-8")
+        helper = (ROOT / ".github/scripts/llama_server_artifacts.py").read_text(encoding="utf-8")
+        build_script = (ROOT / ".github/scripts/build-llama-server-artifact.sh").read_text(encoding="utf-8")
+        self.assertIn("171527522610996f5f0acf12334e185156ca8f44", build)
+        self.assertIn("171527522610996f5f0acf12334e185156ca8f44", helper)
+        self.assertIn("171527522610996f5f0acf12334e185156ca8f44", build_script)
+        for target in (
+            "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin", "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(len(re.findall(r"target: " + target + r"\b", build)), 1)
+        self.assertIn("-DBUILD_SHARED_LIBS=OFF", build_script)
+        self.assertIn("-DGGML_METAL_EMBED_LIBRARY=ON", build_script)
+        self.assertIn("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", build_script)
+        self.assertIn("-static", build_script)
+        for workflow in RELEASE_WORKFLOWS:
+            self.assertIn('llama_server_artifacts.py" fetch', workflow.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

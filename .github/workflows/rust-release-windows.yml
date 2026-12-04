@@ -499,12 +499,28 @@ jobs:
             --entrypoint-dir "$CARGO_TARGET_DIR/$target/release" \
             --archive-dir "dist/$target"
 
+      - name: Fetch pinned llama-server for Open Interpreter
+        if: ${{ matrix.bundle == 'primary' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "${{ matrix.target }}"
+
+      - name: Build Open Interpreter package archive
+        if: ${{ matrix.bundle == 'primary' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.target }}"
+          archive_script="${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh"
           temp_root="${RUNNER_TEMP}/codex-package-archives"
           mkdir -p "$temp_root/open-interpreter"
           env TMPDIR="$temp_root/open-interpreter" TMP="$temp_root/open-interpreter" TEMP="$temp_root/open-interpreter" \
             bash "$archive_script" \
               --target "$target" \
               --bundle open-interpreter \
+              --llama-server-bin "$LLAMA_SERVER_BIN" \
+              --llama-server-sha256 "$LLAMA_SERVER_SHA256" \
               --entrypoint-dir "$CARGO_TARGET_DIR/$target/release" \
               --archive-dir "dist/$target"
 

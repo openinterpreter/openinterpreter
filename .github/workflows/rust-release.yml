@@ -536,7 +536,16 @@ jobs:
           artifacts-dir: ${{ github.workspace }}/codex-rs/dist/${{ matrix.target }}
           binaries: codex-package-${{ matrix.target }}.tar.gz codex-package-${{ matrix.target }}.tar.zst
 
-      - name: Build Open Interpreter package archive
+      - name: Fetch pinned llama-server for Open Interpreter
+        if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "$TARGET"
+      - name: Assemble Open Interpreter package archive
         if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}
         shell: bash
         env:
@@ -546,6 +555,8 @@ jobs:
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" \
             --bundle open-interpreter \
+            --llama-server-bin "$LLAMA_SERVER_BIN" \
+            --llama-server-sha256 "$LLAMA_SERVER_SHA256" \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
             --zsh-manifest "${RUNNER_TEMP}/codex-zsh"
@@ -1361,7 +1372,16 @@ jobs:
           path: codex-rs/target/${{ matrix.target }}/release/codex-${{ matrix.target }}.dmg
           if-no-files-found: error
 
-      - name: Build Open Interpreter package archive
+      - name: Fetch pinned llama-server for Open Interpreter
+        if: ${{ matrix.bundle == 'primary' }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "$TARGET"
+      - name: Assemble Open Interpreter package archive
         if: ${{ matrix.bundle == 'primary' }}
         shell: bash
         env:
@@ -1371,6 +1391,8 @@ jobs:
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" \
             --bundle open-interpreter \
+            --llama-server-bin "$LLAMA_SERVER_BIN" \
+            --llama-server-sha256 "$LLAMA_SERVER_SHA256" \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
             --rg-bin "macos-resources/${TARGET}/rg" \

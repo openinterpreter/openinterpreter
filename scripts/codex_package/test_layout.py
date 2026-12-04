@@ -90,6 +90,9 @@ class PackageLayoutTest(unittest.TestCase):
                 llama_server_sha256=hashlib.sha256(fake_elf(62)).hexdigest(),
             )
             inputs.llama_server_bin.write_bytes(fake_elf(62))
+            (root / "LICENSE-llama.cpp").write_text("llama.cpp MIT notice", encoding="utf-8")
+            (root / "LICENSE-jsonhpp").write_text("json.hpp MIT notice", encoding="utf-8")
+            (root / "LICENSE-httplib").write_text("httplib MIT notice", encoding="utf-8")
             package_dir = root / "package"
 
             prepare_package_dir(package_dir, force=False)
@@ -116,6 +119,28 @@ class PackageLayoutTest(unittest.TestCase):
                 (package_dir / "codex-resources" / "llama.cpp" / "llama-server").read_bytes(),
                 fake_elf(62),
             )
+            self.assertEqual(
+                (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-llama.cpp").read_text(),
+                "llama.cpp MIT notice",
+            )
+            self.assertEqual(
+                (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-jsonhpp").read_text(),
+                "json.hpp MIT notice",
+            )
+            self.assertEqual(
+                (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-httplib").read_text(),
+                "httplib MIT notice",
+            )
+            (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-httplib").write_text(
+                "tampered", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "notice SHA-256 mismatch"):
+                validate_package_dir(
+                    package_dir,
+                    PACKAGE_VARIANTS["open-interpreter"],
+                    TARGET_SPECS["x86_64-unknown-linux-musl"],
+                    include_zsh=False,
+                )
             self.assertEqual(
                 (package_dir / "bin" / "codex-code-mode-host").read_text(),
                 "codex-code-mode-host",

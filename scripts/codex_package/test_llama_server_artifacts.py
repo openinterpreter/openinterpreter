@@ -1,0 +1,77 @@
+"""The pinned engine manifest must reject target swaps and incomplete notices."""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+os.environ.setdefault("CODEX_REPO_ROOT", str(ROOT))
+HELPER = ROOT / ".github/scripts/llama_server_artifacts.py"
+spec = importlib.util.spec_from_file_location("llama_server_artifacts", HELPER)
+assert spec and spec.loader
+artifacts = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(artifacts)
+
+
+class LlamaServerArtifactTest(unittest.TestCase):
+    def test_six_exact_release_targets_and_pinned_source(self) -> None:
+        self.assertEqual(len(artifacts.TARGETS), 6)
+        self.assertNotIn("x86_64-unknown-linux-gnu", artifacts.TARGETS)
+        with tempfile.TemporaryDirectory() as directory:
+            manifest_path = Path(directory) / "manifest.json"
+            good = {"sourceTag": artifacts.SOURCE_TAG, "sourceCommit": artifacts.SOURCE_COMMIT,
+                    "releaseTag": artifacts.RELEASE_TAG, "sha256": {target: "a" * 64 for target in artifacts.TARGETS},
+                    "notices": {name: "b" * 64 for name in artifacts.NOTICE_FILES}}
+            manifest_path.write_text(json.dumps(good), encoding="utf-8")
+            self.assertEqual(artifacts.load_manifest(manifest_path), good)
+            for changed in ({"sourceCommit": "0" * 40}, {"sha256": {}}, {"notices": {}}):
+                with self.subTest(changed=changed):
+                    manifest_path.write_text(json.dumps(good | changed), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        artifacts.load_manifest(manifest_path)
+
+    def test_windows_imports_reject_nonstandalone_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama-server.exe"
+            binary = bytearray(1024)
+            binary[:2] = b"MZ"
+            struct.pack_into("<I", binary, 0x3C, 0x80)
+            binary[0x80:0x84] = b"PE\0\0"
+            struct.pack_into("<H", binary, 0x86, 1)
+            struct.pack_into("<H", binary, 0x94, 240)
+            struct.pack_into("<H", binary, 0x98, 0x20B)
+            struct.pack_into("<II", binary, 0x98 + 112 + 8, 0x1010, 40)
+            struct.pack_into("<IIII", binary, 0x98 + 240 + 8, 0x200, 0x1000, 0x200, 0x200)
+            struct.pack_into("<IIIII", binary, 0x210, 0, 0, 0, 0x1050, 0)
+            binary[0x250:0x261] = b"VCRUNTIME140.dll\0"
+            path.write_bytes(binary)
+            self.assertIn("vcruntime140.dll", artifacts.windows_imports(path))
+            with self.assertRaisesRegex(ValueError, "non-standalone imports"):
+                artifacts.check_closure(path, "x86_64-pc-windows-msvc")
+
+    def test_create_requires_each_binary_and_both_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for target in artifacts.TARGETS:
+                (root / artifacts.binary_name(target)).write_bytes(target.encode())
+            for name in artifacts.NOTICE_FILES:
+                (root / name).write_text("MIT license", encoding="utf-8")
+            manifest = root / "manifest.json"
+            with patch.object(artifacts, "check_binary") as check:
+                with patch.object(sys, "argv", [str(HELPER), "create", str(root), str(manifest)]):
+                    artifacts.main()
+                    self.assertEqual(check.call_count, 6)
+                    self.assertEqual(set(artifacts.load_manifest(manifest)["sha256"]), artifacts.TARGETS)
+                    (root / "LICENSE-jsonhpp").unlink()
+                    with self.assertRaises(FileNotFoundError):
+                        artifacts.main()
+
+
+if __name__ == "__main__":
+    unittest.main()
