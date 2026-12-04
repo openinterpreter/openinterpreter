@@ -42,7 +42,7 @@ class PackageVariant:
     executable_stem: str
     alias_stems: tuple[str, ...] = ()
     managed_codex_required: bool = False
-    llama_cpp_required: bool = False
+    llama_cpp_allowed: bool = False
     v8_runtime_required: bool = False
 
     def entrypoint_name(self, spec: TargetSpec) -> str:
@@ -85,7 +85,7 @@ PACKAGE_VARIANTS: dict[str, PackageVariant] = {
         cargo_bin="codex",
         executable_stem="interpreter",
         alias_stems=("i",),
-        llama_cpp_required=True,
+        llama_cpp_allowed=True,
     ),
 }
 

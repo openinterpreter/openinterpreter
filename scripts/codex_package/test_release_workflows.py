@@ -13,7 +13,7 @@ RELEASE_WORKFLOWS = (
 
 
 class LocalEngineReleaseInputsTest(unittest.TestCase):
-    def test_every_open_interpreter_archive_receives_pinned_engine(self) -> None:
+    def test_opt_in_open_interpreter_archives_receive_pinned_engine(self) -> None:
         invocations = []
         for workflow in RELEASE_WORKFLOWS:
             content = workflow.read_text(encoding="utf-8")
@@ -27,9 +27,23 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
                 command = "\n".join(lines)
                 invocations.append((workflow.name, command))
                 with self.subTest(workflow=workflow.name, invocation=len(invocations)):
-                    self.assertIn("--llama-server-bin", command)
-                    self.assertIn("--llama-server-sha256", command)
+                    self.assertIn('"${llama_args[@]}"', command)
+                    self.assertIn('llama_args+=(--llama-server-bin "$LLAMA_SERVER_BIN" --llama-server-sha256 "$LLAMA_SERVER_SHA256")', content)
         self.assertEqual(len(invocations), 3, "Linux, macOS, and Windows archives must be checked")
+
+    def test_engine_is_default_off_for_all_release_targets(self) -> None:
+        linux_macos = RELEASE_WORKFLOWS[0].read_text(encoding="utf-8")
+        windows = RELEASE_WORKFLOWS[1].read_text(encoding="utf-8")
+        self.assertIn("include_llama_server:\n        description:", linux_macos)
+        self.assertIn("default: false", linux_macos.split("include_llama_server:", 1)[1].split("env:", 1)[0])
+        self.assertIn("include_llama_server: ${{ inputs.include_llama_server == true }}", linux_macos)
+        self.assertIn("include_llama_server:\n        description:", windows)
+        self.assertIn("default: false", windows.split("include_llama_server:", 1)[1].split("env:", 1)[0])
+        self.assertEqual(linux_macos.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary'"), 2)
+        self.assertEqual(windows.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' }}"), 1)
+        self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', linux_macos)
+        self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', windows)
+        self.assertIn("RELEASE_MANIFEST_SHA256 =", (ROOT / ".github/scripts/llama_server_artifacts.py").read_text())
 
     def test_engine_release_is_pinned_to_six_host_targets_and_verified_fetch(self) -> None:
         build = (ROOT / ".github/workflows/rust-release-llama-server.yml").read_text(encoding="utf-8")

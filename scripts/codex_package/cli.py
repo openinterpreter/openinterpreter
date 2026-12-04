@@ -200,19 +200,17 @@ def main() -> int:
         "--llama-server-bin",
     )
     llama_server_sha256 = getattr(args, "llama_server_sha256", None)
-    if variant.llama_cpp_required and (
-        llama_server_bin is None or llama_server_sha256 is None
-    ):
+    if variant.llama_cpp_allowed and (llama_server_bin is None) != (llama_server_sha256 is None):
         raise RuntimeError(
-            "open-interpreter packages require --llama-server-bin and --llama-server-sha256."
+            "Bundling llama-server requires both --llama-server-bin and --llama-server-sha256."
         )
-    if not variant.llama_cpp_required and (
+    if not variant.llama_cpp_allowed and (
         llama_server_bin is not None or llama_server_sha256 is not None
     ):
         raise RuntimeError(
             f"llama-server inputs are not supported for {variant.name} packages."
         )
-    if variant.llama_cpp_required:
+    if llama_server_bin is not None:
         verify_llama_server_input(llama_server_bin, llama_server_sha256, spec)
     package_dir_arg = getattr(args, "package_dir", None)
     package_dir = (

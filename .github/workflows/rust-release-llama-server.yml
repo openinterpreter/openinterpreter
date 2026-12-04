@@ -79,10 +79,12 @@ jobs:
             cmp "$target_dir/LICENSE-llama.cpp" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-llama.cpp
             cmp "$target_dir/LICENSE-jsonhpp" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp
             cmp "$target_dir/LICENSE-httplib" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib
+            cmp "$target_dir/LICENSE-vendors" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors
           done
           cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-llama.cpp release/
           cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp release/
           cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib release/
+          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors release/
           python3 .github/scripts/llama_server_artifacts.py create release release/manifest.json
           cd release
           sha256sum llama-server-* LICENSE-* manifest.json > SHA256SUMS

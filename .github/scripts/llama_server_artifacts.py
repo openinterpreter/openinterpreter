@@ -20,8 +20,38 @@ from codex_package.targets import HOST_RELEASE_TARGETS, TARGET_SPECS  # noqa: E4
 SOURCE_COMMIT = "171527522610996f5f0acf12334e185156ca8f44"
 SOURCE_TAG = "b12774"
 RELEASE_TAG = "llama-server-b12774-v1"
+# Set only in a reviewed consumer change after the protected tag run publishes
+# its actual release assets. A PR-build digest is not the release digest.
+RELEASE_MANIFEST_SHA256 = None
 TARGETS = frozenset(HOST_RELEASE_TARGETS.values())
-NOTICE_FILES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib")
+NOTICE_FILES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors")
+VENDOR_LICENSE_PATHS = (
+    "vendor/cpp-httplib/LICENSE",
+    "vendor/hash/rotate-bits/LICENSE.md",
+    "vendor/hash/xxhash/LICENSE",
+    "licenses/LICENSE-jsonhpp",
+)
+VENDOR_COMPONENTS = ("hash", "miniaudio", "nlohmann", "sheredom", "stb", "cpp-httplib")
+
+
+def assemble_vendor_notices(source: Path, destination: Path) -> None:
+    """Conservatively include pinned vendor license files, not just known link edges."""
+    cmake = (source / "vendor/CMakeLists.txt").read_text(encoding="utf-8")
+    for component in VENDOR_COMPONENTS:
+        if f"add_subdirectory({component})" not in cmake:
+            raise ValueError(f"pinned vendor component inventory changed: {component}")
+    paths = sorted({*VENDOR_LICENSE_PATHS,
+                    *(str(path.relative_to(source)) for path in (source / "vendor").rglob("LICENSE*"))})
+    pieces = ["llama.cpp b12774 third-party vendor license inventory\n",
+              "Bundled source components: " + ", ".join(VENDOR_COMPONENTS) + "\n",
+              "Header-only public-domain declarations require separate source review.\n"]
+    for name in paths:
+        path = source / name
+        contents = path.read_bytes().replace(b"\r\n", b"\n").decode("utf-8")
+        if not contents.strip():
+            raise ValueError(f"empty upstream vendor notice: {name}")
+        pieces.extend((f"\n===== {name} =====\n", contents, "\n"))
+    destination.write_text("".join(pieces), encoding="utf-8")
 
 
 def normalize_notices(directory: Path) -> None:
@@ -177,9 +207,14 @@ def main() -> None:
     fetch.add_argument("target", choices=sorted(TARGETS))
     normalize = sub.add_parser("normalize-notices")
     normalize.add_argument("directory", type=Path)
+    vendor = sub.add_parser("vendor-notices")
+    vendor.add_argument("source", type=Path)
+    vendor.add_argument("destination", type=Path)
     args = parser.parse_args()
     if args.operation == "normalize-notices":
         normalize_notices(args.directory)
+    elif args.operation == "vendor-notices":
+        assemble_vendor_notices(args.source, args.destination)
     elif args.operation == "create":
         hashes = {}
         for target in sorted(TARGETS):
@@ -196,6 +231,10 @@ def main() -> None:
         check_binary(args.binary, args.target, sha256)
         print(sha256)
     elif args.operation == "fetch":
+        if not isinstance(RELEASE_MANIFEST_SHA256, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", RELEASE_MANIFEST_SHA256
+        ):
+            raise ValueError("released llama-server manifest SHA-256 is not pinned in reviewed source")
         if not os.environ.get("GH_TOKEN") or not os.environ.get("GITHUB_REPOSITORY"):
             raise ValueError("GitHub workflow token and repository are required")
         directory = Path(os.environ["RUNNER_TEMP"]) / "llama-server" / args.target
@@ -203,6 +242,8 @@ def main() -> None:
         subprocess.run(["gh", "release", "download", RELEASE_TAG, "--repo", os.environ["GITHUB_REPOSITORY"],
                         "--dir", str(directory), "--pattern", "manifest.json", "--pattern", binary_name(args.target),
                         *[option for name in NOTICE_FILES for option in ("--pattern", name)]], check=True)
+        if digest(directory / "manifest.json") != RELEASE_MANIFEST_SHA256:
+            raise ValueError("released llama-server manifest differs from reviewed SHA-256")
         manifest = load_manifest(directory / "manifest.json")
         binary = directory / binary_name(args.target)
         sha256 = manifest["sha256"][args.target]

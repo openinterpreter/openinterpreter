@@ -37,18 +37,23 @@ class LlamaServerPackageInputTest(unittest.TestCase):
                     main()
                 build.assert_not_called()
 
-    def test_open_interpreter_requires_server_before_build(self) -> None:
-        args = argparse.Namespace(
-            variant="open-interpreter",
-            target="x86_64-unknown-linux-gnu",
-            llama_server_bin=None,
-        )
-        with patch("codex_package.cli.parse_args", return_value=args), patch(
-            "codex_package.cli.build_source_binaries"
-        ) as build:
-            with self.assertRaisesRegex(RuntimeError, "require --llama-server-bin"):
-                main()
-            build.assert_not_called()
+    def test_explicit_server_requires_matching_digest_before_build(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "llama-server"
+            binary.write_bytes(b"binary")
+            binary.chmod(0o755)
+            args = argparse.Namespace(
+                variant="open-interpreter",
+                target="x86_64-unknown-linux-gnu",
+                llama_server_bin=binary,
+                llama_server_sha256=None,
+            )
+            with patch("codex_package.cli.parse_args", return_value=args), patch(
+                "codex_package.cli.build_source_binaries"
+            ) as build:
+                with self.assertRaisesRegex(RuntimeError, "both --llama-server-bin and --llama-server-sha256"):
+                    main()
+                build.assert_not_called()
 
     def test_wrong_pinned_digest_rejects_before_build(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

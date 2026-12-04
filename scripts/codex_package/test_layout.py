@@ -93,6 +93,7 @@ class PackageLayoutTest(unittest.TestCase):
             (root / "LICENSE-llama.cpp").write_text("llama.cpp MIT notice", encoding="utf-8")
             (root / "LICENSE-jsonhpp").write_text("json.hpp MIT notice", encoding="utf-8")
             (root / "LICENSE-httplib").write_text("httplib MIT notice", encoding="utf-8")
+            (root / "LICENSE-vendors").write_text("Pinned vendor notices", encoding="utf-8")
             package_dir = root / "package"
 
             prepare_package_dir(package_dir, force=False)
@@ -131,6 +132,10 @@ class PackageLayoutTest(unittest.TestCase):
                 (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-httplib").read_text(),
                 "httplib MIT notice",
             )
+            self.assertEqual(
+                (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-vendors").read_text(),
+                "Pinned vendor notices",
+            )
             (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-httplib").write_text(
                 "tampered", encoding="utf-8"
             )
@@ -166,7 +171,7 @@ class PackageLayoutTest(unittest.TestCase):
             missing_llama_server = replace(inputs, llama_server_bin=None)
             missing_package = root / "missing-llama-package"
             prepare_package_dir(missing_package, force=False)
-            with self.assertRaisesRegex(RuntimeError, "require a llama-server binary"):
+            with self.assertRaisesRegex(RuntimeError, "requires both binary and SHA-256"):
                 build_package_dir(
                     missing_package,
                     "1.2.3",
@@ -185,6 +190,28 @@ class PackageLayoutTest(unittest.TestCase):
                     wrong_digest,
                 )
             self.assertFalse((root / "wrong-digest-package").exists())
+
+            unbundled = root / "unbundled-package"
+            prepare_package_dir(unbundled, force=False)
+            build_package_dir(
+                unbundled, "1.2.3", PACKAGE_VARIANTS["open-interpreter"],
+                TARGET_SPECS["x86_64-unknown-linux-musl"],
+                replace(inputs, llama_server_bin=None, llama_server_sha256=None),
+            )
+            validate_package_dir(
+                unbundled, PACKAGE_VARIANTS["open-interpreter"],
+                TARGET_SPECS["x86_64-unknown-linux-musl"], include_zsh=False,
+            )
+            self.assertFalse((unbundled / "codex-resources" / "llama.cpp").exists())
+            self.assertNotIn("llamaServer", json.loads((unbundled / "codex-package.json").read_text()))
+            unexpected = unbundled / "codex-resources" / "llama.cpp"
+            unexpected.mkdir()
+            (unexpected / "llama-server").write_bytes(fake_elf(62))
+            with self.assertRaisesRegex(RuntimeError, "Unbundled.*contains llama-server"):
+                validate_package_dir(
+                    unbundled, PACKAGE_VARIANTS["open-interpreter"],
+                    TARGET_SPECS["x86_64-unknown-linux-musl"], include_zsh=False,
+                )
 
     def test_winget_preserves_signed_files_and_voice_hashes(self) -> None:
         for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):

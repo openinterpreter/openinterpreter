@@ -16,7 +16,7 @@ from .zsh import ZSH_RESOURCE_PATH
 
 LAYOUT_VERSION = 1
 LLAMA_CPP_RESOURCE_PATH = Path("llama.cpp")
-LLAMA_CPP_NOTICES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib")
+LLAMA_CPP_NOTICES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors")
 
 
 def verify_llama_server_input(
@@ -120,8 +120,12 @@ def build_package_dir(
     spec: TargetSpec,
     inputs: PackageInputs,
 ) -> None:
-    if variant.llama_cpp_required:
+    if inputs.llama_server_bin is not None:
+        if not variant.llama_cpp_allowed:
+            raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
         verify_llama_server_input(inputs.llama_server_bin, inputs.llama_server_sha256, spec)
+    elif inputs.llama_server_sha256 is not None:
+        raise RuntimeError("Bundling llama-server requires both binary and SHA-256.")
     bin_dir = package_dir / "bin"
     resources_dir = package_dir / "codex-resources"
     path_dir = package_dir / "codex-path"
@@ -182,7 +186,7 @@ def build_package_dir(
             is_windows=True,
         )
 
-    if variant.llama_cpp_required:
+    if inputs.llama_server_bin is not None:
         copy_executable(
             inputs.llama_server_bin,
             resources_dir / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name,
@@ -210,7 +214,7 @@ def build_package_dir(
     }
     if variant.managed_codex_required:
         metadata["managedCodex"] = f"bin/{variant.managed_codex_name(spec)}"
-    if variant.llama_cpp_required:
+    if inputs.llama_server_bin is not None:
         metadata["llamaServer"] = str(
             Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name
         )
@@ -279,7 +283,9 @@ def validate_package_dir(
         required_files.append(managed_codex_path)
         executable_files.append(managed_codex_path)
 
-    if variant.llama_cpp_required:
+    if "llamaServer" in metadata:
+        if not variant.llama_cpp_allowed:
+            raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
         llama_server_path = (
             Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name
         )
@@ -289,6 +295,10 @@ def validate_package_dir(
             Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / name
             for name in LLAMA_CPP_NOTICES
         )
+    elif variant.llama_cpp_allowed:
+        unexpected = package_dir / "codex-resources" / LLAMA_CPP_RESOURCE_PATH
+        if unexpected.exists():
+            raise RuntimeError("Unbundled Open Interpreter package contains llama-server resources")
 
     if include_zsh:
         zsh_path = Path("codex-resources") / ZSH_RESOURCE_PATH
@@ -312,7 +322,7 @@ def validate_package_dir(
         if not path.is_file():
             raise RuntimeError(f"Missing package file: {relative_file}")
 
-    if variant.llama_cpp_required:
+    if "llamaServer" in metadata:
         if metadata.get("llamaServer") != str(llama_server_path):
             raise RuntimeError("Invalid packaged llama-server path in metadata")
         for name in LLAMA_CPP_NOTICES:

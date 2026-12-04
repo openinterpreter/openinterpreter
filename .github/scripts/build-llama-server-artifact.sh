@@ -73,6 +73,8 @@ cp "${source_dir}/vendor/cpp-httplib/LICENSE" "${artifact_dir}/LICENSE-httplib"
 
 python_command=python3
 if ! command -v python3 >/dev/null 2>&1; then python_command=python; fi
+"$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" vendor-notices \
+  "$source_dir" "${artifact_dir}/LICENSE-vendors"
 "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" normalize-notices "$artifact_dir"
 "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" check \
   "$TARGET" "${artifact_dir}/llama-server-${TARGET}${suffix}"

@@ -45,6 +45,29 @@ class LlamaServerArtifactTest(unittest.TestCase):
             for name in artifacts.NOTICE_FILES:
                 self.assertEqual((root / name).read_bytes(), b"MIT license\nCopyright holders\n")
 
+    def test_vendor_notice_inventory_requires_pinned_components_and_licenses(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vendor = root / "vendor"
+            vendor.mkdir()
+            (vendor / "CMakeLists.txt").write_text(
+                "\n".join(f"add_subdirectory({name})" for name in artifacts.VENDOR_COMPONENTS),
+                encoding="utf-8",
+            )
+            for name in artifacts.VENDOR_LICENSE_PATHS:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("Copyright source\r\nMIT or BSD license\r\n", encoding="utf-8")
+            dest = root / "LICENSE-vendors"
+            artifacts.assemble_vendor_notices(root, dest)
+            notice = dest.read_text(encoding="utf-8")
+            self.assertIn("vendor/hash/xxhash/LICENSE", notice)
+            self.assertIn("vendor/hash/rotate-bits/LICENSE.md", notice)
+            self.assertNotIn("\r", notice)
+            (root / "vendor/hash/xxhash/LICENSE").unlink()
+            with self.assertRaises(FileNotFoundError):
+                artifacts.assemble_vendor_notices(root, dest)
+
     def test_six_exact_release_targets_and_pinned_source(self) -> None:
         self.assertEqual(len(artifacts.TARGETS), 6)
         self.assertNotIn("x86_64-unknown-linux-gnu", artifacts.TARGETS)
@@ -95,6 +118,31 @@ class LlamaServerArtifactTest(unittest.TestCase):
                     self.assertEqual(set(artifacts.load_manifest(manifest)["sha256"]), artifacts.TARGETS)
                     (root / "LICENSE-jsonhpp").unlink()
                     with self.assertRaises(FileNotFoundError):
+                        artifacts.main()
+
+    def test_fetch_never_trusts_an_unpinned_or_changed_release_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            env = {"RUNNER_TEMP": directory, "GITHUB_ENV": str(Path(directory) / "env"),
+                   "GH_TOKEN": "test-token", "GITHUB_REPOSITORY": "openinterpreter/openinterpreter"}
+            target = "x86_64-unknown-linux-musl"
+            argv = [str(HELPER), "fetch", target]
+            with patch.dict(os.environ, env), patch.object(sys, "argv", argv):
+                with patch.object(artifacts, "RELEASE_MANIFEST_SHA256", None), patch.object(
+                    artifacts.subprocess, "run"
+                ) as download:
+                    with self.assertRaisesRegex(ValueError, "not pinned in reviewed source"):
+                        artifacts.main()
+                    download.assert_not_called()
+
+                def changed_release(_command: list[str], *, check: bool) -> None:
+                    self.assertTrue(check)
+                    downloaded = Path(directory) / "llama-server" / target / "manifest.json"
+                    downloaded.write_text('{"unreviewed":"replacement"}', encoding="utf-8")
+
+                with patch.object(artifacts, "RELEASE_MANIFEST_SHA256", "0" * 64), patch.object(
+                    artifacts.subprocess, "run", side_effect=changed_release
+                ):
+                    with self.assertRaisesRegex(ValueError, "differs from reviewed SHA-256"):
                         artifacts.main()
 
 
