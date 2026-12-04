@@ -3,7 +3,7 @@
 import importlib.util
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import struct
 import sys
 import tempfile
@@ -20,6 +20,15 @@ spec.loader.exec_module(artifacts)
 
 
 class LlamaServerArtifactTest(unittest.TestCase):
+    def test_vendor_license_name_has_one_cross_platform_spelling(self) -> None:
+        self.assertEqual(artifacts.vendor_license_name(
+            PureWindowsPath(r"C:\source\vendor\hash\xxhash\LICENSE"),
+            PureWindowsPath(r"C:\source"),
+        ), "vendor/hash/xxhash/LICENSE")
+        self.assertEqual(artifacts.vendor_license_name(
+            Path("/source/vendor/hash/xxhash/LICENSE"), Path("/source")
+        ), "vendor/hash/xxhash/LICENSE")
+
     def test_vendor_symbol_inventory_reports_only_defined_prefixes(self) -> None:
         from subprocess import CompletedProcess
         with patch.object(artifacts.shutil, "which", return_value="nm"), patch.object(

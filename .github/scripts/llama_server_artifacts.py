@@ -5,7 +5,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import shutil
 import struct
@@ -77,6 +77,11 @@ def report_symbol_linkage(binary: Path) -> dict[str, bool]:
     return report
 
 
+def vendor_license_name(path: PurePath, source: PurePath) -> str:
+    """Use one slash-separated manifest name on POSIX and Windows runners."""
+    return path.relative_to(source).as_posix()
+
+
 def assemble_vendor_notices(source: Path, destination: Path) -> None:
     """Conservatively include pinned vendor license files, not just known link edges."""
     cmake = (source / "vendor/CMakeLists.txt").read_text(encoding="utf-8")
@@ -84,7 +89,7 @@ def assemble_vendor_notices(source: Path, destination: Path) -> None:
         if f"add_subdirectory({component})" not in cmake:
             raise ValueError(f"pinned vendor component inventory changed: {component}")
     paths = sorted({*VENDOR_LICENSE_PATHS,
-                    *(str(path.relative_to(source)) for path in (source / "vendor").rglob("LICENSE*"))})
+                    *(vendor_license_name(path, source) for path in (source / "vendor").rglob("LICENSE*"))})
     pieces = ["llama.cpp b12774 third-party vendor license inventory\n",
               "Bundled source components: " + ", ".join(VENDOR_COMPONENTS) + "\n",
               "Supplemental default-branch upstream LICENSE texts are not independently confirmed byte-identical to b12774 vendored header notices.\n"]
