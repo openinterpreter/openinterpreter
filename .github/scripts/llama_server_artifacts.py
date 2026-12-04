@@ -83,6 +83,40 @@ def windows_imports(path: Path) -> set[str]:
     raise ValueError("unterminated Windows import table")
 
 
+def macos_dependencies(path: Path) -> set[str]:
+    """Inspect thin Mach-O load commands even on the Linux manifest runner."""
+    data = path.read_bytes()
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        raise ValueError("expected thin 64-bit little-endian Mach-O")
+    commands, commands_size = struct.unpack_from("<II", data, 16)
+    if commands > 65536 or commands_size > len(data) - 32:
+        raise ValueError("invalid Mach-O load-command table")
+    cursor = 32
+    end = cursor + commands_size
+    dylib_commands = {0xC, 0x18, 0x1F, 0x20, 0x23}
+    dependencies = set()
+    for _ in range(commands):
+        if cursor + 8 > end:
+            raise ValueError("truncated Mach-O load command")
+        command, size = struct.unpack_from("<II", data, cursor)
+        if size < 8 or cursor + size > end:
+            raise ValueError("invalid Mach-O load-command size")
+        if command & 0x7FFFFFFF in dylib_commands:
+            if size < 24:
+                raise ValueError("truncated Mach-O dylib command")
+            name_offset = struct.unpack_from("<I", data, cursor + 8)[0]
+            if name_offset < 24 or name_offset >= size:
+                raise ValueError("invalid Mach-O dylib name offset")
+            terminator = data.find(b"\0", cursor + name_offset, cursor + size)
+            if terminator < 0:
+                raise ValueError("unterminated Mach-O dylib name")
+            dependencies.add(data[cursor + name_offset : terminator].decode("utf-8"))
+        cursor += size
+    if cursor != end:
+        raise ValueError("Mach-O load-command size mismatch")
+    return dependencies
+
+
 def check_closure(path: Path, target: str) -> None:
     if "linux" in target:
         dynamic = subprocess.run(["readelf", "-d", str(path)], capture_output=True, text=True, check=False)
@@ -91,9 +125,7 @@ def check_closure(path: Path, target: str) -> None:
         if re.search(r"\(NEEDED\)|\(RPATH\)|\(RUNPATH\)", dynamic.stdout):
             raise ValueError("Linux llama-server must have no external shared-library dependencies")
     elif "apple" in target:
-        lines = subprocess.check_output(["otool", "-L", str(path)], text=True).splitlines()[1:]
-        for line in lines:
-            dependency = line.strip().split(" ", 1)[0]
+        for dependency in macos_dependencies(path):
             if not dependency.startswith(("/usr/lib/", "/System/Library/")):
                 raise ValueError(f"macOS llama-server needs a non-system dylib: {dependency}")
     else:

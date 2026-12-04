@@ -20,6 +20,22 @@ spec.loader.exec_module(artifacts)
 
 
 class LlamaServerArtifactTest(unittest.TestCase):
+    def test_thin_macho_dependency_parser_rejects_non_system_dylib(self) -> None:
+        def macho(dependency: str) -> bytes:
+            name = dependency.encode() + b"\0"
+            command = struct.pack("<IIIIII", 0xC, 24 + len(name), 24, 0, 0, 0) + name
+            header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, len(command), 0, 0)
+            return header + command
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama-server"
+            path.write_bytes(macho("/usr/lib/libSystem.B.dylib"))
+            self.assertEqual(artifacts.macos_dependencies(path), {"/usr/lib/libSystem.B.dylib"})
+            artifacts.check_closure(path, "aarch64-apple-darwin")
+            path.write_bytes(macho("@rpath/libggml.dylib"))
+            with self.assertRaisesRegex(ValueError, "non-system dylib"):
+                artifacts.check_closure(path, "aarch64-apple-darwin")
+
     def test_notice_normalization_preserves_text_across_windows_and_unix(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
