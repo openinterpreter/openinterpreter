@@ -205,10 +205,10 @@ refresh_interval_ms = 300000
 | `llmgateway` | LLM Gateway | `chat` | `LLMGATEWAY_API_KEY` | 156 |
 | `lucidquery` | LucidQuery AI | `chat` | `LUCIDQUERY_API_KEY` | 2 |
 | `meganova` | Meganova | `chat` | `MEGANOVA_API_KEY` | 18 |
-| `minimax` | MiniMax (minimax.io) | `messages` | `MINIMAX_API_KEY` | 6 |
-| `minimax-cn` | MiniMax (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 6 |
-| `minimax-coding-plan` | MiniMax Token Plan (minimax.io) | `messages` | `MINIMAX_API_KEY` | 6 |
-| `minimax-cn-coding-plan` | MiniMax Token Plan (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 6 |
+| `minimax` | MiniMax (minimax.io) | `messages` | `MINIMAX_API_KEY` | 9 |
+| `minimax-cn` | MiniMax (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 9 |
+| `minimax-coding-plan` | MiniMax Token Plan (minimax.io) | `messages` | `MINIMAX_API_KEY` | 9 |
+| `minimax-cn-coding-plan` | MiniMax Token Plan (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 9 |
 | `mixlayer` | Mixlayer | `chat` | `MIXLAYER_API_KEY` | 5 |
 | `moark` | Moark | `chat` | `MOARK_API_KEY` | 2 |
 | `nano-gpt` | NanoGPT | `chat` | `NANO_GPT_API_KEY` | 105 |
@@ -240,6 +240,8 @@ refresh_interval_ms = 300000
 | `zai-coding-plan` | Z.AI Coding Plan | `chat` | `ZAI_API_KEY` | 6 |
 | `zenmux` | ZenMux | `chat` | `ZENMUX_API_KEY` | 110 |
 | `zhipuai-coding-plan` | Zhipu AI Coding Plan | `chat` | `ZHIPU_API_KEY` | 7 |
+
+MiniMax 的预设均列出 `MiniMax-M4`，可用于文本对话。当前 Messages harness 会省略用户消息中的图片附件，因此选择器对 M4 仅开放文本输入。此选项也不提供推理强度设置。
 
 ## 模型选择器行为
 

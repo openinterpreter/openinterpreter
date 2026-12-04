@@ -29080,6 +29080,17 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "Reasoning \u2022 Tool calling",
+          "reasoning": true,
+          "input_modalities": [
+            "text"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
@@ -29180,6 +29191,17 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "Reasoning \u2022 Tool calling",
+          "reasoning": true,
+          "input_modalities": [
+            "text"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
@@ -29280,6 +29302,17 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "Reasoning \u2022 Tool calling",
+          "reasoning": true,
+          "input_modalities": [
+            "text"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
@@ -29380,6 +29413,17 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "Reasoning \u2022 Tool calling",
+          "reasoning": true,
+          "input_modalities": [
+            "text"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },

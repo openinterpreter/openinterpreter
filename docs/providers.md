@@ -246,10 +246,10 @@ Common generated providers include:
 | `llmgateway` | LLM Gateway | `chat` | `LLMGATEWAY_API_KEY` | 156 |
 | `lucidquery` | LucidQuery AI | `chat` | `LUCIDQUERY_API_KEY` | 2 |
 | `meganova` | Meganova | `chat` | `MEGANOVA_API_KEY` | 18 |
-| `minimax` | MiniMax (minimax.io) | `messages` | `MINIMAX_API_KEY` | 6 |
-| `minimax-cn` | MiniMax (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 6 |
-| `minimax-coding-plan` | MiniMax Token Plan (minimax.io) | `messages` | `MINIMAX_API_KEY` | 6 |
-| `minimax-cn-coding-plan` | MiniMax Token Plan (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 6 |
+| `minimax` | MiniMax (minimax.io) | `messages` | `MINIMAX_API_KEY` | 9 |
+| `minimax-cn` | MiniMax (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 9 |
+| `minimax-coding-plan` | MiniMax Token Plan (minimax.io) | `messages` | `MINIMAX_API_KEY` | 9 |
+| `minimax-cn-coding-plan` | MiniMax Token Plan (minimaxi.com) | `messages` | `MINIMAX_API_KEY` | 9 |
 | `mixlayer` | Mixlayer | `chat` | `MIXLAYER_API_KEY` | 5 |
 | `moark` | Moark | `chat` | `MOARK_API_KEY` | 2 |
 | `nano-gpt` | NanoGPT | `chat` | `NANO_GPT_API_KEY` | 105 |
@@ -281,6 +281,8 @@ Common generated providers include:
 | `zai-coding-plan` | Z.AI Coding Plan | `chat` | `ZAI_API_KEY` | 6 |
 | `zenmux` | ZenMux | `chat` | `ZENMUX_API_KEY` | 110 |
 | `zhipuai-coding-plan` | Zhipu AI Coding Plan | `chat` | `ZHIPU_API_KEY` | 7 |
+
+The MiniMax presets list `MiniMax-M4` for text conversations. The Messages harnesses currently omit images attached to user messages, so the picker offers text input for M4. Reasoning effort is not configurable from this entry.
 
 ## Model Picker Behavior
 
