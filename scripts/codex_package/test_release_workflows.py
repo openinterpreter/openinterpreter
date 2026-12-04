@@ -35,6 +35,8 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
         build = (ROOT / ".github/workflows/rust-release-llama-server.yml").read_text(encoding="utf-8")
         helper = (ROOT / ".github/scripts/llama_server_artifacts.py").read_text(encoding="utf-8")
         build_script = (ROOT / ".github/scripts/build-llama-server-artifact.sh").read_text(encoding="utf-8")
+        smoke = (ROOT / ".github/workflows/public-ci.yml").read_text(encoding="utf-8")
+        self.assertIn('"rust-release-llama-server.yml" => %w[pull_request push]', smoke)
         self.assertIn("171527522610996f5f0acf12334e185156ca8f44", build)
         self.assertIn("171527522610996f5f0acf12334e185156ca8f44", helper)
         self.assertIn("171527522610996f5f0acf12334e185156ca8f44", build_script)
