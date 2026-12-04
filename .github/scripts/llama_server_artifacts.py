@@ -46,7 +46,9 @@ UPSTREAM_VENDOR_LICENSES = {
 
 def upstream_license_text(name: str, blob: str) -> str:
     path = ROOT / ".github/licenses/llama-server" / f"{name}.LICENSE"
-    contents = path.read_bytes()
+    # GitHub's Windows checkout may materialize a text file as CRLF. Match
+    # the reviewed upstream Git blob's LF bytes before checking its identity.
+    contents = path.read_bytes().replace(b"\r\n", b"\n")
     # The miniaudio upstream blob has no final newline; the checked-in text
     # adds one for a normal source file without changing the license prose.
     original = contents[:-1] if name == "miniaudio" else contents

@@ -86,6 +86,18 @@ class LlamaServerArtifactTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "without source review"):
             artifacts.upstream_license_text("stb", "0" * 40)
 
+    def test_upstream_license_blob_guard_accepts_windows_checkout_crlf(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            license_dir = root / ".github/licenses/llama-server"
+            license_dir.mkdir(parents=True)
+            source = (ROOT / ".github/licenses/llama-server/stb.LICENSE").read_bytes()
+            (license_dir / "stb.LICENSE").write_bytes(source.replace(b"\n", b"\r\n"))
+            with patch.object(artifacts, "ROOT", root):
+                self.assertEqual(artifacts.upstream_license_text(
+                    "stb", artifacts.UPSTREAM_VENDOR_LICENSES["stb"][1]
+                ).encode(), source)
+
     def test_six_exact_release_targets_and_pinned_source(self) -> None:
         self.assertEqual(len(artifacts.TARGETS), 6)
         self.assertNotIn("x86_64-unknown-linux-gnu", artifacts.TARGETS)
