@@ -13,6 +13,24 @@ RELEASE_WORKFLOWS = (
 
 
 class LocalEngineReleaseInputsTest(unittest.TestCase):
+    def test_windows_package_job_reaches_engine_fetch_and_open_interpreter_archive(self) -> None:
+        windows = RELEASE_WORKFLOWS[1].read_text(encoding="utf-8")
+        remainder = windows.split("\n  build-windows:\n", 1)[1]
+        next_job = re.search(r"(?m)^  [a-z][a-z0-9-]*:\s*$", remainder)
+        job = remainder[:next_job.start()] if next_job else remainder
+
+        def step(name: str) -> str:
+            pattern = rf"(?m)^      - name: {re.escape(name)}$"
+            match = re.search(pattern, job)
+            self.assertIsNotNone(match, f"missing Windows package step: {name}")
+            return job[match.end():].split("\n      - ", 1)[0]
+
+        fetch = step("Fetch pinned llama-server for Open Interpreter")
+        archive = step("Build Open Interpreter package archive")
+        self.assertIn("if: ${{ inputs.include_llama_server == true }}", fetch)
+        self.assertNotIn("matrix.bundle", fetch)
+        self.assertNotRegex(archive, r"(?m)^        if:")
+
     def test_opt_in_open_interpreter_archives_receive_pinned_engine(self) -> None:
         invocations = []
         for workflow in RELEASE_WORKFLOWS:
@@ -40,7 +58,7 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
         self.assertIn("include_llama_server:\n        description:", windows)
         self.assertIn("default: false", windows.split("include_llama_server:", 1)[1].split("env:", 1)[0])
         self.assertEqual(linux_macos.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary'"), 2)
-        self.assertEqual(windows.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' }}"), 1)
+        self.assertIn("if: ${{ inputs.include_llama_server == true }}", windows)
         self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', linux_macos)
         self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', windows)
         self.assertIn("RELEASE_MANIFEST_SHA256 =", (ROOT / ".github/scripts/llama_server_artifacts.py").read_text())
