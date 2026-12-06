@@ -29,10 +29,9 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
         archive = step("Build Open Interpreter package archive")
         self.assertIn("if: ${{ inputs.include_llama_server == true }}", fetch)
         self.assertNotIn("matrix.bundle", fetch)
-        self.assertIn("if: ${{ inputs.include_llama_server == true }}", archive)
-        self.assertNotIn("matrix.bundle", archive)
+        self.assertNotRegex(archive, r"(?m)^        if:")
 
-    def test_default_off_never_attempts_open_interpreter_release_artifacts(self) -> None:
+    def test_default_tag_push_preserves_unbundled_open_interpreter_archives(self) -> None:
         workflow = RELEASE_WORKFLOWS[0].read_text(encoding="utf-8")
 
         def step(name: str) -> str:
@@ -48,16 +47,23 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
             "Preserve original attested manifest for publish-existing",
         ):
             with self.subTest(step=name):
-                self.assertIn("if: ${{ inputs.include_llama_server == true }}", step(name))
+                self.assertNotRegex(step(name), r"(?m)^        if:")
         self.assertEqual(
             workflow.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary'"),
-            5,
-            "both Linux/macOS archive steps, both fetch steps and Linux attestation must be opt-in",
+            2,
+            "only the two target-specific engine fetches must be opt-in",
         )
         self.assertIn(
-            'if [[ "${{ matrix.bundle }}" == "primary" && "${{ inputs.include_llama_server }}" == "true" ]]; then',
+            'if [[ "${{ matrix.bundle }}" == "primary" ]]; then\n            oi_package_dir=',
             workflow,
         )
+        for expected_guard in (
+            "if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}",
+            "if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}",
+            "if: ${{ matrix.bundle == 'primary' }}",
+        ):
+            self.assertIn(expected_guard, workflow)
+        self.assertNotIn("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}", workflow)
 
     def test_opt_in_open_interpreter_archives_receive_pinned_engine(self) -> None:
         invocations = []
@@ -85,7 +91,7 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
         self.assertIn("include_llama_server: ${{ inputs.include_llama_server == true }}", linux_macos)
         self.assertIn("include_llama_server:\n        description:", windows)
         self.assertIn("default: false", windows.split("include_llama_server:", 1)[1].split("env:", 1)[0])
-        self.assertEqual(linux_macos.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary'"), 5)
+        self.assertEqual(linux_macos.count("if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary'"), 2)
         self.assertIn("if: ${{ inputs.include_llama_server == true }}", windows)
         self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', linux_macos)
         self.assertIn('if [[ "${{ inputs.include_llama_server }}" == "true"', windows)

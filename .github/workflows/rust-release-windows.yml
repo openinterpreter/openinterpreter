@@ -512,7 +512,6 @@ jobs:
         run: python "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "${{ matrix.target }}"
 
       - name: Build Open Interpreter package archive
-        if: ${{ inputs.include_llama_server == true }}
         shell: bash
         run: |
           set -euo pipefail
