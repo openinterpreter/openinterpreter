@@ -551,7 +551,7 @@ jobs:
           set -euo pipefail
           python3 "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "$TARGET"
       - name: Assemble Open Interpreter package archive
-        if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}
+        if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' && runner.os != 'macOS' }}
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -570,7 +570,7 @@ jobs:
             --zsh-manifest "${RUNNER_TEMP}/codex-zsh"
 
       - name: Attest Linux Open Interpreter package archives
-        if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
+        if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: |
@@ -1390,7 +1390,7 @@ jobs:
           set -euo pipefail
           python3 "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "$TARGET"
       - name: Assemble Open Interpreter package archive
-        if: ${{ matrix.bundle == 'primary' }}
+        if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' }}
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -1757,7 +1757,7 @@ jobs:
           verify_macos_binary "${package_dir}/bin/${package_entrypoint}" "$package_entrypoint"
           verify_macos_binary "${package_dir}/bin/codex-code-mode-host" "codex-code-mode-host"
 
-          if [[ "${{ matrix.bundle }}" == "primary" ]]; then
+          if [[ "${{ matrix.bundle }}" == "primary" && "${{ inputs.include_llama_server }}" == "true" ]]; then
             oi_package_dir="${RUNNER_TEMP}/open-interpreter-package-${target}"
             rm -rf "$oi_package_dir"
             mkdir -p "$oi_package_dir"
@@ -1979,6 +1979,7 @@ jobs:
         run: ls -R dist/
 
       - name: Validate Open Interpreter release assets
+        if: ${{ inputs.include_llama_server == true }}
         shell: bash
         run: |
           set -euo pipefail
@@ -2028,6 +2029,7 @@ jobs:
           cat "$manifest"
 
       - name: Verify original Linux package provenance and prepare checksum manifest
+        if: ${{ inputs.include_llama_server == true }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2053,11 +2055,13 @@ jobs:
             --commit "$commit" --run-id "$GITHUB_RUN_ID"
 
       - name: Attest Open Interpreter package checksum manifest
+        if: ${{ inputs.include_llama_server == true }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: dist/open-interpreter-package_SHA256SUMS
 
       - name: Preserve original attested manifest for publish-existing
+        if: ${{ inputs.include_llama_server == true }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: open-interpreter-release-provenance
