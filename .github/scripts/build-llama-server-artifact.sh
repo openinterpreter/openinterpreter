@@ -54,13 +54,7 @@ esac
 
 cmake "${cmake_args[@]}"
 if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
-  grep -Eq '^GGML_NATIVE:[^=]+=OFF$' "$build_dir/CMakeCache.txt" || {
-    echo 'Windows ARM64 native compilation was not disabled' >&2; exit 1;
-  }
-  grep -Eq '^GGML_CPU_ARM_ARCH:[^=]+=armv8-a$' "$build_dir/CMakeCache.txt" || {
-    echo 'Windows ARM64 baseline architecture was not configured' >&2; exit 1;
-  }
-  echo 'Windows ARM64 feature flags: GGML_NATIVE=OFF GGML_CPU_ARM_ARCH=armv8-a (no dotprod/i8mm)'
+  bash "${GITHUB_WORKSPACE}/.github/scripts/check-llama-arm64-baseline.sh" "$build_dir/CMakeCache.txt"
 fi
 cmake --build "$build_dir" --config Release --target llama-server --parallel 2
 binary="${build_dir}/bin/llama-server"

@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/rust-release-llama-server.yml
       - .github/scripts/build-llama-server-artifact.sh
+      - .github/scripts/check-llama-arm64-baseline.sh
       - .github/scripts/llama_server_artifacts.py
   push:
     tags:
