@@ -564,7 +564,7 @@ jobs:
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" \
             --bundle open-interpreter \
-            "${llama_args[@]}" \
+            ${llama_args[@]+"${llama_args[@]}"} \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
             --zsh-manifest "${RUNNER_TEMP}/codex-zsh"
@@ -1403,7 +1403,7 @@ jobs:
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" \
             --bundle open-interpreter \
-            "${llama_args[@]}" \
+            ${llama_args[@]+"${llama_args[@]}"} \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
             --rg-bin "macos-resources/${TARGET}/rg" \

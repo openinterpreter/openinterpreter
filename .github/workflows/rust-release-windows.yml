@@ -527,7 +527,7 @@ jobs:
             bash "$archive_script" \
               --target "$target" \
               --bundle open-interpreter \
-              "${llama_args[@]}" \
+              ${llama_args[@]+"${llama_args[@]}"} \
               --entrypoint-dir "$CARGO_TARGET_DIR/$target/release" \
               --archive-dir "dist/$target"
 

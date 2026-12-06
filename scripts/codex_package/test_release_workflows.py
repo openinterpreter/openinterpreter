@@ -1,4 +1,4 @@
-"""Keep every Open Interpreter release archive wired to its local engine."""
+"""Keep default release archives and opt-in local engines wired correctly."""
 
 from pathlib import Path
 import re
@@ -13,6 +13,25 @@ RELEASE_WORKFLOWS = (
 
 
 class LocalEngineReleaseInputsTest(unittest.TestCase):
+    def test_default_release_archive_handles_empty_engine_args_on_bash_3(self) -> None:
+        """Check the three exact archive steps, not unrelated array uses in a workflow."""
+        expected = {
+            RELEASE_WORKFLOWS[0]: ("Assemble Open Interpreter package archive", 2),
+            RELEASE_WORKFLOWS[1]: ("Build Open Interpreter package archive", 1),
+        }
+        safe = '${llama_args[@]+"${llama_args[@]}"}'
+        for workflow, (name, count) in expected.items():
+            content = workflow.read_text(encoding="utf-8")
+            matches = list(re.finditer(rf"(?m)^      - name: {re.escape(name)}$", content))
+            self.assertEqual(len(matches), count, f"{workflow.name}: missing package step")
+            for index, match in enumerate(matches):
+                with self.subTest(workflow=workflow.name, package_step=index):
+                    step = content[match.end():].split("\n      - ", 1)[0]
+                    self.assertIn("set -euo pipefail", step)
+                    self.assertIn("llama_args=()", step)
+                    self.assertIn(safe, step)
+                    self.assertNotRegex(step, r'(?m)^\s+"\$\{llama_args\[@\]\}"\s*\\\s*$')
+
     def test_windows_package_job_reaches_engine_fetch_and_open_interpreter_archive(self) -> None:
         windows = RELEASE_WORKFLOWS[1].read_text(encoding="utf-8")
         remainder = windows.split("\n  build-windows:\n", 1)[1]
@@ -79,7 +98,7 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
                 command = "\n".join(lines)
                 invocations.append((workflow.name, command))
                 with self.subTest(workflow=workflow.name, invocation=len(invocations)):
-                    self.assertIn('"${llama_args[@]}"', command)
+                    self.assertIn('${llama_args[@]+"${llama_args[@]}"}', command)
                     self.assertIn('llama_args+=(--llama-server-bin "$LLAMA_SERVER_BIN" --llama-server-sha256 "$LLAMA_SERVER_SHA256")', content)
         self.assertEqual(len(invocations), 3, "Linux, macOS, and Windows archives must be checked")
 
