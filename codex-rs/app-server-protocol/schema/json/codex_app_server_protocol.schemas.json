@@ -1916,6 +1916,30 @@
             },
             "method": {
               "enum": [
+                "interpreter/model/acquire"
+              ],
+              "title": "Interpreter/model/acquireRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterModelAcquireParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/model/acquireRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "interpreter/model/set"
               ],
               "title": "Interpreter/model/setRequestMethod",
@@ -1955,6 +1979,30 @@
             "params"
           ],
           "title": "Interpreter/harness/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/harness/arguments/inspect"
+              ],
+              "title": "Interpreter/harness/arguments/inspectRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterHarnessArgumentsInspectParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/harness/arguments/inspectRequest",
           "type": "object"
         },
         {
@@ -14079,6 +14127,55 @@
         ],
         "type": "object"
       },
+      "InterpreterHarnessArgumentsInspectParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Inspect effective harness inputs without changing the active configuration.",
+        "properties": {
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "providerId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model",
+          "providerId"
+        ],
+        "title": "InterpreterHarnessArgumentsInspectParams",
+        "type": "object"
+      },
+      "InterpreterHarnessArgumentsInspectResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "arguments": {
+            "description": "Effective, read-only values from core; not a parallel settings store."
+          },
+          "harness": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "providerId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "arguments",
+          "harness",
+          "model",
+          "providerId"
+        ],
+        "title": "InterpreterHarnessArgumentsInspectResponse",
+        "type": "object"
+      },
       "InterpreterHarnessListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -14138,6 +14235,58 @@
         "title": "InterpreterHarnessSetResponse",
         "type": "object"
       },
+      "InterpreterLocalModelDownload": {
+        "properties": {
+          "downloaded": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": "string"
+          },
+          "sizeLabel": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "downloaded",
+          "model",
+          "sizeLabel"
+        ],
+        "type": "object"
+      },
+      "InterpreterModelAcquireParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Explicit, user-initiated acquisition in the existing app-server protocol.",
+        "properties": {
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "InterpreterModelAcquireParams",
+        "type": "object"
+      },
+      "InterpreterModelAcquireResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model",
+          "sizeBytes"
+        ],
+        "title": "InterpreterModelAcquireResponse",
+        "type": "object"
+      },
       "InterpreterModelListParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -14165,6 +14314,16 @@
               "$ref": "#/definitions/v2/Model"
             },
             "type": "array"
+          },
+          "localDownloads": {
+            "description": "Local GGUF availability is inspected through the same model catalog response.",
+            "items": {
+              "$ref": "#/definitions/v2/InterpreterLocalModelDownload"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           }
         },
         "required": [
@@ -14175,6 +14334,7 @@
       },
       "InterpreterModelSetParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
         "properties": {
           "model": {
             "type": "string"

@@ -1833,6 +1833,28 @@
       },
       "type": "object"
     },
+    "InterpreterHarnessArgumentsInspectParams": {
+      "description": "Inspect effective harness inputs without changing the active configuration.",
+      "properties": {
+        "harness": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "providerId"
+      ],
+      "type": "object"
+    },
     "InterpreterHarnessListParams": {
       "properties": {
         "model": {
@@ -1867,6 +1889,18 @@
       },
       "type": "object"
     },
+    "InterpreterModelAcquireParams": {
+      "description": "Explicit, user-initiated acquisition in the existing app-server protocol.",
+      "properties": {
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
     "InterpreterModelListParams": {
       "properties": {
         "includeHidden": {
@@ -1885,6 +1919,7 @@
       "type": "object"
     },
     "InterpreterModelSetParams": {
+      "additionalProperties": false,
       "properties": {
         "model": {
           "type": "string"
@@ -7987,6 +8022,30 @@
         },
         "method": {
           "enum": [
+            "interpreter/model/acquire"
+          ],
+          "title": "Interpreter/model/acquireRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterModelAcquireParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/model/acquireRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
             "interpreter/model/set"
           ],
           "title": "Interpreter/model/setRequestMethod",
@@ -8026,6 +8085,30 @@
         "params"
       ],
       "title": "Interpreter/harness/listRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/harness/arguments/inspect"
+          ],
+          "title": "Interpreter/harness/arguments/inspectRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterHarnessArgumentsInspectParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/harness/arguments/inspectRequest",
       "type": "object"
     },
     {

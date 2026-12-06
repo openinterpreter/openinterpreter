@@ -152,6 +152,9 @@ jobs:
             "readme-translations.yml" => %w[pull_request push],
             "website-docs-sync.yml" => %w[push],
             "rust-release.yml" => %w[push],
+            # Review builds exercise all six standalone engine targets; tag
+            # publication remains guarded by the engine workflow preflight.
+            "rust-release-llama-server.yml" => %w[pull_request push],
             # These two run their jobs only in the upstream repository.
             "issue-translator.yml" => %w[issues],
             "python-sdk-cli-release.yml" => %w[workflow_run],

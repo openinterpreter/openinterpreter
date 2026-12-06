@@ -36,6 +36,25 @@
         }
       ]
     },
+    "InterpreterLocalModelDownload": {
+      "properties": {
+        "downloaded": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "sizeLabel": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "downloaded",
+        "model",
+        "sizeLabel"
+      ],
+      "type": "object"
+    },
     "Model": {
       "properties": {
         "additionalSpeedTiers": {
@@ -291,6 +310,16 @@
         "$ref": "#/definitions/Model"
       },
       "type": "array"
+    },
+    "localDownloads": {
+      "description": "Local GGUF availability is inspected through the same model catalog response.",
+      "items": {
+        "$ref": "#/definitions/InterpreterLocalModelDownload"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
     }
   },
   "required": [
