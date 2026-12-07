@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -13,6 +15,27 @@ RELEASE_WORKFLOWS = (
 
 
 class LocalEngineReleaseInputsTest(unittest.TestCase):
+    def test_windows_arm_baseline_requires_false_feature_probes(self) -> None:
+        checker = ROOT / ".github/scripts/check-llama-arm64-baseline.sh"
+        features = ("DOTPROD", "MATMUL_INT8", "SVE", "SME", "FP16_VECTOR_ARITHMETIC")
+
+        def check(values: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory() as directory:
+                cache = Path(directory) / "CMakeCache.txt"
+                cache.write_text(
+                    "GGML_NATIVE:BOOL=OFF\nGGML_CPU_ARM_ARCH:UNINITIALIZED=armv8-a\n"
+                    + "".join(f"HAVE_{name}:INTERNAL={value}\n" for name, value in values.items()),
+                    encoding="utf-8",
+                )
+                return subprocess.run(["bash", str(checker), str(cache)], capture_output=True, text=True)
+
+        all_false = dict.fromkeys(features, "")
+        self.assertEqual(check(all_false).returncode, 0)
+        for feature in features:
+            with self.subTest(feature=feature):
+                self.assertNotEqual(check({**all_false, feature: "1"}).returncode, 0)
+                self.assertNotEqual(check({name: value for name, value in all_false.items() if name != feature}).returncode, 0)
+
     def test_default_release_archive_handles_empty_engine_args_on_bash_3(self) -> None:
         """Check the three exact archive steps, not unrelated array uses in a workflow."""
         expected = {
@@ -137,7 +160,12 @@ class LocalEngineReleaseInputsTest(unittest.TestCase):
         self.assertIn("-DBUILD_SHARED_LIBS=OFF", build_script)
         self.assertIn("-DGGML_METAL_EMBED_LIBRARY=ON", build_script)
         self.assertIn("-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", build_script)
-        self.assertIn('if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then\n      cmake_args+=(-DGGML_NATIVE=ON)', build_script)
+        self.assertIn('if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then', build_script)
+        self.assertIn('-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl', build_script)
+        self.assertIn('-DGGML_CPU_ARM_ARCH=armv8-a', build_script)
+        self.assertNotIn('-DGGML_NATIVE=ON', build_script)
+        self.assertIn('bash "${GITHUB_WORKSPACE}/.github/scripts/check-llama-arm64-baseline.sh" "$build_dir/CMakeCache.txt"', build_script)
+        self.assertIn('- .github/scripts/check-llama-arm64-baseline.sh', build)
         self.assertIn("-static", build_script)
         for workflow in RELEASE_WORKFLOWS:
             self.assertIn('llama_server_artifacts.py" fetch', workflow.read_text(encoding="utf-8"))

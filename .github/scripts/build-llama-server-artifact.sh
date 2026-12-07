@@ -41,21 +41,30 @@ case "$TARGET" in
     ;;
   x86_64-pc-windows-msvc|aarch64-pc-windows-msvc)
     cmake_args+=(-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DGGML_METAL=OFF)
-    # Upstream's MSVC ARM backend requires native ARM code generation; it
-    # rejects GGML_NATIVE=OFF at configure time on windows-11-arm.
+    # Upstream's cl.exe ARM backend probes the runner and rejects non-native
+    # builds. clang-cl accepts an explicit baseline without dotprod or i8mm.
     if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
-      cmake_args+=(-DGGML_NATIVE=ON)
+      command -v clang-cl >/dev/null || { echo 'clang-cl is required for the Windows ARM64 baseline' >&2; exit 1; }
+      command -v ninja >/dev/null || { echo 'ninja is required for the Windows ARM64 baseline' >&2; exit 1; }
+      cmake_args+=(-G Ninja -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DGGML_CPU_ARM_ARCH=armv8-a)
     fi
     ;;
   *) echo "Unsupported target: $TARGET" >&2; exit 1 ;;
 esac
 
 cmake "${cmake_args[@]}"
+if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
+  bash "${GITHUB_WORKSPACE}/.github/scripts/check-llama-arm64-baseline.sh" "$build_dir/CMakeCache.txt"
+fi
 cmake --build "$build_dir" --config Release --target llama-server --parallel 2
 binary="${build_dir}/bin/llama-server"
 suffix=""
 if [[ "$TARGET" == *windows* ]]; then
-  binary="${build_dir}/bin/Release/llama-server.exe"
+  if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
+    binary="${build_dir}/bin/llama-server.exe"
+  else
+    binary="${build_dir}/bin/Release/llama-server.exe"
+  fi
   suffix=.exe
 fi
 [[ -f "$binary" ]] || { echo "Build did not create $binary" >&2; exit 1; }
