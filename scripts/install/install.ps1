@@ -1,6 +1,11 @@
 [CmdletBinding()]
 param(
-    [string]$Release = $env:CODEX_RELEASE
+    [string]$Release = $(if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_RELEASE)) { $env:CODEX_RELEASE } else { $env:OPEN_INTERPRETER_RELEASE }),
+    [string]$Repo = $(if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_GITHUB_REPO)) { if ([string]::IsNullOrWhiteSpace($env:CODEX_GITHUB_REPO)) { "openinterpreter/openinterpreter" } else { $env:CODEX_GITHUB_REPO } } else { $env:OPEN_INTERPRETER_GITHUB_REPO }),
+    [string]$ProductName = $(if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_PRODUCT_NAME)) { if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_PRODUCT_NAME)) { "Open Interpreter" } else { $env:CODEX_INSTALL_PRODUCT_NAME } } else { $env:OPEN_INTERPRETER_PRODUCT_NAME }),
+    [string]$PackageAssetStem = $(if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_PACKAGE_ASSET_STEM)) { if ([string]::IsNullOrWhiteSpace($env:CODEX_PACKAGE_ASSET_STEM)) { "open-interpreter-package" } else { $env:CODEX_PACKAGE_ASSET_STEM } } else { $env:OPEN_INTERPRETER_PACKAGE_ASSET_STEM }),
+    [string]$CommandName = $(if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_COMMAND_NAME)) { if ([string]::IsNullOrWhiteSpace($env:CODEX_COMMAND_NAME)) { "interpreter" } else { $env:CODEX_COMMAND_NAME } } else { $env:OPEN_INTERPRETER_COMMAND_NAME }),
+    [string]$ReleaseTagPrefix = $(if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_RELEASE_TAG_PREFIX)) { if ([string]::IsNullOrWhiteSpace($env:CODEX_RELEASE_TAG_PREFIX)) { "rust-v" } else { $env:CODEX_RELEASE_TAG_PREFIX } } else { $env:OPEN_INTERPRETER_RELEASE_TAG_PREFIX })
 )
 
 Set-StrictMode -Version Latest
@@ -11,16 +16,21 @@ if ([string]::IsNullOrWhiteSpace($Release)) {
     $Release = "latest"
 }
 
-$NonInteractive = $env:CODEX_NON_INTERACTIVE -match "^(?i:1|true|yes)$"
-$DefaultPreferReleasesOpenAICom = $true
-$PreferReleasesOpenAICom = if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM)) {
-    $DefaultPreferReleasesOpenAICom
+$nonInteractiveValue = if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_NONINTERACTIVE)) {
+    $env:CODEX_NON_INTERACTIVE
 } else {
-    $env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM -match "^(?i:1|true|yes)$"
+    $env:OPEN_INTERPRETER_NONINTERACTIVE
 }
-$ReleasesBaseUri = "https://releases.openai.com/codex"
-$ReleasesMetadataTimeoutSec = 30
-$ReleasesAssetTimeoutSec = 300
+$NonInteractive = $nonInteractiveValue -match "^(?i:1|true|yes)$"
+$AliasCommandNames = if ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_ALIAS_COMMAND_NAMES)) {
+    if ([string]::IsNullOrWhiteSpace($env:CODEX_ALIAS_COMMAND_NAMES)) {
+        @("i")
+    } else {
+        $env:CODEX_ALIAS_COMMAND_NAMES -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    }
+} else {
+    $env:OPEN_INTERPRETER_ALIAS_COMMAND_NAMES -split '\s+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+}
 
 function Write-Step {
     param(
@@ -80,17 +90,15 @@ function Assert-ValidReleaseVersion {
         [string]$Version
     )
 
-    if ($Version -cne "latest" -and $Version -cnotmatch "^[0-9]+\.[0-9]+\.[0-9]+(?:-alpha(?:\.[0-9]+){0,2}|-beta(?:\.[0-9]+)?)?$") {
-        throw "Invalid Codex release version: $Version. Expected latest or x.y.z[-alpha[.N[.M]]|-beta[.N]]."
+    if ($Version -cne "latest" -and $Version -cnotmatch "^[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta)(?:\.[0-9]+)?)?$") {
+        throw "Invalid $ProductName release version: $Version. Expected latest or x.y.z[-alpha[.N]|-beta[.N]]."
     }
 }
 
 function Find-ReleaseAssetMetadata {
     param(
         [string]$AssetName,
-        [object]$ReleaseMetadata,
-        [string]$Url = $null,
-        [string]$FallbackUrl = $null
+        [object]$ReleaseMetadata
     )
 
     $asset = $ReleaseMetadata.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
@@ -104,107 +112,8 @@ function Find-ReleaseAssetMetadata {
     }
 
     return [PSCustomObject]@{
-        Url = if ([string]::IsNullOrWhiteSpace($Url)) { $asset.browser_download_url } else { $Url }
-        FallbackUrl = $FallbackUrl
+        Url = $asset.browser_download_url
         Sha256 = $digestMatch.Groups[1].Value.ToLowerInvariant()
-    }
-}
-
-function Invoke-WebRequestWithFallback {
-    param(
-        [object]$Metadata,
-        [string]$OutFile,
-        [string]$ExpectedDigest,
-        [string]$AssetName,
-        [string]$ReleaseVersion,
-        [string]$RequiredManifestAsset
-    )
-
-    try {
-        if ($Metadata.Url.StartsWith("$ReleasesBaseUri/", [System.StringComparison]::OrdinalIgnoreCase)) {
-            Invoke-WebRequest -UseBasicParsing -Uri $Metadata.Url -OutFile $OutFile -TimeoutSec $ReleasesAssetTimeoutSec
-        } else {
-            Invoke-WebRequest -UseBasicParsing -Uri $Metadata.Url -OutFile $OutFile
-        }
-        Test-ArchiveDigest -ArchivePath $OutFile -ExpectedDigest $ExpectedDigest
-        if (-not [string]::IsNullOrWhiteSpace($RequiredManifestAsset)) {
-            $null = Get-PackageArchiveDigest -ManifestPath $OutFile -AssetName $RequiredManifestAsset
-        }
-    } catch {
-        if ([string]::IsNullOrWhiteSpace($Metadata.FallbackUrl)) {
-            throw
-        }
-        Write-WarningStep "Could not download or verify $($Metadata.Url); retrying from GitHub Releases."
-        Invoke-WebRequest -UseBasicParsing -Uri $Metadata.FallbackUrl -OutFile $OutFile
-        try {
-            Test-ArchiveDigest -ArchivePath $OutFile -ExpectedDigest $ExpectedDigest
-            if (-not [string]::IsNullOrWhiteSpace($RequiredManifestAsset)) {
-                $null = Get-PackageArchiveDigest -ManifestPath $OutFile -AssetName $RequiredManifestAsset
-            }
-        } catch {
-            $githubRelease = Resolve-ReleaseFromGitHub -NormalizedVersion $ReleaseVersion
-            $githubAssetMetadata = Find-ReleaseAssetMetadata -AssetName $AssetName -ReleaseMetadata $githubRelease.Metadata
-            if ($null -eq $githubAssetMetadata) {
-                throw "Could not find GitHub release metadata for asset $AssetName."
-            }
-            Test-ArchiveDigest -ArchivePath $OutFile -ExpectedDigest $githubAssetMetadata.Sha256
-            if (-not [string]::IsNullOrWhiteSpace($RequiredManifestAsset)) {
-                $null = Get-PackageArchiveDigest -ManifestPath $OutFile -AssetName $RequiredManifestAsset
-            }
-        }
-    }
-}
-
-function Resolve-ReleaseAssetSelection {
-    param(
-        [object]$ResolvedRelease,
-        [string]$Target,
-        [string]$NpmTag
-    )
-
-    $version = $ResolvedRelease.Version
-    $releaseMetadata = $ResolvedRelease.Metadata
-    $packageAsset = "codex-package-$Target.tar.gz"
-    $checksumAsset = "codex-package_SHA256SUMS"
-    $packageUrl = $null
-    $packageFallbackUrl = $null
-    $checksumUrl = $null
-    $checksumFallbackUrl = $null
-    if ($ResolvedRelease.Source -eq "ReleasesOpenAICom") {
-        $packageUrl = "$ReleasesBaseUri/releases/$version/$packageAsset"
-        $packageFallbackUrl = "https://github.com/openai/codex/releases/download/rust-v$version/$packageAsset"
-        $checksumUrl = "$ReleasesBaseUri/releases/$version/$checksumAsset"
-        $checksumFallbackUrl = "https://github.com/openai/codex/releases/download/rust-v$version/$checksumAsset"
-    }
-
-    $packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata -Url $packageUrl -FallbackUrl $packageFallbackUrl
-    $checksumMetadata = Find-ReleaseAssetMetadata -AssetName $checksumAsset -ReleaseMetadata $releaseMetadata -Url $checksumUrl -FallbackUrl $checksumFallbackUrl
-    if ($null -ne $packageMetadata -and $null -ne $checksumMetadata) {
-        return [PSCustomObject]@{
-            PackageAsset = $packageAsset
-            PackageMetadata = $packageMetadata
-            ChecksumMetadata = $checksumMetadata
-            InstallLayout = "Package"
-        }
-    }
-
-    $packageAsset = "codex-npm-$NpmTag-$version.tgz"
-    $packageUrl = $null
-    $packageFallbackUrl = $null
-    if ($ResolvedRelease.Source -eq "ReleasesOpenAICom") {
-        $packageUrl = "$ReleasesBaseUri/releases/$version/$packageAsset"
-        $packageFallbackUrl = "https://github.com/openai/codex/releases/download/rust-v$version/$packageAsset"
-    }
-    $packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata -Url $packageUrl -FallbackUrl $packageFallbackUrl
-    if ($null -eq $packageMetadata) {
-        throw "Could not find Codex package or platform npm release assets for Codex $version."
-    }
-
-    return [PSCustomObject]@{
-        PackageAsset = $packageAsset
-        PackageMetadata = $packageMetadata
-        ChecksumMetadata = $null
-        InstallLayout = "LegacyPlatformNpm"
     }
 }
 
@@ -214,23 +123,9 @@ function Test-ArchiveDigest {
         [string]$ExpectedDigest
     )
 
-    # A native launcher can pass PowerShell 7 module paths to Windows PowerShell,
-    # preventing Get-FileHash from loading. Hash directly without module lookup.
-    $providerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArchivePath)
-    $sha256 = [System.Security.Cryptography.SHA256CryptoServiceProvider]::new()
-    try {
-        $stream = [System.IO.File]::OpenRead($providerPath)
-        try {
-            $actualDigest = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
-        } finally {
-            $stream.Dispose()
-        }
-    } finally {
-        $sha256.Dispose()
-    }
-
+    $actualDigest = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($actualDigest -ne $ExpectedDigest) {
-        throw "Downloaded Codex archive checksum did not match expected digest. Expected $ExpectedDigest but got $actualDigest."
+        throw "Downloaded $ProductName archive checksum did not match expected digest. Expected $ExpectedDigest but got $actualDigest."
     }
 }
 
@@ -248,7 +143,7 @@ function Get-PackageArchiveDigest {
         }
     }
 
-    throw "Could not find SHA-256 digest for $AssetName in codex-package_SHA256SUMS."
+    throw "Could not find SHA-256 digest for $AssetName in $checksumAsset."
 }
 
 function Path-Contains {
@@ -325,93 +220,40 @@ function Remove-StaleInstallArtifacts {
     }
 }
 
-function Resolve-VersionFromReleaseMetadata {
-    param(
-        [object]$ReleaseMetadata
-    )
-
-    if (-not $ReleaseMetadata.tag_name) {
-        throw "Failed to resolve the latest Codex release version."
-    }
-
-    $resolvedVersion = Normalize-Version -RawVersion $ReleaseMetadata.tag_name
-    Assert-ValidReleaseVersion -Version $resolvedVersion
-    return $resolvedVersion
-}
-
-function Resolve-ReleaseFromGitHub {
-    param(
-        [string]$NormalizedVersion
-    )
-
-    if ($NormalizedVersion -eq "latest") {
-        $requestedRelease = "latest"
-        $metadataUri = "https://api.github.com/repos/openai/codex/releases/latest"
-    } else {
-        $resolvedVersion = $NormalizedVersion
-        $requestedRelease = $resolvedVersion
-        $metadataUri = "https://api.github.com/repos/openai/codex/releases/tags/rust-v$resolvedVersion"
-    }
-
-    try {
-        $releaseMetadata = Invoke-RestMethod -Uri $metadataUri
-    } catch {
-        throw "Could not fetch GitHub release metadata for Codex $requestedRelease. GitHub API may be unavailable or rate limited. $($_.Exception.Message)"
-    }
-
-    if ($NormalizedVersion -eq "latest") {
-        $resolvedVersion = Resolve-VersionFromReleaseMetadata -ReleaseMetadata $releaseMetadata
-    }
-
-    return [PSCustomObject]@{
-        Version = $resolvedVersion
-        Metadata = $releaseMetadata
-        Source = "GitHub"
-    }
-}
-
-function Resolve-ReleaseFromReleases {
-    param(
-        [string]$NormalizedVersion
-    )
-
-    $metadataUri = if ($NormalizedVersion -eq "latest") {
-        "$ReleasesBaseUri/channels/latest"
-    } else {
-        "$ReleasesBaseUri/releases/$NormalizedVersion/release.json"
-    }
-    try {
-        $metadataResponse = Invoke-WebRequest -UseBasicParsing -Uri $metadataUri -TimeoutSec $ReleasesMetadataTimeoutSec
-        $releaseMetadata = [string]$metadataResponse.Content | ConvertFrom-Json -ErrorAction Stop
-        $resolvedVersion = Resolve-VersionFromReleaseMetadata -ReleaseMetadata $releaseMetadata
-        if ($NormalizedVersion -ne "latest" -and $resolvedVersion -cne $NormalizedVersion) {
-            throw "Release metadata version did not match requested Codex version $NormalizedVersion."
-        }
-        $resolvedRelease = [PSCustomObject]@{
-            Version = $resolvedVersion
-            Metadata = $releaseMetadata
-            Source = "ReleasesOpenAICom"
-        }
-        $null = Resolve-ReleaseAssetSelection -ResolvedRelease $resolvedRelease -Target $target -NpmTag $npmTag
-    } catch {
-        return $null
-    }
-    return $resolvedRelease
-}
-
 function Resolve-Release {
     $normalizedVersion = Normalize-Version -RawVersion $Release
     Assert-ValidReleaseVersion -Version $normalizedVersion
 
-    if ($PreferReleasesOpenAICom) {
-        $release = Resolve-ReleaseFromReleases -NormalizedVersion $normalizedVersion
-        if ($null -ne $release) {
-            return $release
+    if ($normalizedVersion -ne "latest") {
+        $resolvedVersion = $normalizedVersion
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/tags/$ReleaseTagPrefix$resolvedVersion"
+        return [PSCustomObject]@{
+            Version = $resolvedVersion
+            Metadata = $release
         }
-        Write-WarningStep "releases.openai.com is unavailable; falling back to GitHub Releases."
+    } elseif ([string]::IsNullOrWhiteSpace($ReleaseTagPrefix)) {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
+    } else {
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases?per_page=100"
+        $release = $releases |
+            Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -like "$ReleaseTagPrefix*" } |
+            Select-Object -First 1
+    }
+    if (-not $release.tag_name) {
+        Write-Error "Failed to resolve the latest $ProductName release version."
+        exit 1
     }
 
-    return Resolve-ReleaseFromGitHub -NormalizedVersion $normalizedVersion
+    $resolvedVersion = Normalize-Version -RawVersion $release.tag_name
+    if ($resolvedVersion -eq "latest") {
+        Write-Error "Failed to resolve the latest $ProductName release version."
+        exit 1
+    }
+    Assert-ValidReleaseVersion -Version $resolvedVersion
+    return [PSCustomObject]@{
+        Version = $resolvedVersion
+        Metadata = $release
+    }
 }
 
 function Get-VersionFromBinary {
@@ -441,12 +283,13 @@ function Get-CurrentInstalledVersion {
         [string]$StandaloneCurrentDir
     )
 
-    $standaloneVersion = Get-VersionFromBinary -CodexPath (Join-Path $StandaloneCurrentDir "bin\codex.exe")
+    $packageEntrypoint = Get-PackageEntrypointPath -PackageDir $StandaloneCurrentDir
+    $standaloneVersion = Get-VersionFromBinary -CodexPath $packageEntrypoint
     if (-not [string]::IsNullOrWhiteSpace($standaloneVersion)) {
         return $standaloneVersion
     }
 
-    $standaloneVersion = Get-VersionFromBinary -CodexPath (Join-Path $StandaloneCurrentDir "codex.exe")
+    $standaloneVersion = Get-VersionFromBinary -CodexPath (Join-Path $StandaloneCurrentDir "$CommandName.exe")
     if (-not [string]::IsNullOrWhiteSpace($standaloneVersion)) {
         return $standaloneVersion
     }
@@ -522,7 +365,7 @@ function Move-OldStandaloneBinIfApproved {
 
 function Add-JunctionSupportType {
     # Older installer types remain loaded when users rerun irm | iex in one session.
-    if (([System.Management.Automation.PSTypeName]'CodexInstaller.JunctionV3').Type) {
+    if (([System.Management.Automation.PSTypeName]'CodexInstaller.JunctionV2').Type) {
         return
     }
 
@@ -536,7 +379,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace CodexInstaller
 {
-    public static class JunctionV3
+    public static class JunctionV2
     {
         private const uint GENERIC_WRITE = 0x40000000;
         private const uint FILE_SHARE_READ = 0x00000001;
@@ -573,35 +416,6 @@ namespace CodexInstaller
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFinalPathNameByHandleW(
             SafeFileHandle file, StringBuilder path, uint length, uint flags);
-
-        // Read the journal entry for the junction itself, never the target.
-        // Unlike a timestamp this changes on an in-place retarget, including away and back.
-        public static string SelectionIdentity(string path)
-        {
-            using (SafeFileHandle handle = CreateFileW(
-                path, 0x80, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                IntPtr.Zero, OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero))
-            {
-                if (handle.IsInvalid) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
-                IntPtr buffer = Marshal.AllocHGlobal(1024);
-                try {
-                    int returned;
-                    // No input requests USN_RECORD_V2. current's filename fits in 1024 bytes.
-                    if (!DeviceIoControl(handle, 0x000900eb, null, 0, buffer, 1024, out returned, IntPtr.Zero)) {
-                        throw new Win32Exception(Marshal.GetLastWin32Error());
-                    }
-                    long usn = Marshal.ReadInt64(buffer, 24);
-                    if (returned < 32 || Marshal.ReadInt16(buffer, 4) != 2 || usn <= 0) {
-                        throw new IOException("No reliable daemon selection journal record.");
-                    }
-                    return Marshal.ReadInt64(buffer, 8).ToString("x")
-                        + " " + usn.ToString("x");
-                } finally {
-                    Marshal.FreeHGlobal(buffer);
-                }
-            }
-        }
 
         public static string ResolveDirectory(string path)
         {
@@ -689,7 +503,7 @@ function Set-JunctionTarget {
     )
 
     Add-JunctionSupportType
-    [CodexInstaller.JunctionV3]::SetTarget($LinkPath, $TargetPath)
+    [CodexInstaller.JunctionV2]::SetTarget($LinkPath, $TargetPath)
 }
 
 function Test-IsJunction {
@@ -720,14 +534,14 @@ function Ensure-Junction {
     $item = Get-Item -LiteralPath $LinkPath -Force
     if (Test-IsJunction -Path $LinkPath) {
         Add-JunctionSupportType
-        $existingTarget = [CodexInstaller.JunctionV3]::ResolveDirectory($LinkPath)
+        $existingTarget = [CodexInstaller.JunctionV2]::ResolveDirectory($LinkPath)
         if (-not [string]::IsNullOrWhiteSpace($InstallerOwnedTargetPrefix)) {
-            $ownedTargetPrefix = [CodexInstaller.JunctionV3]::ResolveDirectory($InstallerOwnedTargetPrefix) + "\"
+            $ownedTargetPrefix = [CodexInstaller.JunctionV2]::ResolveDirectory($InstallerOwnedTargetPrefix) + "\"
             if (-not $existingTarget.StartsWith($ownedTargetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw "Refusing to retarget junction at $LinkPath because it is not managed by this installer."
             }
         }
-        if ($existingTarget.Equals([CodexInstaller.JunctionV3]::ResolveDirectory($TargetPath), [System.StringComparison]::OrdinalIgnoreCase)) {
+        if ($existingTarget.Equals([CodexInstaller.JunctionV2]::ResolveDirectory($TargetPath), [System.StringComparison]::OrdinalIgnoreCase)) {
             return
         }
 
@@ -755,6 +569,62 @@ function Ensure-Junction {
     throw "Refusing to replace file at $LinkPath with a junction."
 }
 
+function Get-PackageMetadata {
+    param(
+        [string]$PackageDir
+    )
+
+    $metadataPath = Join-Path $PackageDir "codex-package.json"
+    if (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) {
+        return $null
+    }
+
+    try {
+        return Get-Content -LiteralPath $metadataPath -Raw | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+}
+
+function Test-PackageRelativeFile {
+    param(
+        [string]$PackageDir,
+        [string]$RelativePath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) {
+        return $false
+    }
+    if ([IO.Path]::IsPathRooted($RelativePath)) {
+        return $false
+    }
+
+    $parts = $RelativePath -split '[\\/]'
+    if ($parts -contains "..") {
+        return $false
+    }
+
+    return Test-Path -LiteralPath (Join-Path $PackageDir $RelativePath) -PathType Leaf
+}
+
+function Get-PackageEntrypointPath {
+    param(
+        [string]$PackageDir
+    )
+
+    $metadata = Get-PackageMetadata -PackageDir $PackageDir
+    if ($null -ne $metadata -and (Test-PackageRelativeFile -PackageDir $PackageDir -RelativePath $metadata.entrypoint)) {
+        return Join-Path $PackageDir $metadata.entrypoint
+    }
+
+    $binEntrypoint = Join-Path $PackageDir "bin\$CommandName.exe"
+    if (Test-Path -LiteralPath $binEntrypoint -PathType Leaf) {
+        return $binEntrypoint
+    }
+
+    return Join-Path $PackageDir "$CommandName.exe"
+}
+
 function Test-PackageContentsAreComplete {
     param(
         [string]$PackageDir
@@ -764,26 +634,34 @@ function Test-PackageContentsAreComplete {
         return $false
     }
 
-    $expectedFiles = @(
-        "codex-package.json",
-        "bin\codex.exe",
-        "bin\codex-code-mode-host.exe",
-        "codex-path\rg.exe",
-        "codex-resources\codex-command-runner.exe",
-        "codex-resources\codex-windows-sandbox-setup.exe"
-    )
-    try {
-        $metadataPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath((Join-Path $PackageDir "codex-package.json"))
-        $metadata = [System.IO.File]::ReadAllText($metadataPath)
-        # Older canonical packages do not advertise or contain the executor.
-        if ([regex]::IsMatch($metadata, '"execServer"\s*:')) {
-            $expectedFiles += "bin\codex-exec-server.exe"
-        }
-    } catch {
+    $metadata = Get-PackageMetadata -PackageDir $PackageDir
+    if ($null -eq $metadata) {
         return $false
     }
+
+    if (-not (Test-PackageRelativeFile -PackageDir $PackageDir -RelativePath $metadata.entrypoint)) {
+        return $false
+    }
+
+    $managedCodexProperty = $metadata.PSObject.Properties["managedCodex"]
+    $managedCodex = if ($null -eq $managedCodexProperty) { $null } else { $managedCodexProperty.Value }
+    if (-not [string]::IsNullOrWhiteSpace($managedCodex) -and
+        -not (Test-PackageRelativeFile -PackageDir $PackageDir -RelativePath $managedCodex)) {
+        return $false
+    }
+
+    $pathDir = if ([string]::IsNullOrWhiteSpace($metadata.pathDir)) { "codex-path" } else { $metadata.pathDir }
+    $resourcesDir = if ([string]::IsNullOrWhiteSpace($metadata.resourcesDir)) { "codex-resources" } else { $metadata.resourcesDir }
+
+    $expectedFiles = @(
+        "codex-package.json",
+        "bin\codex-code-mode-host.exe",
+        "$pathDir\rg.exe",
+        "$resourcesDir\codex-command-runner.exe",
+        "$resourcesDir\codex-windows-sandbox-setup.exe"
+    )
     foreach ($name in $expectedFiles) {
-        if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $name) -PathType Leaf)) {
+        if (-not (Test-PackageRelativeFile -PackageDir $PackageDir -RelativePath $name)) {
             return $false
         }
     }
@@ -828,21 +706,18 @@ function Test-ReleaseIsComplete {
             if (-not (Test-PackageContentsAreComplete -PackageDir $ReleaseDir)) {
                 return $false
             }
-            $codexPath = Join-Path $ReleaseDir "bin\codex.exe"
         }
         "LegacyPlatformNpm" {
             if (-not (Test-LegacyPlatformNpmContentsAreComplete -PackageDir $ReleaseDir)) {
                 return $false
             }
-            $codexPath = Join-Path $ReleaseDir "codex.exe"
         }
         default {
             throw "Unknown Codex installer layout: $Layout"
         }
     }
 
-    return (Split-Path -Leaf $ReleaseDir) -eq "$ExpectedVersion-$ExpectedTarget" -and
-        (Get-VersionFromBinary -CodexPath $codexPath) -ceq $ExpectedVersion
+    return (Split-Path -Leaf $ReleaseDir) -eq "$ExpectedVersion-$ExpectedTarget"
 }
 
 function Get-ExistingCodexCommand {
@@ -883,6 +758,10 @@ function Get-ConflictingInstall {
     param(
         [string]$VisibleBinDir
     )
+
+    if ($CommandName -ne "codex") {
+        return $null
+    }
 
     $existingPath = Get-ExistingCodexCommand
     $manager = Get-ExistingCodexManager -ExistingPath $existingPath -VisibleBinDir $VisibleBinDir
@@ -934,10 +813,74 @@ function Test-VisibleCodexCommand {
         [string]$VisibleBinDir
     )
 
-    $codexCommand = Join-Path $VisibleBinDir "codex.exe"
+    $codexCommand = Join-Path $VisibleBinDir "$CommandName.exe"
     & $codexCommand --version *> $null
     if ($LASTEXITCODE -ne 0) {
-        throw "Installed Codex command failed verification: $codexCommand --version"
+        throw "Installed $ProductName command failed verification: $codexCommand --version"
+    }
+    foreach ($aliasName in $AliasCommandNames) {
+        $aliasCommand = Join-Path $VisibleBinDir "$aliasName.exe"
+        & $aliasCommand --version *> $null
+        if ($LASTEXITCODE -ne 0) {
+            throw "Installed $ProductName alias failed verification: $aliasCommand --version"
+        }
+    }
+}
+
+function Resolve-WindowsArchitecture {
+    param(
+        [AllowNull()]
+        [string]$RuntimeArchitecture,
+        [AllowNull()]
+        [string]$Wow64Architecture,
+        [AllowNull()]
+        [string]$ProcessArchitecture
+    )
+
+    $rawArchitecture = if (-not [string]::IsNullOrWhiteSpace($RuntimeArchitecture)) {
+        $RuntimeArchitecture
+    } elseif (-not [string]::IsNullOrWhiteSpace($Wow64Architecture)) {
+        $Wow64Architecture
+    } else {
+        $ProcessArchitecture
+    }
+
+    switch -Regex ([string]$rawArchitecture) {
+        "^(?i:arm64)$" { return "Arm64" }
+        "^(?i:(?:amd64|x64))$" { return "X64" }
+        default { throw "Unsupported architecture: $rawArchitecture" }
+    }
+}
+
+function Get-WindowsRuntimeArchitecture {
+    try {
+        $runtimeInformation = [type]::GetType(
+            "System.Runtime.InteropServices.RuntimeInformation, System.Runtime.InteropServices.RuntimeInformation",
+            $false
+        )
+        if ($null -eq $runtimeInformation) {
+            $runtimeInformation = [AppDomain]::CurrentDomain.GetAssemblies() |
+                ForEach-Object {
+                    $_.GetType("System.Runtime.InteropServices.RuntimeInformation", $false)
+                } |
+                Where-Object { $null -ne $_ } |
+                Select-Object -First 1
+        }
+        if ($null -eq $runtimeInformation) {
+            return $null
+        }
+
+        $property = $runtimeInformation.GetProperty(
+            "OSArchitecture",
+            [System.Reflection.BindingFlags]"Public,Static"
+        )
+        if ($null -eq $property) {
+            return $null
+        }
+
+        return $property.GetValue($null).ToString()
+    } catch {
+        return $null
     }
 }
 
@@ -947,11 +890,15 @@ if ($env:OS -ne "Windows_NT") {
 }
 
 if (-not [Environment]::Is64BitOperatingSystem) {
-    Write-Error "Codex requires a 64-bit version of Windows."
+    Write-Error "$ProductName requires a 64-bit version of Windows."
     exit 1
 }
 
-$architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$architecture = Resolve-WindowsArchitecture `
+    (Get-WindowsRuntimeArchitecture) `
+    $env:PROCESSOR_ARCHITEW6432 `
+    $env:PROCESSOR_ARCHITECTURE
+
 $target = $null
 $platformLabel = $null
 $npmTag = $null
@@ -972,8 +919,10 @@ switch ($architecture) {
     }
 }
 
-$codexHome = if ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
-    Join-Path $env:USERPROFILE ".codex"
+$codexHome = if (-not [string]::IsNullOrWhiteSpace($env:INTERPRETER_HOME)) {
+    $env:INTERPRETER_HOME
+} elseif ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
+    Join-Path $env:USERPROFILE ".openinterpreter"
 } else {
     $env:CODEX_HOME
 }
@@ -989,9 +938,13 @@ if ($deferSelection) {
 $autoUpdateVersion = Join-Path $standaloneRoot "auto-update-version"
 $lockPath = Join-Path $standaloneRoot "install.lock"
 
-$defaultVisibleBinDir = Join-Path $env:LOCALAPPDATA "Programs\OpenAI\Codex\bin"
-if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_DIR)) {
+$defaultVisibleBinDir = Join-Path $env:LOCALAPPDATA "Programs\Open Interpreter\bin"
+if (-not [string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_INSTALL_DIR)) {
+    $visibleBinDir = $env:OPEN_INTERPRETER_INSTALL_DIR
+} elseif ([string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_INSTALL_DIR) -and [string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_DIR)) {
     $visibleBinDir = $defaultVisibleBinDir
+} elseif (-not [string]::IsNullOrWhiteSpace($env:OPEN_INTERPRETER_INSTALL_DIR)) {
+    $visibleBinDir = $env:OPEN_INTERPRETER_INSTALL_DIR
 } else {
     $visibleBinDir = $env:CODEX_INSTALL_DIR
 }
@@ -1004,11 +957,11 @@ $releaseName = "$resolvedVersion-$target"
 $releaseDir = Join-Path $releasesDir $releaseName
 
 if (-not [string]::IsNullOrWhiteSpace($currentVersion) -and $currentVersion -ne $resolvedVersion) {
-    Write-Step "Updating Codex CLI from $currentVersion to $resolvedVersion"
+    Write-Step "Updating $ProductName from $currentVersion to $resolvedVersion"
 } elseif (-not [string]::IsNullOrWhiteSpace($currentVersion)) {
-    Write-Step "Updating Codex CLI"
+    Write-Step "Updating $ProductName"
 } else {
-    Write-Step "Installing Codex CLI"
+    Write-Step "Installing $ProductName"
 }
 Write-Step "Detected platform: $platformLabel"
 Write-Step "Resolved version: $resolvedVersion"
@@ -1016,13 +969,25 @@ Write-Step "Resolved version: $resolvedVersion"
 $conflictingInstall = if ($daemonOnly) { $null } else { Get-ConflictingInstall -VisibleBinDir $visibleBinDir }
 $oldStandaloneBackup = $null
 
+$packageAsset = "$PackageAssetStem-$target.tar.gz"
 $checksumAsset = "codex-package_SHA256SUMS"
-$assetSelection = Resolve-ReleaseAssetSelection -ResolvedRelease $resolvedRelease -Target $target -NpmTag $npmTag
-$packageAsset = $assetSelection.PackageAsset
-$packageMetadata = $assetSelection.PackageMetadata
-$checksumMetadata = $assetSelection.ChecksumMetadata
-$installLayout = $assetSelection.InstallLayout
-$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-install-" + [System.Guid]::NewGuid().ToString("N"))
+$packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata
+$checksumMetadata = Find-ReleaseAssetMetadata -AssetName $checksumAsset -ReleaseMetadata $releaseMetadata
+$installLayout = "Package"
+if (($null -eq $packageMetadata -or $null -eq $checksumMetadata) -and $PackageAssetStem -eq "codex-package") {
+    $packageAsset = "codex-npm-$npmTag-$resolvedVersion.tgz"
+    $packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata
+    if ($null -ne $packageMetadata) {
+        $installLayout = "LegacyPlatformNpm"
+    } else {
+        throw "Could not find $ProductName release assets for $resolvedVersion."
+    }
+    $checksumMetadata = $null
+}
+if ($null -eq $packageMetadata -or ($installLayout -eq "Package" -and $null -eq $checksumMetadata)) {
+    throw "Could not find $ProductName release assets for $resolvedVersion."
+}
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("$CommandName-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 $guardRejected = $false
 
@@ -1069,7 +1034,7 @@ try {
             $currentTarget = if (Test-Path -LiteralPath $currentDir) { (Get-Item -LiteralPath $currentDir).Target } else { $null }
             if ($Release -ne "latest" -or [string]::IsNullOrEmpty($previousRelease) -or [string]::IsNullOrEmpty($currentTarget) -or
                 -not (Test-Path -LiteralPath (Join-Path $releasesDir $previousRelease)) -or
-                [CodexInstaller.JunctionV3]::ResolveDirectory($currentDir) -ne [CodexInstaller.JunctionV3]::ResolveDirectory((Join-Path $releasesDir $previousRelease))) {
+                [CodexInstaller.JunctionV2]::ResolveDirectory($currentDir) -ne [CodexInstaller.JunctionV2]::ResolveDirectory((Join-Path $releasesDir $previousRelease))) {
                 if ($env:CODEX_INSTALL_IF_CURRENT -eq "1") { throw "Daemon selection changed; retry the update." }
                 $script:guardRejected = $true
                 return
@@ -1094,14 +1059,16 @@ try {
             $checksumPath = Join-Path $tempDir $checksumAsset
             $stagingDir = Join-Path $releasesDir ".staging.$releaseName.$PID"
 
-            Write-Step "Downloading Codex CLI"
+            Write-Step "Downloading $ProductName"
             if ($installLayout -eq "Package") {
-                Invoke-WebRequestWithFallback -Metadata $checksumMetadata -OutFile $checksumPath -ExpectedDigest $checksumMetadata.Sha256 -AssetName $checksumAsset -ReleaseVersion $resolvedVersion -RequiredManifestAsset $packageAsset
+                Invoke-WebRequest -Uri $checksumMetadata.Url -OutFile $checksumPath
+                Test-ArchiveDigest -ArchivePath $checksumPath -ExpectedDigest $checksumMetadata.Sha256
                 $expectedPackageDigest = Get-PackageArchiveDigest -ManifestPath $checksumPath -AssetName $packageAsset
             } else {
                 $expectedPackageDigest = $packageMetadata.Sha256
             }
-            Invoke-WebRequestWithFallback -Metadata $packageMetadata -OutFile $archivePath -ExpectedDigest $expectedPackageDigest -AssetName $packageAsset -ReleaseVersion $resolvedVersion
+            Invoke-WebRequest -Uri $packageMetadata.Url -OutFile $archivePath
+            Test-ArchiveDigest -ArchivePath $archivePath -ExpectedDigest $expectedPackageDigest
 
             New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
             if (Test-Path -LiteralPath $stagingDir) {
@@ -1111,7 +1078,7 @@ try {
             if ($installLayout -eq "Package") {
                 tar -xzf $archivePath -C $stagingDir
                 if (-not (Test-PackageContentsAreComplete -PackageDir $stagingDir)) {
-                    throw "Downloaded Codex package archive did not contain the expected package layout."
+                    throw "Downloaded $ProductName package archive did not contain the expected package layout."
                 }
             } else {
                 $extractDir = Join-Path $tempDir "extract"
@@ -1143,10 +1110,6 @@ try {
             Move-Item -LiteralPath $stagingDir -Destination $releaseDir
         }
 
-        if (-not (Test-ReleaseIsComplete -ReleaseDir $releaseDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target -Layout $installLayout)) {
-            throw "Installed Codex command did not report expected version $resolvedVersion."
-        }
-
         New-Item -ItemType Directory -Force -Path $standaloneRoot | Out-Null
         if ($deferSelection -and (Get-Item -LiteralPath (Join-Path $standaloneRoot "current") -Force -ErrorAction SilentlyContinue)) {
             throw "A dedicated daemon is already selected; retry the update."
@@ -1158,26 +1121,7 @@ try {
                 throw "The production release does not support daemon-owned packages; the current selection was left unchanged."
             }
         }
-        $previousDirectory = $null
-        if ($daemonOnly -and -not $deferSelection) {
-            Add-JunctionSupportType
-            if (Test-Path -LiteralPath $currentDir) {
-                $previousDirectory = [CodexInstaller.JunctionV3]::ResolveDirectory($currentDir)
-            }
-        }
         Ensure-Junction -LinkPath $currentDir -TargetPath $releaseDir -InstallerOwnedTargetPrefix $releasesDir
-        if ($daemonOnly -and -not $deferSelection -and
-            $previousDirectory -cne [CodexInstaller.JunctionV3]::ResolveDirectory($currentDir)) {
-            try {
-                $previousName = if ($null -eq $previousDirectory) { "" } else { Split-Path -Leaf $previousDirectory }
-                $selectionId = [CodexInstaller.JunctionV3]::SelectionIdentity($currentDir)
-                $history = Join-Path $standaloneRoot "selection-history"
-                [System.IO.File]::WriteAllText("$history.tmp.$PID", "$releaseName`n$previousName`n$selectionId`n")
-                Move-Item -LiteralPath "$history.tmp.$PID" -Destination $history -Force -ErrorAction Stop
-            } catch {
-                Write-WarningStep "Could not record daemon selection; pruning will be skipped."
-            }
-        }
         if ($Release -eq "latest") {
             $tempMarker = "$autoUpdateVersion.tmp.$PID"
             [System.IO.File]::WriteAllText($tempMarker, $releaseName)
@@ -1255,12 +1199,13 @@ if ($prioritizeVisibleBin) {
     }
 }
 
-Write-Step "Current PowerShell session: codex"
-Write-Step "Future PowerShell windows: open a new PowerShell window and run: codex"
-Write-Host "Codex CLI $resolvedVersion installed successfully."
+$startCommand = if ($CommandName -eq "interpreter") { "i or interpreter" } else { $CommandName }
+Write-Step "Current PowerShell session: $startCommand"
+Write-Step "Future PowerShell windows: open a new PowerShell window and run: $startCommand"
+Write-Host "$ProductName $resolvedVersion installed successfully."
 
-$codexCommand = Join-Path $visibleBinDir "codex.exe"
-if (Prompt-YesNo "Start Codex now?") {
-    Write-Step "Launching Codex"
+$codexCommand = Join-Path $visibleBinDir "$CommandName.exe"
+if (Prompt-YesNo "Start $ProductName now?") {
+    Write-Step "Launching $ProductName"
     & $codexCommand
 }

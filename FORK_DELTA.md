@@ -7,8 +7,14 @@ the reason for each exact path; directories and globs do not count. Newly added
 files do not require entries. When syncing upstream, update the base and review
 every entry against the new tree.
 
+The fork also keeps `scripts/install/install-open-interpreter.sh`,
+`scripts/install/install-open-interpreter.ps1`, and
+`scripts/install/test_install_ps1.ps1` for the public install entrypoint
+served from main. These files are not tracked by upstream.
+
 | Upstream path | Reason |
 | --- | --- |
+| `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
 | `.github/workflows/bazel.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/blocking-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/postmerge-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
@@ -24,6 +30,7 @@ every entry against the new tree.
 | `.github/workflows/rusty-v8-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/sdk.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/v8-canary.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
 | `codex-rs/Cargo.toml` | Register the additive provider catalogue and Chat Completions compatibility crates. |
 | `codex-rs/config/src/thread_config/remote.rs` | Make the Responses-only remote configuration fixture refuse unrepresentable wire protocols. |
@@ -51,3 +58,6 @@ every entry against the new tree.
 | `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |
 | `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor explicit INTERPRETER_HOME on retained hosts while preserving upstream default and validation. |
+| `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
+| `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |
+| `scripts/install/test_install_sh.py` | Preserve fixture coverage for the public install entrypoint served from main. |

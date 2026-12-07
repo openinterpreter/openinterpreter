@@ -1,5 +1,8 @@
 # Workflow Strategy
 
+In Open Interpreter, the required fork checks are `public-ci` and `cargo-ci`.
+The upstream release workflows are inert in this repository.
+
 The workflows in this directory are split so that pull requests get fast, review-friendly signal while `main` still gets the full cross-platform verification pass.
 
 ## Pull Requests

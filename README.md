@@ -1,81 +1,152 @@
-<p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
+<h1 align="center">Open Interpreter</h1>
+
+<p align="center">A coding agent optimized for low-cost models. <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_text"><strong>Blog post ↗</strong></a></p>
+
 <p align="center">
-  <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
+  <b>English</b> • <a href="README_ES.md">Español</a> • <a href="README_ZH.md">简体中文</a> • <a href="README_JA.md">日本語</a>
 </p>
-</br>
-If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="https://developers.openai.com/codex/ide">install in your IDE.</a>
-</br>If you want the desktop app experience, run <code>codex app</code> or visit <a href="https://chatgpt.com/codex?app-landing-page=true">the Codex App page</a>.
-</br>If you are looking for the <em>cloud-based agent</em> from OpenAI, <strong>Codex Web</strong>, go to <a href="https://chatgpt.com/codex">chatgpt.com/codex</a>.</p>
 
----
+<p align="center">
+  <a href="https://discord.gg/Hvz9Axh84z"><img alt="Discord" src="https://img.shields.io/discord/1146610656779440188?style=flat-square&label=Discord" /></a>
+  <a href="https://www.openinterpreter.com/docs/terminal?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=docs_badge"><img alt="Documentation" src="https://img.shields.io/badge/Documentation-white?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-white?style=flat-square" /></a>
+</p>
 
-## Quickstart
+> [!NOTE]
+> **Today: Kimi K3 is here.** We have reimplemented the provider-recommended
+> [Kimi Code](https://www.kimi.com/coding/en) harness in Rust, giving you
+> maximum K3 performance with a Codex-like interface.
+> [**Kimi Docs →**](https://www.openinterpreter.com/docs/terminal/kimi-k3?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=kimi_k3_note)
 
-### Installing and running Codex CLI
+<br>
 
-Run the following on Mac or Linux to install Codex CLI:
+<p align="center">
+  <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_image">
+    <img alt="Open Interpreter running in a terminal" src="docs-site/assets/open-interpreter-terminal-hero.png" width="100%" />
+  </a>
+</p>
 
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
+## Installation
+
+macOS and Linux:
+
+```bash
+curl -fsSL https://www.openinterpreter.com/install | sh
 ```
 
-Run the following on Windows to install Codex CLI:
-
-```shell
-powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
-```
-
-The standalone installers download from `https://releases.openai.com/codex` by default and fall back to GitHub Releases if a metadata or asset download is unavailable. To force GitHub Releases, set `CODEX_INSTALLER_USE_RELEASES_OPENAI_COM` to `false` (`0` and `no` are also accepted):
-
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=false sh
-```
+Windows:
 
 ```powershell
-$env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM='false'; irm https://chatgpt.com/codex/install.ps1 | iex
+irm https://www.openinterpreter.com/install.ps1 | iex
 ```
 
-Codex CLI can also be installed via the following package managers:
+Then type `i` or `interpreter` in your terminal to start a session.
 
-```shell
-# Install using npm
-npm install -g @openai/codex
+## Harness Emulation
+
+Open Interpreter is a fork of OpenAI's Codex, with a focus on emulating the agent harness that gets the best performance out of low-cost models.
+
+Use `/harness` to switch the active harness:
+
+```text
+> /harness
+
+native
+claude-code
+claude-code-bare
+zcode
+kimi-code
+kimi-cli
+qwen-code
+deepseek-tui
+swe-agent
+minimal
 ```
 
-```shell
-# Install using Homebrew
-brew install --cask codex
+Read more in the [harness docs](https://www.openinterpreter.com/docs/terminal/harness?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=harness_docs) and [provider setup guides](https://www.openinterpreter.com/docs/terminal/providers?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=provider_guides).
+
+## ACP compatible, Codex compatible
+
+Open Interpreter works in [ACP-compatible editors and clients](https://agentclientprotocol.com/get-started/clients). Configure the client to launch `interpreter acp`; see the [ACP guide](https://www.openinterpreter.com/docs/terminal/acp) for examples.
+
+Already building with OpenAI's Codex SDK? Keep the SDK and make a one-line
+binary override:
+
+```diff
+-const codex = new Codex();
++const codex = new Codex({ codexPathOverride: "interpreter" });
 ```
 
-Then simply run `codex` to get started.
+Open Interpreter speaks the same Codex exec protocol. See the [SDK guide](https://www.openinterpreter.com/docs/terminal/sdk) and run `scripts/test-codex-sdk-compat.sh` for a local, provider-free compatibility check.
 
-<details>
-<summary>You can also go to the <a href="https://github.com/openai/codex/releases/latest">latest GitHub Release</a> and download the appropriate binary for your platform.</summary>
+Want a small browser UI over raw Open Interpreter? Start with the
+[local streaming web chat guide](docs/streaming-web-chat.md). For a complete
+desktop, browser, or headless client, use
+[Interpreter Workstation](https://github.com/openinterpreter/interpreter-workstation).
 
-Each GitHub Release contains many executables, but in practice, you likely want one of these:
+## Portable by default
 
-- macOS
-  - Apple Silicon/arm64: `codex-aarch64-apple-darwin.tar.gz`
-  - x86_64 (older Mac hardware): `codex-x86_64-apple-darwin.tar.gz`
-- Linux
-  - x86_64: `codex-x86_64-unknown-linux-musl.tar.gz`
-  - arm64: `codex-aarch64-unknown-linux-musl.tar.gz`
+Open Interpreter should fit into your existing agent setup instead of trapping
+it in an Open Interpreter-only format. The product goal is to prefer shared,
+tool-neutral standards and directories, keep user-authored data in readable
+files, and make moving to or from another compatible agent straightforward.
 
-Each archive contains a single entry with the platform baked into the name (e.g., `codex-x86_64-unknown-linux-musl`), so you likely want to rename it to `codex` after extracting it.
+Today that includes repository `AGENTS.md`, shared `.agents/skills` directories,
+MCP, ACP, and the Codex exec protocol. Product-specific storage under
+`~/.openinterpreter` is reserved for configuration and runtime state that does
+not yet have a practical shared standard. Legacy product-specific skill
+directories remain readable for compatibility, but new skills belong in
+`.agents/skills` or `~/.agents/skills`.
 
-</details>
+See the [portability guide](docs/portability.md) for the current boundary and
+the rules for evolving it.
 
-### Using Codex with your ChatGPT plan
+## Computer Use
 
-Run `codex` and select **Sign in with ChatGPT**. We recommend signing into your ChatGPT account to use Codex as part of your Plus, Pro, Business, Edu, or Enterprise plan. [Learn more about what's included in your ChatGPT plan](https://help.openai.com/en/articles/11369540-codex-in-chatgpt).
+Open Interpreter ships with a QA skill that lets any model operate and test interfaces. It can drive web apps in a real browser with [agent-browser](https://github.com/vercel-labs/agent-browser), or operate and test native apps with [trycua](https://github.com/trycua/cua).
 
-You can also use Codex with an API key, but this requires [additional setup](https://developers.openai.com/codex/auth#sign-in-with-an-api-key).
+## Features
 
-## Docs
+- Runs commands inside native sandboxing on macOS, Linux, and Windows.
+- Switches providers and models from the TUI with `/model`.
+- Runs any selected OpenAI-compatible provider through Chat Completions with
+  `interpreter --chat-completions` or `interpreter exec --chat-completions`.
+- Inspects or switches Rust-native model harnesses with `/harness`.
+- Tests web and native apps through the built-in QA skill.
+- Runs as an [Agent Client Protocol](https://agentclientprotocol.com/) agent for editors with `interpreter acp`.
+- Reuses shared `AGENTS.md` instructions and `.agents/skills` directories.
+- Keeps product-only config and session state local under `~/.openinterpreter`.
+- Supports `exec`, MCP, skills, hooks, permissions, and `AGENTS.md`.
 
-- [**Codex Documentation**](https://developers.openai.com/codex)
-- [**Contributing**](./docs/contributing.md)
-- [**Installing & building**](./docs/install.md)
-- [**Open source fund**](./docs/open-source-fund.md)
+## Documentation
 
-This repository is licensed under the [Apache-2.0 License](LICENSE).
+- [Terminal docs](https://www.openinterpreter.com/docs/terminal?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=terminal_docs)
+- [Quickstart](https://www.openinterpreter.com/docs/terminal/quickstart?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=quickstart)
+- [Install guide](https://www.openinterpreter.com/docs/terminal/install?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=install_guide)
+- [Configuration](https://www.openinterpreter.com/docs/terminal/config?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=configuration)
+- [CLI reference](https://www.openinterpreter.com/docs/terminal/cli-reference?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=cli_reference)
+- [Harnesses](https://www.openinterpreter.com/docs/terminal/harness?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=harnesses)
+- [Model provider guides](https://www.openinterpreter.com/docs/terminal/providers?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=provider_guides)
+  - [Kimi K3](https://www.openinterpreter.com/docs/terminal/kimi-k3?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=kimi_k3_docs)
+  - [DeepSeek](https://www.openinterpreter.com/docs/terminal/deepseek?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=deepseek_docs)
+  - [Z.AI, GLM, and ZCode](https://www.openinterpreter.com/docs/terminal/zai-glm?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=zai_glm_docs)
+- [Agent Client Protocol](https://www.openinterpreter.com/docs/terminal/acp)
+- [Codex SDK](https://www.openinterpreter.com/docs/terminal/sdk)
+- [Portability](https://github.com/openinterpreter/openinterpreter/blob/main/docs/portability.md)
+- [Sandbox & approvals](https://www.openinterpreter.com/docs/terminal/sandbox?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=sandbox_approvals)
+- [Branding a distribution fork](FORK_BRANDING.md)
+
+Provider and model membership is generated, not maintained as Rust lists. From
+`codex-rs`, refresh all hosted providers with
+`python3 scripts/write_provider_catalog.py`, or repeat
+`--provider <provider-id>` to update only selected provider entries. Live model
+sources require the provider credentials documented in the
+[provider docs](https://www.openinterpreter.com/docs/terminal/providers?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=provider_catalog_generation).
+
+
+> [!NOTE]
+> This is the new Rust version of Open Interpreter, based on Codex. Looking for the original Python project? It lives on as a community-maintained fork at [endolith/open-interpreter](https://github.com/endolith/open-interpreter).
+
+## License
+
+Apache-2.0
