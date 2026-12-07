@@ -82,15 +82,64 @@ jobs:
             -p codex-config-schema --bin codex-write-config-schema
           git diff --exit-code -- core/config.schema.json
       - name: Run the upstream and carried workspace tests
+        id: workspace-tests
         env:
           RUST_BACKTRACE: "1"
           RUST_LIB_BACKTRACE: "0"
           RUST_MIN_STACK: "8388608"
         run: |
           set -euo pipefail
+          rm -f -- "${CARGO_TARGET_DIR:-target}/nextest/default/junit.xml"
           helper="$CARGO_TARGET_DIR/$CODEX_CI_TARGET/ci-test/codex-linux-sandbox"
           test -x "$helper"
           test -d "${CODEX_TEST_VOICE_RUNTIME:?}"
           env "CARGO_BIN_EXE_codex-linux-sandbox=$helper" "CARGO_BIN_EXE_codex_linux_sandbox=$helper" \
             cargo nextest run --workspace --locked --target "$CODEX_CI_TARGET" \
             --cargo-profile ci-test --no-fail-fast --no-tests=fail
+      - name: Annotate failed Nextest cases
+        if: failure() && steps.workspace-tests.outcome == 'failure'
+        run: |
+          python3 - "${CARGO_TARGET_DIR:-target}/nextest/default/junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          def command_text(text):
+              text = text.replace("%", "%25")
+              return text.replace("\r", "%0D").replace("\n", "%0A")
+
+          try:
+              report = ET.parse(sys.argv[1]).getroot()
+          except (OSError, ET.ParseError):
+              sys.exit("Nextest JUnit report missing, unreadable or invalid; outcomes unknown.")
+          if report.tag not in ("testsuites", "testsuite"):
+              sys.exit("Unrecognized Nextest JUnit report; outcomes unknown.")
+
+          passed = failed = timed_out = skipped = unknown = shown = unnamed = 0
+          for case in report.iter("testcase"):
+              results = [child for child in case if child.tag in ("failure", "error")]
+              if results:
+                  if any(result.get("type", "").lower() in ("timeout", "test timeout")
+                         for result in results):
+                      timed_out += 1
+                  else:
+                      failed += 1
+                  binary, name = case.get("classname"), case.get("name")
+                  if not binary or not name:
+                      unnamed += 1
+                  elif shown < 80:
+                      print(f"::error title=nextest::{command_text(f'{binary} {name}')}")
+                      shown += 1
+              elif case.find("skipped") is not None:
+                  skipped += 1
+              elif all(child.tag in ("system-out", "system-err", "flakyFailure", "flakyError")
+                       for child in case):
+                  passed += 1
+              else:
+                  unknown += 1
+
+          print(f"::notice::Nextest JUnit totals: passed={passed} failed={failed} "
+                f"timed_out={timed_out} skipped={skipped} unknown={unknown} "
+                f"annotations={shown}/{failed + timed_out} unnamed={unnamed}")
+          if unknown or unnamed or not (failed or timed_out):
+              sys.exit("Nextest failed, but JUnit does not fully identify the failures.")
+          PY
