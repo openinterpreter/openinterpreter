@@ -66,7 +66,8 @@ mod tests {
     fn open_interpreter_advertises_validated_codex_compatibility_profile() {
         assert_eq!(
             client_version_to_whole_for_product(codex_product_info::Product::OpenInterpreter),
-            "0.159.0"
+            // Validated 2026-12-07: model discovery and a gpt-6.2-sol tool turn.
+            "0.166.0"
         );
     }
 }
