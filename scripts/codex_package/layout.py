@@ -17,6 +17,27 @@ from .zsh import ZSH_RESOURCE_PATH
 LAYOUT_VERSION = 1
 LLAMA_CPP_RESOURCE_PATH = Path("llama.cpp")
 LLAMA_CPP_NOTICES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors")
+MUSL_NOTICE_NAME = "LICENSE-musl"
+# Zig 0.14.0 (5ad91a646a753cc3eecd8751e61cf458dadd9ac4), bundled musl 1.2.5.
+MUSL_NOTICE_SHA256 = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+
+
+def llama_cpp_notices(spec: TargetSpec) -> tuple[str, ...]:
+    if spec.target.endswith("-linux-musl"):
+        return (*LLAMA_CPP_NOTICES, MUSL_NOTICE_NAME)
+    return LLAMA_CPP_NOTICES
+
+
+def llama_cpp_notice_digest(path: Path) -> str:
+    if not path.is_file():
+        raise RuntimeError(f"Missing llama-server notice: {path.name}")
+    content = path.read_bytes()
+    if not content.strip():
+        raise RuntimeError(f"Empty llama-server notice: {path.name}")
+    digest = hashlib.sha256(content).hexdigest()
+    if path.name == MUSL_NOTICE_NAME and digest != MUSL_NOTICE_SHA256:
+        raise RuntimeError("Pinned musl copyright SHA-256 mismatch")
+    return digest
 
 
 def verify_llama_server_input(
@@ -124,6 +145,8 @@ def build_package_dir(
         if not variant.llama_cpp_allowed:
             raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
         verify_llama_server_input(inputs.llama_server_bin, inputs.llama_server_sha256, spec)
+        for name in llama_cpp_notices(spec):
+            llama_cpp_notice_digest(inputs.llama_server_bin.parent / name)
     elif inputs.llama_server_sha256 is not None:
         raise RuntimeError("Bundling llama-server requires both binary and SHA-256.")
     bin_dir = package_dir / "bin"
@@ -192,13 +215,8 @@ def build_package_dir(
             resources_dir / LLAMA_CPP_RESOURCE_PATH / spec.llama_server_name,
             is_windows=spec.is_windows,
         )
-        for name in LLAMA_CPP_NOTICES:
+        for name in llama_cpp_notices(spec):
             notice = inputs.llama_server_bin.parent / name
-            if not notice.is_file() or not notice.read_bytes().strip():
-                raise RuntimeError(
-                    f"llama-server requires the nonempty MIT notice {name} "
-                    "beside its executable."
-                )
             shutil.copyfile(notice, resources_dir / LLAMA_CPP_RESOURCE_PATH / name)
     elif inputs.llama_server_bin is not None:
         raise RuntimeError(f"llama-server is not supported for {variant.name} packages.")
@@ -220,10 +238,8 @@ def build_package_dir(
         )
         metadata["llamaServerSha256"] = inputs.llama_server_sha256.lower()
         metadata["llamaServerNotices"] = {
-            name: hashlib.sha256(
-                (resources_dir / LLAMA_CPP_RESOURCE_PATH / name).read_bytes()
-            ).hexdigest()
-            for name in LLAMA_CPP_NOTICES
+            name: llama_cpp_notice_digest(resources_dir / LLAMA_CPP_RESOURCE_PATH / name)
+            for name in llama_cpp_notices(spec)
         }
     write_json(package_dir / "codex-package.json", metadata)
 
@@ -293,7 +309,7 @@ def validate_package_dir(
         executable_files.append(llama_server_path)
         required_files.extend(
             Path("codex-resources") / LLAMA_CPP_RESOURCE_PATH / name
-            for name in LLAMA_CPP_NOTICES
+            for name in llama_cpp_notices(spec)
         )
     elif variant.llama_cpp_allowed:
         unexpected = package_dir / "codex-resources" / LLAMA_CPP_RESOURCE_PATH
@@ -325,20 +341,14 @@ def validate_package_dir(
     if "llamaServer" in metadata:
         if metadata.get("llamaServer") != str(llama_server_path):
             raise RuntimeError("Invalid packaged llama-server path in metadata")
-        for name in LLAMA_CPP_NOTICES:
-            notice = package_dir / llama_server_path.parent / name
-            if not notice.read_bytes().strip():
-                raise RuntimeError(f"Empty packaged MIT notice: {name}")
         verify_llama_server_input(
             package_dir / llama_server_path, metadata.get("llamaServerSha256"), spec
         )
         notices = metadata.get("llamaServerNotices")
-        if not isinstance(notices, dict) or set(notices) != set(LLAMA_CPP_NOTICES):
+        if not isinstance(notices, dict) or set(notices) != set(llama_cpp_notices(spec)):
             raise RuntimeError("Missing packaged llama-server notice digests")
-        for name in LLAMA_CPP_NOTICES:
-            actual = hashlib.sha256(
-                (package_dir / llama_server_path.parent / name).read_bytes()
-            ).hexdigest()
+        for name in llama_cpp_notices(spec):
+            actual = llama_cpp_notice_digest(package_dir / llama_server_path.parent / name)
             if notices[name] != actual:
                 raise RuntimeError(f"Packaged llama-server notice SHA-256 mismatch: {name}")
 

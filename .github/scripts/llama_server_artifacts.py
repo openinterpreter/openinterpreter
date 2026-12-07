@@ -15,7 +15,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 os.environ.setdefault("CODEX_REPO_ROOT", str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
-from codex_package.layout import verify_llama_server_input  # noqa: E402
+from codex_package.layout import (  # noqa: E402
+    LLAMA_CPP_NOTICES,
+    MUSL_NOTICE_NAME,
+    MUSL_NOTICE_SHA256,
+    llama_cpp_notice_digest,
+    llama_cpp_notices,
+    verify_llama_server_input,
+)
 from codex_package.targets import HOST_RELEASE_TARGETS, TARGET_SPECS  # noqa: E402
 
 SOURCE_COMMIT = "171527522610996f5f0acf12334e185156ca8f44"
@@ -25,7 +32,9 @@ RELEASE_TAG = "llama-server-b12774-v1"
 # its actual release assets. A PR-build digest is not the release digest.
 RELEASE_MANIFEST_SHA256 = None
 TARGETS = frozenset(HOST_RELEASE_TARGETS.values())
-NOTICE_FILES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors")
+NOTICE_FILES = LLAMA_CPP_NOTICES
+ZIG_VERSION = "0.14.0"
+MUSL_VERSION = "1.2.5"
 VENDOR_LICENSE_PATHS = (
     "vendor/cpp-httplib/LICENSE",
     "vendor/hash/rotate-bits/LICENSE.md",
@@ -228,6 +237,20 @@ def check_binary(path: Path, target: str, sha256: str) -> None:
     check_closure(path, target)
 
 
+def collect_musl_notice(lib_dir: Path, zig_version: str, destination: Path) -> None:
+    if zig_version != ZIG_VERSION:
+        raise ValueError(f"Expected Zig version {ZIG_VERSION}, got {zig_version}")
+    musl = lib_dir / "libc/musl"
+    version = (musl / "src/internal/version.h").read_text(encoding="utf-8")
+    if not re.search(rf'^#define VERSION "{re.escape(MUSL_VERSION)}"$', version, re.MULTILINE):
+        raise ValueError(f"Expected bundled musl version {MUSL_VERSION}")
+    content = (musl / "COPYRIGHT").read_bytes()
+    if hashlib.sha256(content).hexdigest() != MUSL_NOTICE_SHA256:
+        raise ValueError("Pinned musl copyright SHA-256 mismatch")
+    destination.write_bytes(content)
+    print(f"Zig {ZIG_VERSION} bundles musl {MUSL_VERSION}; COPYRIGHT SHA-256 {MUSL_NOTICE_SHA256}")
+
+
 def load_manifest(path: Path) -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     if manifest.get("sourceTag") != SOURCE_TAG or manifest.get("sourceCommit") != SOURCE_COMMIT:
@@ -236,8 +259,11 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("llama-server release tag differs from pinned build")
     if set(manifest.get("sha256", {})) != TARGETS:
         raise ValueError("manifest must cover exactly the six release targets")
-    if set(manifest.get("notices", {})) != set(NOTICE_FILES):
-        raise ValueError("manifest must pin all bundled MIT notices")
+    notices = manifest.get("notices")
+    if not isinstance(notices, dict) or set(notices) != {*NOTICE_FILES, MUSL_NOTICE_NAME}:
+        raise ValueError("manifest must pin all common notices and the Linux musl notice")
+    if notices[MUSL_NOTICE_NAME] != MUSL_NOTICE_SHA256:
+        raise ValueError("manifest musl copyright SHA-256 mismatch")
     return manifest
 
 
@@ -263,6 +289,8 @@ def main() -> None:
     vendor.add_argument("destination", type=Path)
     linkage = sub.add_parser("symbol-linkage")
     linkage.add_argument("binary", type=Path)
+    musl_notice = sub.add_parser("collect-musl-notice")
+    musl_notice.add_argument("destination", type=Path)
     args = parser.parse_args()
     if args.operation == "normalize-notices":
         normalize_notices(args.directory)
@@ -270,6 +298,10 @@ def main() -> None:
         assemble_vendor_notices(args.source, args.destination)
     elif args.operation == "symbol-linkage":
         report_symbol_linkage(args.binary)
+    elif args.operation == "collect-musl-notice":
+        zig_version = subprocess.check_output(["zig", "version"], text=True).strip()
+        environment = json.loads(subprocess.check_output(["zig", "env"], text=True))
+        collect_musl_notice(Path(environment["lib_dir"]), zig_version, args.destination)
     elif args.operation == "create":
         hashes = {}
         for target in sorted(TARGETS):
@@ -279,7 +311,8 @@ def main() -> None:
             hashes[target] = sha256
         manifest = {"sourceTag": SOURCE_TAG, "sourceCommit": SOURCE_COMMIT,
                     "releaseTag": RELEASE_TAG, "sha256": hashes,
-                    "notices": {name: digest(args.directory / name) for name in NOTICE_FILES}}
+                    "notices": {name: llama_cpp_notice_digest(args.directory / name)
+                                for name in (*NOTICE_FILES, MUSL_NOTICE_NAME)}}
         args.manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     elif args.operation == "check":
         sha256 = digest(args.binary)
@@ -294,18 +327,19 @@ def main() -> None:
             raise ValueError("GitHub workflow token and repository are required")
         directory = Path(os.environ["RUNNER_TEMP"]) / "llama-server" / args.target
         directory.mkdir(parents=True, exist_ok=True)
+        required_notices = llama_cpp_notices(TARGET_SPECS[args.target])
         subprocess.run(["gh", "release", "download", RELEASE_TAG, "--repo", os.environ["GITHUB_REPOSITORY"],
                         "--dir", str(directory), "--pattern", "manifest.json", "--pattern", binary_name(args.target),
-                        *[option for name in NOTICE_FILES for option in ("--pattern", name)]], check=True)
+                        *[option for name in required_notices for option in ("--pattern", name)]], check=True)
         if digest(directory / "manifest.json") != RELEASE_MANIFEST_SHA256:
             raise ValueError("released llama-server manifest differs from reviewed SHA-256")
         manifest = load_manifest(directory / "manifest.json")
         binary = directory / binary_name(args.target)
         sha256 = manifest["sha256"][args.target]
         check_binary(binary, args.target, sha256)
-        for name in NOTICE_FILES:
-            if digest(directory / name) != manifest["notices"][name]:
-                raise ValueError(f"MIT notice digest mismatch: {name}")
+        for name in required_notices:
+            if llama_cpp_notice_digest(directory / name) != manifest["notices"][name]:
+                raise ValueError(f"Notice digest mismatch: {name}")
         output = Path(os.environ["GITHUB_ENV"])
         with output.open("a", encoding="utf-8") as env_file:
             env_file.write(f"LLAMA_SERVER_BIN={binary}\nLLAMA_SERVER_SHA256={sha256}\n")
