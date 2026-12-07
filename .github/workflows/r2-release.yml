@@ -20,6 +20,7 @@ permissions: {}
 
 jobs:
   publish:
+    if: github.repository == 'openai/codex'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: codex-r2-publisher

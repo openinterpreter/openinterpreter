@@ -25,7 +25,7 @@ env:
 
 jobs:
   sign:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
+    if: ${{ github.repository == 'openai/codex' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment:
@@ -127,6 +127,7 @@ jobs:
           if-no-files-found: warn
 
   verify:
+    if: github.repository == 'openai/codex'
     needs: sign
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30

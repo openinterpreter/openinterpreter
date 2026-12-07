@@ -9,6 +9,7 @@ env:
 
 jobs:
   python-sdk-installation:
+    if: github.repository == 'openai/codex'
     runs-on:
       group: ${{ github.event.repository.name }}-runners
       labels: ${{ github.event.repository.name }}-linux-x64
@@ -40,6 +41,7 @@ jobs:
             '
 
   sdks:
+    if: github.repository == 'openai/codex'
     permissions:
       contents: read
       id-token: write

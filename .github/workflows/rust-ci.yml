@@ -10,6 +10,7 @@ env:
 jobs:
   # --- Detect changed paths so the fast PR workflow only runs relevant jobs ---
   changed:
+    if: github.repository == 'openai/codex'
     name: Detect changed areas
     runs-on: ubuntu-24.04
     outputs:
@@ -65,7 +66,7 @@ jobs:
     name: Format / etc
     runs-on: ubuntu-24.04
     needs: changed
-    if: ${{ needs.changed.outputs.codex == 'true' || needs.changed.outputs.workflows == 'true' }}
+    if: ${{ github.repository == 'openai/codex' && (needs.changed.outputs.codex == 'true' || needs.changed.outputs.workflows == 'true') }}
     defaults:
       run:
         working-directory: codex-rs
@@ -90,7 +91,7 @@ jobs:
     name: cargo shear
     runs-on: ubuntu-24.04
     needs: changed
-    if: ${{ needs.changed.outputs.codex == 'true' || needs.changed.outputs.workflows == 'true' }}
+    if: ${{ github.repository == 'openai/codex' && (needs.changed.outputs.codex == 'true' || needs.changed.outputs.workflows == 'true') }}
     defaults:
       run:
         working-directory: codex-rs
@@ -114,7 +115,7 @@ jobs:
     name: Argument comment lint package
     runs-on: ubuntu-24.04
     needs: changed
-    if: ${{ needs.changed.outputs.argument_comment_lint_package == 'true' }}
+    if: ${{ github.repository == 'openai/codex' && (needs.changed.outputs.argument_comment_lint_package == 'true') }}
     env:
       CARGO_DYLINT_VERSION: 6.3.0
       DYLINT_LINK_VERSION: 6.3.0
@@ -166,6 +167,7 @@ jobs:
         uses: ./.github/actions/check-clean-worktree
 
   argument_comment_lint_prebuilt:
+    if: github.repository == 'openai/codex'
     permissions:
       contents: read
       id-token: write
@@ -234,7 +236,7 @@ jobs:
         argument_comment_lint_package,
         argument_comment_lint_prebuilt,
       ]
-    if: always()
+    if: ${{ github.repository == 'openai/codex' && (always()) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Summarize

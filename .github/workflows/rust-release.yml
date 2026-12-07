@@ -27,6 +27,7 @@ concurrency:
 
 jobs:
   tag-check:
+    if: github.repository == 'openai/codex'
     outputs:
       build-systems: >-
         ${{ github.repository == 'openai/codex' && github.ref_protected &&
@@ -65,6 +66,7 @@ jobs:
           echo "::endgroup::"
 
   build:
+    if: github.repository == 'openai/codex'
     needs: tag-check
     name: Build - ${{ matrix.runner }} - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
     runs-on: ${{ matrix.runner }}
@@ -578,6 +580,7 @@ jobs:
             codex-rs/dist/${{ matrix.target }}/*
 
   build-macos-voice:
+    if: github.repository == 'openai/codex'
     needs: tag-check
     name: Build voice runtime - ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -643,7 +646,7 @@ jobs:
 
   sign-macos-binaries:
     needs: [tag-check, build, build-macos-voice]
-    if: ${{ always() && needs.build.result == 'success' && needs.build-macos-voice.result == 'success' }}
+    if: ${{ github.repository == 'openai/codex' && (always() && needs.build.result == 'success' && needs.build-macos-voice.result == 'success') }}
     name: Sign macOS binaries - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -892,6 +895,7 @@ jobs:
           if-no-files-found: warn
 
   package-macos:
+    if: github.repository == 'openai/codex'
     needs: [tag-check, sign-macos-binaries]
     name: Package macOS artifacts - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
     runs-on: macos-15-xlarge
@@ -1179,6 +1183,7 @@ jobs:
           if-no-files-found: error
 
   sign-macos-dmg:
+    if: github.repository == 'openai/codex'
     needs: [tag-check, package-macos]
     name: Sign macOS DMG - ${{ matrix.target }} - ${{ matrix.build-system }}
     runs-on: ubuntu-latest
@@ -1285,6 +1290,7 @@ jobs:
           if-no-files-found: warn
 
   finalize-macos:
+    if: github.repository == 'openai/codex'
     needs:
       - tag-check
       - package-macos
@@ -1553,7 +1559,7 @@ jobs:
   # Desktop consumes the versioned codex-provisioned manifest from this release.
   provisioned-macos-candidate:
     needs: [tag-check, finalize-macos]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
+    if: ${{ github.repository == 'openai/codex' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true') }}
     permissions:
       contents: read
       id-token: write
@@ -1563,6 +1569,7 @@ jobs:
     secrets: inherit
 
   build-windows:
+    if: github.repository == 'openai/codex'
     permissions:
       contents: read
       id-token: write
@@ -1573,6 +1580,7 @@ jobs:
     secrets: inherit
 
   argument-comment-lint-release-assets:
+    if: github.repository == 'openai/codex'
     name: argument-comment-lint release assets
     needs: tag-check
     uses: ./.github/workflows/rust-release-argument-comment-lint.yml
@@ -1580,6 +1588,7 @@ jobs:
       publish: true
 
   stage-npm-packages:
+    if: github.repository == 'openai/codex'
     name: stage npm packages
     needs:
       - build
@@ -1694,6 +1703,7 @@ jobs:
       - provisioned-macos-candidate
     if: >-
       ${{
+        github.repository == 'openai/codex' && (
         always() &&
         needs.tag-check.result == 'success' &&
         needs.build.result == 'success' &&
@@ -1704,6 +1714,7 @@ jobs:
         (needs.provisioned-macos-candidate.result == 'success' ||
           (vars.CODEX_PROVISIONED_MACOS_CANDIDATE != 'true' &&
             needs.provisioned-macos-candidate.result == 'skipped'))
+        )
       }}
     name: release
     runs-on: ubuntu-latest
@@ -1846,7 +1857,7 @@ jobs:
   publish-r2-assets:
     name: publish-r2-assets
     needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    if: ${{ github.repository == 'openai/codex' && (!cancelled() && needs.release.result == 'success') }}
     permissions:
       contents: read
     uses: ./.github/workflows/r2-release.yml
@@ -1863,10 +1874,12 @@ jobs:
     needs: [release, publish-dotslash, publish-r2-assets]
     if: >-
       ${{
+        github.repository == 'openai/codex' && (
         !cancelled() &&
         needs.release.result == 'success' &&
         needs.publish-dotslash.result == 'success' &&
         needs.publish-r2-assets.result == 'success'
+        )
       }}
     permissions:
       contents: read
@@ -1881,7 +1894,7 @@ jobs:
   publish-dotslash:
     name: publish-dotslash
     needs: release
-    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    if: ${{ github.repository == 'openai/codex' && (!cancelled() && needs.release.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1917,9 +1930,11 @@ jobs:
     # Publish to npm for stable releases, numbered alphas, and alpha hotfixes.
     if: >-
       ${{
+        github.repository == 'openai/codex' && (
         !cancelled() &&
         needs.release.result == 'success' &&
         needs.release.outputs.should_publish_npm == 'true'
+        )
       }}
     name: publish-npm
     needs: release
@@ -2109,9 +2124,11 @@ jobs:
     # The deploy updates developers.openai.com with the new config schema json file.
     if: >-
       ${{
+        github.repository == 'openai/codex' && (
         !cancelled() &&
         needs.release.result == 'success' &&
         !contains(needs.release.outputs.version, '-')
+        )
       }}
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -2139,9 +2156,11 @@ jobs:
     # '-' in the semver string (e.g., 1.2.3-alpha.1).
     if: >-
       ${{
+        github.repository == 'openai/codex' && (
         !cancelled() &&
         needs.release.result == 'success' &&
         !contains(needs.release.outputs.version, '-')
+        )
       }}
     # komac opens the winget-pkgs PR using the published Windows archives;
     # it runs on Linux and does not execute the Windows binaries.
@@ -2198,11 +2217,13 @@ jobs:
     name: Update latest-alpha-cli branch
     if: >-
       ${{
+        github.repository == 'openai/codex' && (
         !cancelled() &&
         needs.release.result == 'success' &&
         needs.release.outputs.npm_tag == 'alpha' &&
         needs.publish-r2.result == 'success' &&
         needs.publish-npm.result == 'success'
+        )
       }}
     permissions:
       contents: write

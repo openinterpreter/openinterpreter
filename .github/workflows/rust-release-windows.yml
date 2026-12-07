@@ -15,6 +15,7 @@ env:
 
 jobs:
   build-windows-binaries:
+    if: github.repository == 'openai/codex'
     name: Build Windows binaries - ${{ matrix.runner }} - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
     runs-on: ${{ matrix.runs_on }}
     environment:
@@ -192,6 +193,7 @@ jobs:
             ${{ env.CARGO_TARGET_DIR }}/${{ matrix.target }}/release/staged-${{ matrix.bundle }}/*
 
   build-windows-voice:
+    if: github.repository == 'openai/codex'
     name: Build Windows voice - ${{ matrix.target }}
     runs-on: ${{ matrix.runs_on }}
     environment:
@@ -320,6 +322,7 @@ jobs:
           if-no-files-found: error
 
   build-windows-symbols:
+    if: github.repository == 'openai/codex'
     needs:
       - build-windows-binaries
     name: Build Windows symbols - ${{ matrix.target }} - ${{ matrix.build-system }}
@@ -379,6 +382,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
+    if: github.repository == 'openai/codex'
     needs:
       - build-windows-binaries
       - build-windows-voice

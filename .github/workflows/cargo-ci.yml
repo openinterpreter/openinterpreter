@@ -1,0 +1,56 @@
+name: cargo-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fmt-build-test:
+    name: fmt + build + test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: codex-rs
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_CACHE_SIZE: 10G
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Prepare space and native build dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift /usr/local/julia*
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends pkg-config libcap-dev libasound2-dev
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          workspaces: codex-rs
+          shared-key: codex-rs
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Refresh cached V8 build output from the verified archive
+        run: |
+          if [ -d target ]; then
+            find target -type d \( -path '*/build/v8-*' -o -path '*/.fingerprint/v8-*' \) -prune -exec rm -rf {} +
+          fi
+      - name: Check Rust formatting
+        run: cargo fmt -- --config imports_granularity=Item --check
+      # Match the existing Cargo compile gate, including the test binaries.
+      # Platform-specific test packages continue to use their upstream runners.
+      - name: Build workspace and test binaries
+        run: cargo build --workspace --tests --exclude codex-linux-sandbox --exclude codex-voice-host --exclude codex-guardian-v2 --profile ci-test --locked

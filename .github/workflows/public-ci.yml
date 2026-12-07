@@ -1,0 +1,106 @@
+name: public-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repository-smoke:
+    name: Repository smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check declared upstream changes
+        env:
+          FORK_DELTA_BASE: 7abbad450424bcafeb70af1a0f4664dda42b90c6
+        run: python3 .github/scripts/check-fork-delta.py
+      - name: Validate workflow YAML
+        run: |
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |path| YAML.safe_load_file(path, aliases: true) }'
+      - name: Validate installer shell syntax
+        run: |
+          bash -n scripts/install/install.sh
+          # Frozen upstream uses three intentional && / || continue guards and
+          # has one unused local. Preserve that source verbatim for Phase 1.
+          shellcheck -s sh -e SC2015,SC2034 scripts/install/install.sh
+      - name: Test upstream package and installer scripts
+        env:
+          CODEX_REPO_ROOT: ${{ github.workspace }}
+        run: |
+          python3 -m unittest discover -s scripts/codex_package -p 'test_*.py'
+          python3 -m unittest discover -s scripts/install -p 'test_*.py'
+
+  windows-installer:
+    name: Windows installer architecture
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify installer routing in Windows PowerShell
+        shell: powershell
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: ./.github/scripts/test-installer-architecture.ps1
+      - name: Verify installer routing in PowerShell
+        shell: pwsh
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: ./.github/scripts/test-installer-architecture.ps1
+      - name: Install the target specified by rust-toolchain.toml
+        shell: pwsh
+        working-directory: codex-rs
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add $env:TARGET
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          workspaces: codex-rs
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ matrix.target }}
+      - name: Refresh cached V8 build output from the verified archive
+        shell: pwsh
+        working-directory: codex-rs
+        run: |
+          if (Test-Path target) {
+            Get-ChildItem -Path target -Directory -Recurse -Force |
+              Where-Object {
+                $_.Name -like "v8-*" -and
+                ($_.Parent.Name -eq "build" -or $_.Parent.Name -eq ".fingerprint")
+              } |
+              Sort-Object { $_.FullName.Length } -Descending |
+              ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+          }
+      - name: Build the native Windows release binaries
+        shell: pwsh
+        working-directory: codex-rs
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          if ($env:TARGET -eq "x86_64-pc-windows-msvc") {
+            $env:LIBSQLITE3_FLAGS = "SQLITE_DISABLE_INTRINSIC"
+          }
+          cargo build --locked --target $env:TARGET --release --bin codex --bin codex-code-mode-host --bin codex-command-runner --bin codex-windows-sandbox-setup
