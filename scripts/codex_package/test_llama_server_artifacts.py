@@ -1,6 +1,7 @@
 """The pinned engine manifest must reject target swaps and incomplete notices."""
 
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -20,6 +21,33 @@ spec.loader.exec_module(artifacts)
 
 
 class LlamaServerArtifactTest(unittest.TestCase):
+    def test_collect_pinned_musl_copyright_from_zig(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            musl = root / "libc/musl"
+            version = musl / "src/internal/version.h"
+            version.parent.mkdir(parents=True)
+            version.write_text('#define VERSION "1.2.5"\n', encoding="utf-8")
+            notice = musl / "COPYRIGHT"
+            notice.write_bytes(b"Bundled musl copyright\n")
+            destination = root / "LICENSE-musl"
+            with patch.object(
+                artifacts, "MUSL_NOTICE_SHA256", hashlib.sha256(notice.read_bytes()).hexdigest()
+            ):
+                artifacts.collect_musl_notice(root, "0.14.0", destination)
+                self.assertEqual(destination.read_bytes(), notice.read_bytes())
+                with self.assertRaisesRegex(ValueError, "Zig version"):
+                    artifacts.collect_musl_notice(root, "0.14.1", destination)
+                notice.write_bytes(b"Altered notice")
+                with self.assertRaisesRegex(ValueError, "copyright SHA-256"):
+                    artifacts.collect_musl_notice(root, "0.14.0", destination)
+                notice.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    artifacts.collect_musl_notice(root, "0.14.0", destination)
+                version.write_text('#define VERSION "1.2.4"\n', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "musl version"):
+                    artifacts.collect_musl_notice(root, "0.14.0", destination)
+
     def test_vendor_license_name_has_one_cross_platform_spelling(self) -> None:
         self.assertEqual(artifacts.vendor_license_name(
             PureWindowsPath(r"C:\source\vendor\hash\xxhash\LICENSE"),
@@ -114,10 +142,16 @@ class LlamaServerArtifactTest(unittest.TestCase):
             manifest_path = Path(directory) / "manifest.json"
             good = {"sourceTag": artifacts.SOURCE_TAG, "sourceCommit": artifacts.SOURCE_COMMIT,
                     "releaseTag": artifacts.RELEASE_TAG, "sha256": {target: "a" * 64 for target in artifacts.TARGETS},
-                    "notices": {name: "b" * 64 for name in artifacts.NOTICE_FILES}}
+                    "notices": {**dict.fromkeys(artifacts.NOTICE_FILES, "b" * 64),
+                                artifacts.MUSL_NOTICE_NAME: artifacts.MUSL_NOTICE_SHA256}}
             manifest_path.write_text(json.dumps(good), encoding="utf-8")
             self.assertEqual(artifacts.load_manifest(manifest_path), good)
-            for changed in ({"sourceCommit": "0" * 40}, {"sha256": {}}, {"notices": {}}):
+            for changed in (
+                {"sourceCommit": "0" * 40},
+                {"sha256": {}},
+                {"notices": dict.fromkeys(artifacts.NOTICE_FILES, "b" * 64)},
+                {"notices": {**good["notices"], artifacts.MUSL_NOTICE_NAME: "0" * 64}},
+            ):
                 with self.subTest(changed=changed):
                     manifest_path.write_text(json.dumps(good | changed), encoding="utf-8")
                     with self.assertRaises(ValueError):
@@ -142,7 +176,7 @@ class LlamaServerArtifactTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "non-standalone imports"):
                 artifacts.check_closure(path, "x86_64-pc-windows-msvc")
 
-    def test_create_requires_each_binary_and_both_notices(self) -> None:
+    def test_create_requires_each_binary_and_verified_notices(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for target in artifacts.TARGETS:
@@ -150,13 +184,25 @@ class LlamaServerArtifactTest(unittest.TestCase):
             for name in artifacts.NOTICE_FILES:
                 (root / name).write_text("MIT license", encoding="utf-8")
             manifest = root / "manifest.json"
-            with patch.object(artifacts, "check_binary") as check:
+            musl = root / artifacts.MUSL_NOTICE_NAME
+            with (
+                patch.object(artifacts, "check_binary") as check,
+                patch.object(artifacts, "MUSL_NOTICE_SHA256", hashlib.sha256(b"test notice").hexdigest()),
+                patch("codex_package.layout.MUSL_NOTICE_SHA256", hashlib.sha256(b"test notice").hexdigest()),
+            ):
                 with patch.object(sys, "argv", [str(HELPER), "create", str(root), str(manifest)]):
+                    with self.assertRaisesRegex(RuntimeError, "Missing llama-server notice: LICENSE-musl"):
+                        artifacts.main()
+                    musl.write_bytes(b"altered notice")
+                    with self.assertRaisesRegex(RuntimeError, "musl copyright SHA-256"):
+                        artifacts.main()
+                    musl.write_bytes(b"test notice")
+                    check.reset_mock()
                     artifacts.main()
                     self.assertEqual(check.call_count, 6)
                     self.assertEqual(set(artifacts.load_manifest(manifest)["sha256"]), artifacts.TARGETS)
                     (root / "LICENSE-jsonhpp").unlink()
-                    with self.assertRaises(FileNotFoundError):
+                    with self.assertRaisesRegex(RuntimeError, "Missing llama-server notice: LICENSE-jsonhpp"):
                         artifacts.main()
 
     def test_fetch_never_trusts_an_unpinned_or_changed_release_manifest(self) -> None:
@@ -183,6 +229,60 @@ class LlamaServerArtifactTest(unittest.TestCase):
                 ):
                     with self.assertRaisesRegex(ValueError, "differs from reviewed SHA-256"):
                         artifacts.main()
+
+    def test_fetch_requires_musl_notice_only_for_linux(self) -> None:
+        common_notice = b"Common notice"
+        musl_notice = b"Bundled musl copyright"
+        musl_digest = hashlib.sha256(musl_notice).hexdigest()
+        manifest = json.dumps({
+            "sourceTag": artifacts.SOURCE_TAG,
+            "sourceCommit": artifacts.SOURCE_COMMIT,
+            "releaseTag": artifacts.RELEASE_TAG,
+            "sha256": dict.fromkeys(artifacts.TARGETS, "a" * 64),
+            "notices": {
+                **dict.fromkeys(artifacts.NOTICE_FILES, hashlib.sha256(common_notice).hexdigest()),
+                artifacts.MUSL_NOTICE_NAME: musl_digest,
+            },
+        }).encode()
+
+        for target, musl_contents, error in (
+            ("x86_64-unknown-linux-musl", None, "Missing llama-server notice"),
+            ("aarch64-unknown-linux-musl", b"altered", "musl copyright SHA-256 mismatch"),
+            ("x86_64-unknown-linux-musl", musl_notice, None),
+            ("aarch64-apple-darwin", None, None),
+            ("x86_64-pc-windows-msvc", None, None),
+        ):
+            with self.subTest(target=target, error=error), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "env"
+                env = {"RUNNER_TEMP": directory, "GITHUB_ENV": str(output),
+                       "GH_TOKEN": "test-token", "GITHUB_REPOSITORY": "openinterpreter/openinterpreter"}
+
+                def download(command: list[str], *, check: bool) -> None:
+                    self.assertTrue(check)
+                    self.assertEqual(artifacts.MUSL_NOTICE_NAME in command, target.endswith("-linux-musl"))
+                    dest = Path(directory) / "llama-server" / target
+                    (dest / "manifest.json").write_bytes(manifest)
+                    for name in artifacts.NOTICE_FILES:
+                        (dest / name).write_bytes(common_notice)
+                    if musl_contents is not None:
+                        (dest / artifacts.MUSL_NOTICE_NAME).write_bytes(musl_contents)
+
+                with (
+                    patch.dict(os.environ, env),
+                    patch.object(sys, "argv", [str(HELPER), "fetch", target]),
+                    patch.object(artifacts, "RELEASE_MANIFEST_SHA256", hashlib.sha256(manifest).hexdigest()),
+                    patch.object(artifacts, "MUSL_NOTICE_SHA256", musl_digest),
+                    patch("codex_package.layout.MUSL_NOTICE_SHA256", musl_digest),
+                    patch.object(artifacts, "check_binary"),
+                    patch.object(artifacts.subprocess, "run", side_effect=download),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            artifacts.main()
+                        self.assertFalse(output.exists())
+                    else:
+                        artifacts.main()
+                        self.assertIn("LLAMA_SERVER_BIN=", output.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ on:
       - .github/scripts/build-llama-server-artifact.sh
       - .github/scripts/check-llama-arm64-baseline.sh
       - .github/scripts/llama_server_artifacts.py
+      - scripts/codex_package/layout.py
   push:
     tags:
       - llama-server-b12774-v1
@@ -86,6 +87,9 @@ jobs:
           cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp release/
           cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib release/
           cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors release/
+          cmp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-musl \
+            dist/llama-server/llama-server-aarch64-unknown-linux-musl/LICENSE-musl
+          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-musl release/
           python3 .github/scripts/llama_server_artifacts.py create release release/manifest.json
           cd release
           sha256sum llama-server-* LICENSE-* manifest.json > SHA256SUMS

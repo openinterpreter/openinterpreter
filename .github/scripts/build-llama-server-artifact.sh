@@ -52,6 +52,12 @@ case "$TARGET" in
   *) echo "Unsupported target: $TARGET" >&2; exit 1 ;;
 esac
 
+python_command=python3
+if ! command -v python3 >/dev/null 2>&1; then python_command=python; fi
+if [[ "$TARGET" == *-linux-musl ]]; then
+  "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" collect-musl-notice \
+    "${artifact_dir}/LICENSE-musl"
+fi
 cmake "${cmake_args[@]}"
 if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
   bash "${GITHUB_WORKSPACE}/.github/scripts/check-llama-arm64-baseline.sh" "$build_dir/CMakeCache.txt"
@@ -68,8 +74,6 @@ if [[ "$TARGET" == *windows* ]]; then
   suffix=.exe
 fi
 [[ -f "$binary" ]] || { echo "Build did not create $binary" >&2; exit 1; }
-python_command=python3
-if ! command -v python3 >/dev/null 2>&1; then python_command=python; fi
 # Preserve the pre-strip defined-symbol inventory in the target CI log. A
 # negative result cannot prove absence of optimized or header-only components.
 "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" symbol-linkage "$binary"

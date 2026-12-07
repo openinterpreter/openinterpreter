@@ -8,11 +8,13 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from build_winget_package import prepare_winget_package
 from codex_package.layout import build_package_dir
+from codex_package.layout import llama_cpp_notices
 from codex_package.layout import prepare_package_dir
 from codex_package.layout import validate_package_dir
 from codex_package.layout import verify_llama_server_input
@@ -22,6 +24,18 @@ from codex_package.targets import TARGET_SPECS
 
 
 class PackageLayoutTest(unittest.TestCase):
+    def test_musl_notice_is_required_only_for_linux_musl_bundles(self) -> None:
+        for target in (
+            "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+            "x86_64-apple-darwin", "aarch64-apple-darwin",
+            "x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc",
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(
+                    "LICENSE-musl" in llama_cpp_notices(TARGET_SPECS[target]),
+                    target.endswith("-linux-musl"),
+                )
+
     def test_linux_musl_rejects_glibc_loader_even_when_cpu_and_digest_match(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "llama-server"
@@ -95,8 +109,17 @@ class PackageLayoutTest(unittest.TestCase):
             (root / "LICENSE-httplib").write_text("httplib MIT notice", encoding="utf-8")
             (root / "LICENSE-vendors").write_text("Pinned vendor notices", encoding="utf-8")
             package_dir = root / "package"
+            variant = PACKAGE_VARIANTS["open-interpreter"]
+            spec = TARGET_SPECS["x86_64-unknown-linux-musl"]
+            musl_notice = b"Bundled musl copyright\n"
+            pin = patch("codex_package.layout.MUSL_NOTICE_SHA256", hashlib.sha256(musl_notice).hexdigest())
+            pin.start()
+            self.addCleanup(pin.stop)
 
             prepare_package_dir(package_dir, force=False)
+            with self.assertRaisesRegex(RuntimeError, "Missing llama-server notice: LICENSE-musl"):
+                build_package_dir(package_dir, "1.2.3", variant, spec, inputs)
+            (root / "LICENSE-musl").write_bytes(musl_notice)
             build_package_dir(
                 package_dir,
                 "1.2.3",
@@ -136,6 +159,21 @@ class PackageLayoutTest(unittest.TestCase):
                 (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-vendors").read_text(),
                 "Pinned vendor notices",
             )
+            packaged_musl = package_dir / "codex-resources" / "llama.cpp" / "LICENSE-musl"
+            self.assertEqual(packaged_musl.read_bytes(), musl_notice)
+            packaged_musl.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Missing package file: .*LICENSE-musl"):
+                validate_package_dir(package_dir, variant, spec, include_zsh=False)
+            metadata_path = package_dir / "codex-package.json"
+            original_metadata = metadata_path.read_text(encoding="utf-8")
+            forged_metadata = json.loads(original_metadata)
+            forged_metadata["llamaServerNotices"]["LICENSE-musl"] = hashlib.sha256(b"altered").hexdigest()
+            metadata_path.write_text(json.dumps(forged_metadata), encoding="utf-8")
+            packaged_musl.write_bytes(b"altered")
+            with self.assertRaisesRegex(RuntimeError, "musl copyright SHA-256"):
+                validate_package_dir(package_dir, variant, spec, include_zsh=False)
+            metadata_path.write_text(original_metadata, encoding="utf-8")
+            packaged_musl.write_bytes(musl_notice)
             (package_dir / "codex-resources" / "llama.cpp" / "LICENSE-httplib").write_text(
                 "tampered", encoding="utf-8"
             )
