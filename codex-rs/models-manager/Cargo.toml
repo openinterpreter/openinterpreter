@@ -17,6 +17,7 @@ chrono = { workspace = true, features = ["serde"] }
 codex-http-client = { workspace = true }
 codex-login = { workspace = true }
 codex-otel = { workspace = true }
+codex-product-info = { workspace = true }
 codex-protocol = { workspace = true }
 codex-prompts = { workspace = true }
 codex-utils-cached-str = { workspace = true }

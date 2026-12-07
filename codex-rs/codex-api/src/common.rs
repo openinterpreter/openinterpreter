@@ -373,7 +373,8 @@ impl From<VerbosityConfig> for OpenAiVerbosity {
 pub struct ResponsesApiTools(Arc<RawValue>);
 
 impl ResponsesApiTools {
-    pub(crate) fn as_raw_value(&self) -> &RawValue {
+    /// Borrow the canonical tool declarations for request adapters.
+    pub fn as_raw_value(&self) -> &RawValue {
         &self.0
     }
 }

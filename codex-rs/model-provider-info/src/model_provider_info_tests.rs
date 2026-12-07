@@ -199,7 +199,7 @@ supports_standalone_web_search = true
 }
 
 #[test]
-fn test_deserialize_chat_wire_api_shows_helpful_error() {
+fn test_deserialize_chat_wire_api_requires_an_explicit_provider_endpoint() {
     let provider_toml = r#"
 name = "OpenAI using Chat Completions"
 base_url = "https://api.openai.com/v1"
@@ -207,8 +207,96 @@ env_key = "OPENAI_API_KEY"
 wire_api = "chat"
         "#;
 
-    let err = toml::from_str::<ModelProviderInfo>(provider_toml).unwrap_err();
-    assert!(err.to_string().contains(CHAT_WIRE_API_REMOVED_ERROR));
+    let mut provider = toml::from_str::<ModelProviderInfo>(provider_toml).unwrap();
+    assert_eq!(provider.wire_api, WireApi::Chat);
+    assert!(provider.validate().is_ok());
+    provider.requires_openai_auth = true;
+    assert!(provider.validate().is_err());
+    provider.requires_openai_auth = false;
+    provider.base_url = None;
+    assert!(provider.validate().is_err());
+}
+
+#[test]
+fn bundled_chat_entries_do_not_replace_openai_or_responses_defaults() {
+    let providers = built_in_model_providers(None);
+    let openai = &providers[OPENAI_PROVIDER_ID];
+    let deepseek = &providers["deepseek"];
+    assert_eq!(openai.wire_api, WireApi::Responses);
+    assert!(openai.requires_openai_auth);
+    assert_eq!(
+        providers[OLLAMA_OSS_PROVIDER_ID].wire_api,
+        WireApi::Responses
+    );
+    assert_eq!(deepseek.wire_api, WireApi::Chat);
+    assert_eq!(deepseek.env_key.as_deref(), Some("DEEPSEEK_API_KEY"));
+    assert!(!deepseek.requires_openai_auth);
+    assert!(deepseek.validate().is_ok());
+}
+
+#[test]
+fn bundled_messages_selects_messages_and_direct_key_header_only_on_the_exact_origin() {
+    let providers = built_in_model_providers(None);
+    let anthropic = &providers["anthropic"];
+    assert_eq!(anthropic.wire_api, WireApi::Messages);
+    assert!(anthropic.validate().is_ok());
+    assert!(anthropic.uses_direct_anthropic_api());
+    assert_eq!(
+        anthropic
+            .bundled_compat_catalog()
+            .map(|entry| entry.id.as_str()),
+        Some("anthropic")
+    );
+    let mut override_info = anthropic.clone();
+    override_info.base_url = Some("https://gateway.example.test/api.anthropic.com/v1".to_string());
+    assert!(override_info.validate().is_ok());
+    assert!(!override_info.uses_direct_anthropic_api());
+    assert!(override_info.bundled_compat_catalog().is_none());
+    override_info.requires_openai_auth = true;
+    assert!(override_info.validate().is_err());
+}
+
+#[test]
+fn bundled_kimi_code_uses_its_configured_key_without_first_party_auth() {
+    let providers = built_in_model_providers(None);
+    let kimi = &providers["kimi-for-coding"];
+    assert_eq!(kimi.env_key.as_deref(), Some("KIMI_API_KEY"));
+    assert_eq!(kimi.wire_api, WireApi::Chat);
+    assert!(kimi.validate().is_ok());
+    assert!(!kimi.requires_openai_auth);
+    assert!(kimi.auth.is_none());
+    assert!(kimi.gateway_oauth.is_none());
+}
+
+#[test]
+fn explicitly_configured_chat_endpoint_takes_precedence_over_bundled_default() {
+    let providers = built_in_model_providers(None);
+    let override_info = ModelProviderInfo {
+        name: "Local test gateway".to_string(),
+        base_url: Some("http://127.0.0.1:9876/v1".to_string()),
+        env_key: Some("TEST_GATEWAY_KEY".to_string()),
+        wire_api: WireApi::Chat,
+        ..ModelProviderInfo::default()
+    };
+    let merged = merge_configured_model_providers(
+        providers.clone(),
+        HashMap::from([("deepseek".to_string(), override_info.clone())]),
+    )
+    .expect("explicit provider override");
+    assert_eq!(merged["deepseek"], override_info);
+    assert!(
+        merge_configured_model_providers(
+            providers,
+            HashMap::from([(
+                "deepseek".to_string(),
+                ModelProviderInfo {
+                    requires_openai_auth: true,
+                    ..override_info
+                },
+            )]),
+        )
+        .is_err()
+    );
 }
 
 #[test]

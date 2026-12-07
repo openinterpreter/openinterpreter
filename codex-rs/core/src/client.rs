@@ -76,11 +76,14 @@ use codex_api::auth_header_telemetry;
 use codex_api::build_session_headers;
 use codex_api::create_text_param_for_request;
 use codex_api::response_create_client_metadata;
+use codex_chat_wire_compat::ChatCompletionsCompatClient;
+use codex_chat_wire_compat::MessagesCompatClient;
 use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::RefreshTokenError;
 use codex_login::UnauthorizedRecovery;
+use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::add_originator_header;
 use codex_otel::SessionTelemetry;
 use codex_otel::WEBSOCKET_CONTINUATION_COUNT_METRIC;
@@ -412,6 +415,7 @@ pub struct ModelClientSession {
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
 pub(crate) struct ResponsesHttpExecutor<'a> {
     client: &'a ModelClient,
+    wire_api: WireApi,
 }
 
 #[derive(Debug, Clone)]
@@ -1297,10 +1301,19 @@ impl ModelClient {
         } else {
             Some(create_tools_raw_json_for_responses_api(&prompt.tools)?.into())
         };
-        if !prompt.base_instructions.text.is_empty() {
+        if !prompt.base_instructions.text.is_empty()
+            && self.state.provider.info().wire_api != WireApi::Messages
+        {
             let mut instructions = ContextualUserFragment::into(BaseInstructionsFragment(
                 prompt.base_instructions.text.clone(),
             ));
+            // Chat Completions has a native system role. Preserve the old
+            // adapter's instruction priority without elevating history messages.
+            if self.state.provider.info().wire_api == WireApi::Chat
+                && let ResponseItem::Message { role, .. } = &mut instructions
+            {
+                *role = "system".to_string();
+            }
             instructions.set_id(Some(
                 request_ids.id_by_content("msg", prompt.base_instructions.text.as_bytes()),
             ));
@@ -1781,7 +1794,10 @@ impl ModelClientSession {
 
 impl<'a> ResponsesHttpExecutor<'a> {
     pub(crate) fn new(client: &'a ModelClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            wire_api: WireApi::Responses,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2142,6 +2158,28 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        let provider = self.client.state.provider.info();
+        if provider.wire_api != self.wire_api {
+            return Err(CodexErr::InvalidRequest(
+                "the operation requires a different provider wire protocol".to_string(),
+            ));
+        }
+        let is_responses = self.wire_api == WireApi::Responses;
+        let telemetry_endpoint = match self.wire_api {
+            WireApi::Responses => "/responses",
+            WireApi::Chat => "/chat/completions",
+            WireApi::Messages => "/v1/messages",
+        };
+        if !is_responses {
+            provider.validate().map_err(CodexErr::InvalidRequest)?;
+        }
+        // Compatibility transports consume ordinary top-level tool declarations.
+        let compat_model = (!is_responses && model_info.use_responses_lite).then(|| {
+            let mut model = model_info.clone();
+            model.use_responses_lite = false;
+            model
+        });
+        let model_info = compat_model.as_ref().unwrap_or(model_info);
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -2149,20 +2187,25 @@ impl ResponsesHttpExecutor<'_> {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
-                .current_client_setup(ClientRouting::Workspace)
+                .current_client_setup(if is_responses {
+                    ClientRouting::Workspace
+                } else {
+                    ClientRouting::ConfiguredProvider
+                })
                 .await?;
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
                 return Err(CodexErr::TurnAborted);
             }
-            let include_internal = self
-                .client
-                .state
-                .provider
-                .include_internal_metadata(&client_setup.api_provider);
+            let include_internal = is_responses
+                && self
+                    .client
+                    .state
+                    .provider
+                    .include_internal_metadata(&client_setup.api_provider);
             let responses_headers = self
                 .client
                 .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
@@ -2171,8 +2214,22 @@ impl ResponsesHttpExecutor<'_> {
                 include_internal && self.client.captures_result_bodies(),
                 &responses_headers,
             );
-            tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
+            tracing::Span::current().record("api.path", telemetry_endpoint);
+            if !is_responses {
+                codex_http_client::validate_endpoint_url(
+                    &client_setup.api_provider.base_url,
+                    "base_url",
+                )
+                .map_err(CodexErr::InvalidRequest)?;
+                client_setup.redirect_policy = ClientRedirectPolicy::Reject;
+            }
+            let request_path = if self.wire_api == WireApi::Messages {
+                codex_api::messages_request_path(&client_setup.api_provider.base_url)
+                    .map_err(|error| self.client.state.provider.map_api_error(error))?
+            } else {
+                telemetry_endpoint
+            };
+            let transport = client_setup.http_transport(request_path)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2184,18 +2241,21 @@ impl ResponsesHttpExecutor<'_> {
             let (request_telemetry, sse_telemetry) = ModelClientSession::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
-                RequestRouteTelemetry::for_endpoint("/responses"),
+                RequestRouteTelemetry::for_endpoint(telemetry_endpoint),
                 self.client.state.auth_env_telemetry.clone(),
             );
-            let compression = self.responses_request_compression(client_setup.auth.as_ref());
-            let mut options = self
-                .build_responses_options(
+            let mut options = if is_responses {
+                let compression = self.responses_request_compression(client_setup.auth.as_ref());
+                self.build_responses_options(
                     turn_state,
                     responses_metadata,
                     compression,
                     model_info.use_responses_lite,
                 )
-                .await;
+                .await
+            } else {
+                ApiResponsesOptions::default()
+            };
 
             let mut request = self.client.build_responses_request(
                 prompt,
@@ -2206,7 +2266,7 @@ impl ResponsesHttpExecutor<'_> {
                 responses_metadata,
                 include_internal,
             )?;
-            if self.client.uses_codex_backend(client_setup.auth.as_ref()) {
+            if is_responses && self.client.uses_codex_backend(client_setup.auth.as_ref()) {
                 request.request_country = responses_metadata.request_country.clone();
             }
             self.client.set_guardian_metadata(
@@ -2218,12 +2278,14 @@ impl ResponsesHttpExecutor<'_> {
             if is_guardian_reviewer(&responses_headers) {
                 request.service_tier = None;
             }
-            if let Some(header_value) = self.client.build_routing_hint_header(
-                client_setup.auth.as_ref(),
-                &responses_headers,
-                &request.model,
-                request.service_tier.as_deref(),
-            ) {
+            if is_responses
+                && let Some(header_value) = self.client.build_routing_hint_header(
+                    client_setup.auth.as_ref(),
+                    &responses_headers,
+                    &request.model,
+                    request.service_tier.as_deref(),
+                )
+            {
                 options
                     .extra_headers
                     .insert(X_CODEX_ROUTING_HINT_HEADER, header_value);
@@ -2243,13 +2305,15 @@ impl ResponsesHttpExecutor<'_> {
             }
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
-            options.extra_headers.extend(responses_headers);
-            if include_installation_id {
-                add_responses_installation_id(
-                    &mut options.extra_headers,
-                    &client_setup.api_provider,
-                    responses_metadata,
-                );
+            if is_responses {
+                options.extra_headers.extend(responses_headers);
+                if include_installation_id {
+                    add_responses_installation_id(
+                        &mut options.extra_headers,
+                        &client_setup.api_provider,
+                        responses_metadata,
+                    );
+                }
             }
             let thread_id = self.client.state.thread_id.to_string();
             let kind = codex_extension_api::ModelRequestKind::Generation;
@@ -2272,35 +2336,67 @@ impl ResponsesHttpExecutor<'_> {
                 &mut request.client_metadata,
             );
             let inference_trace_attempt = inference_trace.start_attempt();
-            inference_trace_attempt.add_request_headers(&mut options.extra_headers);
+            if is_responses {
+                inference_trace_attempt.add_request_headers(&mut options.extra_headers);
+            }
             if let Some(input) = tool_metadata::bounded_input(&request, &request.input) {
                 if let Some(recorder) = &self.client.executed_tool_calls {
                     recorder.invalidate_wire_inventory_loss(&request.input, &input);
                 }
                 request.input = input;
             }
-            let client = ApiResponsesClient::new(
-                transport,
-                with_default_stream_exclusions(client_setup.api_provider),
-                client_setup.api_auth,
-            )
-            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
-            options.tool_results = self.client.sampling_result_bodies(
-                responses_metadata,
-                result_body_destination.as_ref(),
-                &request.input,
-            );
-            let stream_result = client
-                .stream_request_with_observer(request, options, |wire| {
-                    inference_trace_attempt.record_started(
-                        wire.clone(),
-                        self.client
-                            .prepared_prompt_for_trace(&inference_trace_attempt, prompt),
-                        history_ids,
-                        || Ok(None),
+            let record_started = |wire: &bytes::Bytes| {
+                inference_trace_attempt.record_started(
+                    wire.clone(),
+                    self.client
+                        .prepared_prompt_for_trace(&inference_trace_attempt, prompt),
+                    history_ids,
+                    || Ok(None),
+                );
+            };
+            let stream_result = match self.wire_api {
+                WireApi::Responses => {
+                    let client = ApiResponsesClient::new(
+                        transport,
+                        with_default_stream_exclusions(client_setup.api_provider),
+                        client_setup.api_auth,
+                    )
+                    .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+                    options.tool_results = self.client.sampling_result_bodies(
+                        responses_metadata,
+                        result_body_destination.as_ref(),
+                        &request.input,
                     );
-                })
-                .await;
+                    client
+                        .stream_request_with_observer(request, options, record_started)
+                        .await
+                }
+                WireApi::Chat => {
+                    ChatCompletionsCompatClient::new(
+                        transport,
+                        client_setup.api_provider,
+                        client_setup.api_auth,
+                    )
+                    .with_telemetry(Some(request_telemetry), Some(sse_telemetry))
+                    .stream_request_with_observer(request, options, record_started)
+                    .await
+                }
+                WireApi::Messages => {
+                    MessagesCompatClient::new(
+                        transport,
+                        client_setup.api_provider,
+                        client_setup.api_auth,
+                    )
+                    .with_telemetry(Some(request_telemetry), Some(sse_telemetry))
+                    .stream_request_with_observer(
+                        request,
+                        &prompt.base_instructions.text,
+                        /*max_tokens*/ 8192,
+                        record_started,
+                    )
+                    .await
+                }
+            };
 
             match stream_result {
                 Ok(stream) => {
@@ -2915,6 +3011,24 @@ impl ModelClientSession {
     ) -> Result<OpenedModelResponse> {
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
+            WireApi::Chat | WireApi::Messages => {
+                ResponsesHttpExecutor {
+                    client: &self.client,
+                    wire_api,
+                }
+                .stream_responses_http(
+                    &self.turn_state,
+                    /*expected_auth_owner*/ None,
+                    self.client.event_sender.as_ref(),
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    sampling,
+                    responses_metadata,
+                    inference_trace,
+                )
+                .await
+            }
             WireApi::Responses => {
                 if self.client.responses_websocket_enabled() {
                     let request_trace = current_span_w3c_trace_context();

@@ -307,6 +307,31 @@ disable_in_process_fallback = true
 }
 
 #[tokio::test]
+async fn load_config_accepts_host_chat_provider_and_exec_yield_cap() -> std::io::Result<()> {
+    let codex_home = tempdir()?;
+    let config = load_base_toml(
+        codex_home.abs(),
+        r#"
+model_provider = "fixture_chat"
+
+[model_providers.fixture_chat]
+name = "Fixture Chat"
+base_url = "http://127.0.0.1:8765/v1"
+wire_api = "chat"
+
+[features.code_mode]
+enabled = true
+max_exec_yield_time_ms = 5000
+"#,
+    )
+    .await?;
+    assert_eq!(config.model_provider.wire_api, WireApi::Chat);
+    assert_eq!(config.code_mode.max_exec_yield_time_ms, Some(5_000));
+    assert!(config.features.enabled(Feature::CodeMode));
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_response_process_mode() -> std::io::Result<()> {
     let streaming = r#"[responses]
 process_mode = "streaming"

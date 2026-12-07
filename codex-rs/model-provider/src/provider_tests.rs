@@ -738,6 +738,50 @@ fn amazon_bedrock_provider_returns_bedrock_account_state() {
 }
 
 #[tokio::test]
+async fn chat_catalog_is_scoped_to_the_bundled_endpoint_and_explicit_catalog_wins() {
+    let info = codex_model_provider_info::built_in_model_providers(/*openai_base_url*/ None)
+        .remove("deepseek")
+        .expect("bundled DeepSeek provider");
+    let client = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+    let catalog = create_model_provider(info.clone(), /*auth_manager*/ None)
+        .models_manager_without_cache(/*config_model_catalog*/ None)
+        .model_catalog_with_origins(RefreshStrategy::Online, client.clone())
+        .await;
+    assert!(!catalog.is_empty());
+    assert!(catalog.iter().all(|model| {
+        model.origin == codex_models_manager::ModelOrigin::Bundled
+            && model.slug.starts_with("deepseek-")
+    }));
+
+    let mut custom = info;
+    custom.base_url = Some("http://127.0.0.1:8765/v1".to_string());
+    let custom = create_model_provider(custom, /*auth_manager*/ None);
+    let manager = custom.models_manager_without_cache(/*config_model_catalog*/ None);
+    assert!(!manager.needs_initialization());
+    assert!(
+        manager
+            .raw_model_catalog(RefreshStrategy::Online, client.clone())
+            .await
+            .models
+            .is_empty()
+    );
+
+    let explicit_catalog = ModelsResponse {
+        models: vec![generic_model_info("explicit-custom-model")],
+    };
+    let catalog = custom
+        .models_manager_without_cache(Some(explicit_catalog))
+        .model_catalog_with_origins(RefreshStrategy::Online, client)
+        .await;
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0].slug, "explicit-custom-model");
+    assert_eq!(
+        catalog[0].origin,
+        codex_models_manager::ModelOrigin::ExplicitConfig
+    );
+}
+
+#[tokio::test]
 async fn amazon_bedrock_provider_creates_static_models_manager() {
     let provider = create_model_provider(
         ModelProviderInfo::create_amazon_bedrock_provider(/*aws*/ None),

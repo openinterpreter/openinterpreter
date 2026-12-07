@@ -1008,6 +1008,178 @@ fn websocket_continuation_reports_unavailable_response_state() {
 }
 
 #[tokio::test]
+async fn messages_provider_dispatches_native_messages_without_responses_headers()
+-> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gateway/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(/*status*/ 200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\"}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )),
+        )
+        .expect(/*requests*/ 1)
+        .mount(&server)
+        .await;
+    let provider = create_oss_provider_with_base_url(
+        &format!("{}/gateway/v1", server.uri()),
+        WireApi::Messages,
+    );
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state)
+        .expect("unique client state")
+        .provider = create_model_provider(provider, /*auth_manager*/ None);
+    let prompt = Arc::new(Prompt {
+        input: vec![ResponseItem::Message {
+            id: None,
+            encrypted_content: None,
+            status: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "test input".to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }],
+        base_instructions: BaseInstructions {
+            text: "test instructions".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("messages-turn"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let mut session = client.new_session();
+    let mut stream = session
+        .stream(
+            &prompt,
+            &test_model_info(),
+            &test_session_telemetry(),
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &metadata,
+            &InferenceTraceContext::disabled(),
+        )
+        .await?;
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        if let ResponseEvent::Completed { response_id, .. } = event? {
+            assert_eq!(response_id, "msg-1");
+            completed = true;
+        }
+    }
+    assert!(completed);
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(!request.headers.contains_key(X_CODEX_TURN_METADATA_HEADER));
+    assert!(!request.headers.contains_key(X_CODEX_INSTALLATION_ID_HEADER));
+    assert!(!request.headers.contains_key(http::header::AUTHORIZATION));
+    assert!(request.headers.contains_key("anthropic-version"));
+    let body: serde_json::Value = serde_json::from_slice(&request.body)?;
+    assert_eq!(body["system"][0]["text"], "test instructions");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"][0]["text"], "test input");
+    assert!(body.get("input").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_provider_dispatches_chat_http_without_responses_headers() -> anyhow::Result<()> {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(/*status*/ 200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"id\":\"chat-1\",\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                )),
+        )
+        .expect(/*requests*/ 1)
+        .mount(&server)
+        .await;
+    let provider =
+        create_oss_provider_with_base_url(&format!("{}/v1", server.uri()), WireApi::Chat);
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state)
+        .expect("unique client state")
+        .provider = create_model_provider(provider, /*auth_manager*/ None);
+    let prompt = Arc::new(Prompt {
+        input: vec![ResponseItem::Message {
+            id: None,
+            encrypted_content: None,
+            status: None,
+            role: "user".to_string(),
+            content: vec![ContentItem::InputText {
+                text: "test input".to_string(),
+            }],
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        }],
+        base_instructions: BaseInstructions {
+            text: "test instructions".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("chat-turn"),
+        format!("{}:0", client.state.thread_id),
+        /*parent_thread_id*/ None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let mut session = client.new_session();
+    let mut stream = session
+        .stream(
+            &prompt,
+            &test_model_info(),
+            &test_session_telemetry(),
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &metadata,
+            &InferenceTraceContext::disabled(),
+        )
+        .await?;
+    let mut completed = false;
+    while let Some(event) = stream.next().await {
+        if let ResponseEvent::Completed { response_id, .. } = event? {
+            assert_eq!(response_id, "chat-1");
+            completed = true;
+        }
+    }
+    assert!(completed);
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(!request.headers.contains_key(X_CODEX_TURN_METADATA_HEADER));
+    assert!(!request.headers.contains_key(X_CODEX_INSTALLATION_ID_HEADER));
+    assert!(!request.headers.contains_key(http::header::AUTHORIZATION));
+    let body: serde_json::Value = serde_json::from_slice(&request.body)?;
+    assert!(body.get("input").is_none());
+    assert!(body.get("client_metadata").is_none());
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][1]["role"], "user");
+    assert_eq!(body["messages"][1]["content"], "test input");
+    Ok(())
+}
+
+#[tokio::test]
 async fn responses_http_preserves_raw_tool_metadata_for_openai_custom_endpoint()
 -> anyhow::Result<()> {
     let server = MockServer::start().await;

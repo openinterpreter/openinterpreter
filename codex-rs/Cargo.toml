@@ -9,6 +9,7 @@ members = [
     "agent-roles",
     "backend-client",
     "cloud-client",
+    "chat-wire-compat",
     "bwrap",
     "build-info",
     "ansi-escape",
@@ -95,12 +96,14 @@ members = [
     "message-board",
     "message-board-mcp",
     "model-provider-info",
+    "provider-catalog",
     "mxc-sandbox",
     "models-manager",
     "network-policy-types",
     "network-proxy",
     "ollama",
     "process-hardening",
+    "product-info",
     "realtime-webrtc",
     "voice-host",
     "protocol",
@@ -283,6 +286,9 @@ codex-memories-write = { path = "memories/write" }
 codex-mcp = { path = "codex-mcp" }
 codex-mcp-extension = { path = "ext/mcp" }
 codex-model-provider-info = { path = "model-provider-info" }
+codex-chat-wire-compat = { path = "chat-wire-compat" }
+codex-provider-catalog = { path = "provider-catalog" }
+codex-product-info = { path = "product-info" }
 codex-models-manager = { path = "models-manager" }
 codex-mxc-sandbox = { path = "mxc-sandbox" }
 codex-network-policy-types = { path = "network-policy-types" }

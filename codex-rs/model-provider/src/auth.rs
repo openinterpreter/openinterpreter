@@ -7,6 +7,7 @@ use codex_agent_identity::AgentIdentityKey;
 use codex_agent_identity::authorization_header_for_agent_task;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::AuthError;
+use codex_api::AuthHeaderTelemetry;
 use codex_api::AuthHeadersFuture;
 use codex_api::AuthProvider;
 use codex_api::SharedAuthProvider;
@@ -354,6 +355,9 @@ pub(crate) fn resolve_provider_auth(
     auth: Option<&CodexAuth>,
     provider: &ModelProviderInfo,
 ) -> codex_protocol::error::Result<SharedAuthProvider> {
+    if let Some((auth, _)) = direct_messages_key_auth(provider)? {
+        return Ok(auth);
+    }
     if let Some(auth) = bearer_auth_for_provider(provider)? {
         return Ok(Arc::new(auth));
     }
@@ -375,6 +379,48 @@ pub(crate) fn resolve_provider_auth(
         Some(auth) => auth_provider_from_auth(auth),
         None => unauthenticated_auth_provider(),
     })
+}
+
+struct DirectMessagesKey(HeaderValue);
+
+impl AuthProvider for DirectMessagesKey {
+    fn add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
+        headers.remove(http::header::AUTHORIZATION);
+        headers.insert("x-api-key", self.0.clone());
+        Ok(())
+    }
+
+    fn auth_header_telemetry(&self) -> Result<AuthHeaderTelemetry, AuthError> {
+        Ok(AuthHeaderTelemetry {
+            attached: true,
+            name: Some("x-api-key"),
+        })
+    }
+
+    fn apply_auth_headers(&self, mut headers: HeaderMap) -> AuthHeadersFuture<'_> {
+        Box::pin(async move {
+            self.add_auth_headers(&mut headers)?;
+            Ok(headers)
+        })
+    }
+}
+
+pub(crate) fn direct_messages_key_auth(
+    provider: &ModelProviderInfo,
+) -> codex_protocol::error::Result<Option<(SharedAuthProvider, CodexAuth)>> {
+    if !provider.uses_direct_anthropic_api() {
+        return Ok(None);
+    }
+    let Some(key) = provider.api_key()? else {
+        return Ok(None);
+    };
+    let mut header = HeaderValue::from_str(&key)
+        .map_err(|_| CodexErr::InvalidRequest("invalid Messages API key header".to_string()))?;
+    header.set_sensitive(true);
+    Ok(Some((
+        Arc::new(DirectMessagesKey(header)),
+        CodexAuth::from_api_key(&key),
+    )))
 }
 
 pub(crate) async fn resolve_provider_auth_for_scope(

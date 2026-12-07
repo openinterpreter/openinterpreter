@@ -18,6 +18,9 @@ use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::EnvVarError;
 use codex_protocol::error::Result as CodexResult;
+use codex_provider_catalog::BundledProviderCatalogEntry;
+use codex_provider_catalog::CatalogWireApi;
+use codex_provider_catalog::bundled_provider_catalog;
 use codex_utils_redacted_string::RedactedString;
 use http::HeaderMap;
 use http::header::HeaderName;
@@ -110,7 +113,6 @@ pub const AMAZON_BEDROCK_DEFAULT_BASE_URL: &str =
     "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_HEADER: &str = "x-amzn-mantle-client-agent";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_VALUE: &str = "codex";
-const CHAT_WIRE_API_REMOVED_ERROR: &str = "`wire_api = \"chat\"` is no longer supported.\nHow to fix: set `wire_api = \"responses\"` in your provider config.\nMore info: https://github.com/openai/codex/discussions/7782";
 pub const LEGACY_OLLAMA_CHAT_PROVIDER_ID: &str = "ollama-chat";
 pub const OLLAMA_CHAT_PROVIDER_REMOVED_ERROR: &str = "`ollama-chat` is no longer supported.\nHow to fix: replace `ollama-chat` with `ollama` in `model_provider`, `oss_provider`, or `--local-provider`.\nMore info: https://github.com/openai/codex/discussions/7782";
 
@@ -121,12 +123,18 @@ pub enum WireApi {
     /// The Responses API exposed by OpenAI at `/v1/responses`.
     #[default]
     Responses,
+    /// OpenAI-compatible Chat Completions at `/chat/completions`.
+    Chat,
+    /// Anthropic-compatible Messages at `/v1/messages`.
+    Messages,
 }
 
 impl fmt::Display for WireApi {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let value = match self {
             Self::Responses => "responses",
+            Self::Chat => "chat",
+            Self::Messages => "messages",
         };
         f.write_str(value)
     }
@@ -140,8 +148,12 @@ impl<'de> Deserialize<'de> for WireApi {
         let value = String::deserialize(deserializer)?;
         match value.as_str() {
             "responses" => Ok(Self::Responses),
-            "chat" => Err(serde::de::Error::custom(CHAT_WIRE_API_REMOVED_ERROR)),
-            _ => Err(serde::de::Error::unknown_variant(&value, &["responses"])),
+            "chat" => Ok(Self::Chat),
+            "messages" => Ok(Self::Messages),
+            _ => Err(serde::de::Error::unknown_variant(
+                &value,
+                &["responses", "chat", "messages"],
+            )),
         }
     }
 }
@@ -351,6 +363,38 @@ other non-default provider fields are not supported"
     }
 
     /// Checks the credential-file path for a GCP provider or built-in GCP override.
+    /// Match bundled compatibility metadata, not credentials or routing, to an exact endpoint.
+    pub fn bundled_compat_catalog(&self) -> Option<&'static BundledProviderCatalogEntry> {
+        let wire = match self.wire_api {
+            WireApi::Responses => return None,
+            WireApi::Chat => CatalogWireApi::Chat,
+            WireApi::Messages => CatalogWireApi::Messages,
+        };
+        if self.requires_openai_auth {
+            return None;
+        }
+        let endpoint = self.base_url.as_deref()?;
+        let mut matches = bundled_provider_catalog().iter().filter(|entry| {
+            entry.wire_api == wire && entry.name == self.name && entry.base_url == endpoint
+        });
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }
+
+    /// The direct Messages API expects the configured API key in a dedicated header.
+    pub fn uses_direct_anthropic_api(&self) -> bool {
+        self.wire_api == WireApi::Messages
+            && self.base_url.as_deref().is_some_and(|endpoint| {
+                codex_http_client::validate_https_endpoint_url(endpoint, "base_url").is_ok_and(
+                    |url| {
+                        url.host_str() == Some("api.anthropic.com")
+                            && url.port_or_known_default() == Some(443)
+                            && url.query().is_none()
+                    },
+                )
+            })
+    }
+
     pub fn validate_gcp_credential_file(&self) -> Result<(), String> {
         if let Some(credential_file) = &self.credential_file
             && !credential_file.is_absolute()
@@ -361,6 +405,34 @@ other non-default provider fields are not supported"
     }
 
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.wire_api != WireApi::Responses {
+            let Some(url) = &self.base_url else {
+                return Err(format!(
+                    "{} requires an explicit provider base_url",
+                    self.wire_api
+                ));
+            };
+            if codex_http_client::validate_endpoint_url(url, "base_url")?
+                .query()
+                .is_some()
+            {
+                return Err(format!(
+                    "{} base_url must not contain a query",
+                    self.wire_api
+                ));
+            }
+            if self.requires_openai_auth
+                || self.supports_websockets
+                || self.aws.is_some()
+                || self.is_amazon_bedrock()
+                || self.is_gcp()
+            {
+                return Err(format!(
+                    "{} requires provider-specific authentication and HTTP",
+                    self.wire_api
+                ));
+            }
+        }
         if self.is_gcp() {
             self.validate_gcp_credential_file()?;
         }
@@ -799,7 +871,7 @@ pub fn built_in_model_providers(
 
     // Bundle OpenAI, supported cloud-hosted OpenAI backends, and local OSS providers.
     // Other compatible providers can be added through `model_providers` in config.toml.
-    [
+    let mut providers: HashMap<String, ModelProviderInfo> = [
         (OPENAI_PROVIDER_ID, openai_provider),
         (AMAZON_BEDROCK_PROVIDER_ID, amazon_bedrock_provider),
         (GCP_PROVIDER_ID, gcp_provider),
@@ -818,7 +890,29 @@ pub fn built_in_model_providers(
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
-    .collect()
+    .collect();
+    for entry in bundled_provider_catalog() {
+        let wire_api = match entry.wire_api {
+            CatalogWireApi::Chat => WireApi::Chat,
+            CatalogWireApi::Messages => WireApi::Messages,
+            CatalogWireApi::Responses => continue,
+        };
+        providers
+            .entry(entry.id.clone())
+            .or_insert_with(|| ModelProviderInfo {
+                name: entry.name.clone(),
+                base_url: Some(entry.base_url.clone()),
+                env_key: entry.env_key.clone(),
+                env_key_instructions: (entry.id == "kimi-for-coding").then(|| {
+                    "Set KIMI_API_KEY to a Kimi Code API key, not a Moonshot Platform key."
+                        .to_string()
+                }),
+                env_http_headers: entry.env_http_headers.clone(),
+                wire_api,
+                ..ModelProviderInfo::default()
+            });
+    }
+    providers
 }
 
 /// Merge configured providers into the built-in provider catalog.
@@ -878,6 +972,21 @@ pub fn merge_configured_model_providers(
             }
         } else if key == GCP_PROVIDER_ID {
             merge_gcp_provider_overrides(model_providers.get_mut(&key), provider)?;
+        } else if model_providers
+            .get(&key)
+            .is_some_and(|bundled| bundled.wire_api != WireApi::Responses)
+        {
+            // Bundled third-party entries are defaults, not reserved identities.
+            // Preserve explicitly configured endpoints and credentials for those IDs.
+            if provider.requires_openai_auth {
+                return Err(format!(
+                    "model_providers.{key} must use its own provider credentials"
+                ));
+            }
+            provider
+                .validate()
+                .map_err(|message| format!("model_providers.{key} {message}"))?;
+            model_providers.insert(key, provider);
         } else {
             model_providers.entry(key).or_insert(provider);
         }

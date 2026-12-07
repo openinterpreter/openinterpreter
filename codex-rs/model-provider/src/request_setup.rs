@@ -5,6 +5,7 @@ use crate::ProviderAuthScope;
 use crate::ResolvedProviderAuth;
 use crate::WorkspaceRoutingContext;
 use crate::auth::bearer_auth_for_provider;
+use crate::auth::direct_messages_key_auth;
 use crate::auth::resolve_provider_auth;
 use crate::auth::resolve_provider_auth_for_scope;
 use codex_api::AgentIdentityTelemetry;
@@ -54,6 +55,11 @@ pub(crate) async fn resolve_request_auth(
                     return Ok(resolved);
                 }
 
+                if let Some((auth, credential)) = direct_messages_key_auth(&info)? {
+                    let mut resolved = ResolvedProviderAuth::new(auth);
+                    resolved.credential = Some(credential);
+                    return Ok(resolved);
+                }
                 if let Some(bearer) = bearer_auth_for_provider(&info)? {
                     let credential = bearer.token.as_deref().map(CodexAuth::from_api_key);
                     let mut resolved = ResolvedProviderAuth::new(Arc::new(bearer));

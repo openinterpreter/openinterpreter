@@ -1,3 +1,4 @@
+mod anthropic_messages;
 pub(crate) mod images;
 pub(crate) mod memories;
 pub(crate) mod models;
@@ -10,6 +11,8 @@ pub(crate) mod search;
 mod session;
 pub(crate) mod usage;
 
+pub use anthropic_messages::AnthropicMessagesClient;
+pub use anthropic_messages::messages_request_path;
 pub use images::ImageRequestError;
 pub use images::ImagesClient;
 pub use memories::MemoriesClient;

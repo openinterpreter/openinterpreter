@@ -729,3 +729,20 @@ async fn chatgpt_sessions_share_bootstrap_failure_cooldown() {
     assert!(second_fallback.is_engaged());
     assert_eq!(registration_count.load(Ordering::SeqCst), 3);
 }
+#[tokio::test]
+async fn direct_messages_key_supersedes_bearer_header_and_stays_sensitive() {
+    let mut key = http::HeaderValue::from_static("fixture-key");
+    key.set_sensitive(true);
+    let direct_key = super::DirectMessagesKey(key);
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer fixture-stale"),
+    );
+    let headers = codex_api::AuthProvider::apply_auth_headers(&direct_key, headers)
+        .await
+        .expect("valid direct key");
+    assert!(!headers.contains_key(http::header::AUTHORIZATION));
+    assert_eq!(headers["x-api-key"], "fixture-key");
+    assert!(headers["x-api-key"].is_sensitive());
+}

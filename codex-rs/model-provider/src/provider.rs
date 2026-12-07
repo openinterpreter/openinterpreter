@@ -17,15 +17,19 @@ use codex_login::CodexAuth;
 use codex_login::WorkspaceRoutingRequest;
 use codex_login::default_client::ClientRedirectPolicy;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::WireApi;
 use codex_models_manager::cache::ModelsCache;
 use codex_models_manager::manager::ModelCatalogSettings;
 use codex_models_manager::manager::OpenAiModelsManager;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_models_manager::manager::StaticModelsManager;
+use codex_models_manager::model_info::generic_model_info;
 use codex_protocol::account::ProviderAccount;
 use codex_protocol::auth::RefreshTokenFailedError;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
+use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 
@@ -505,27 +509,28 @@ impl ConfiguredModelProvider {
         let auth_manager = auth_manager_for_provider(auth_manager, &info);
         let runtime_for_destination = |destination: Option<&str>| {
             runtime_auth.clone().filter(|_| {
-                destination.is_none_or(|destination| {
-                    match codex_http_client::classify_openai_api_url(destination) {
-                        codex_http_client::OpenAiDestination::Supported => true,
-                        codex_http_client::OpenAiDestination::Other => false,
-                        codex_http_client::OpenAiDestination::Unsupported => {
-                            // Configured gateways use their own authentication in either runtime
-                            // mode. Other unsupported OpenAI origins still reach URL validation.
-                            !(gateway_auth_manager.as_ref().is_some_and(Result::is_ok)
-                                && codex_http_client::validate_https_endpoint_url(
-                                    destination,
-                                    "model provider destination",
-                                )
-                                .is_ok_and(|url| {
-                                    url.port_or_known_default() == Some(443)
-                                        && url.host_str().is_some_and(|host| {
-                                            host.split('.').all(|label| !label.is_empty())
-                                        })
-                                }))
+                info.wire_api == WireApi::Responses
+                    && destination.is_none_or(|destination| {
+                        match codex_http_client::classify_openai_api_url(destination) {
+                            codex_http_client::OpenAiDestination::Supported => true,
+                            codex_http_client::OpenAiDestination::Other => false,
+                            codex_http_client::OpenAiDestination::Unsupported => {
+                                // Configured gateways use their own authentication in either runtime
+                                // mode. Other unsupported OpenAI origins still reach URL validation.
+                                !(gateway_auth_manager.as_ref().is_some_and(Result::is_ok)
+                                    && codex_http_client::validate_https_endpoint_url(
+                                        destination,
+                                        "model provider destination",
+                                    )
+                                    .is_ok_and(|url| {
+                                        url.port_or_known_default() == Some(443)
+                                            && url.host_str().is_some_and(|host| {
+                                                host.split('.').all(|label| !label.is_empty())
+                                            })
+                                    }))
+                            }
                         }
-                    }
-                })
+                    })
             })
         };
         let inference_runtime_auth = runtime_for_destination(info.base_url.as_deref());
@@ -749,6 +754,37 @@ impl ModelProvider for ConfiguredModelProvider {
                 self.auth_manager.clone(),
                 model_catalog,
                 codex_models_manager::ModelOrigin::ExplicitConfig,
+            ));
+        }
+        if self.info.wire_api != WireApi::Responses && self.info.model_catalog_url.is_none() {
+            // A compatibility credential is not an OpenAI discovery credential. Unknown endpoints
+            // still support explicitly chosen model IDs through the normal fallback.
+            let models = self
+                .info
+                .bundled_compat_catalog()
+                .into_iter()
+                .flat_map(|entry| &entry.models)
+                .map(|entry| {
+                    let mut model = generic_model_info(&entry.id);
+                    model.display_name.clone_from(&entry.display_name);
+                    model.description.clone_from(&entry.description);
+                    model.visibility = ModelVisibility::List;
+                    model.priority = entry.priority;
+                    model.context_window = entry.context_window.or(model.context_window);
+                    model.max_context_window = entry.context_window.or(model.max_context_window);
+                    model.input_modalities = if entry.input_modalities.is_empty() {
+                        vec![InputModality::Text]
+                    } else {
+                        entry.input_modalities.clone()
+                    };
+                    model.supports_reasoning_summary_parameter = false;
+                    model
+                })
+                .collect();
+            return Arc::new(StaticModelsManager::new(
+                self.auth_manager.clone(),
+                ModelsResponse { models },
+                codex_models_manager::ModelOrigin::Bundled,
             ));
         }
         let endpoint = Arc::new(

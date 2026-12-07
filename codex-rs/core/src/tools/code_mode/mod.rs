@@ -17,7 +17,6 @@ use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
 use codex_code_mode::CodeModeOutputTruncation;
 use codex_code_mode::CodeModeSession;
-use codex_code_mode::CodeModeSessionOptions;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeToolKind;
 use codex_code_mode::CodeModeToolResult;
@@ -84,6 +83,7 @@ pub(crate) struct CodeModeService {
     availability: Result<(), String>,
     dispatch_broker: Arc<CodeModeDispatchBroker>,
     default_exec_yield_time_ms: u64,
+    max_exec_yield_time_ms: Option<u64>,
     heartbeat_interval_s: u32,
     shutdown_token: CancellationToken,
     unavailable_warning_emitted: AtomicBool,
@@ -104,6 +104,7 @@ impl CodeModeService {
             availability,
             dispatch_broker,
             default_exec_yield_time_ms: config.default_exec_yield_time_ms,
+            max_exec_yield_time_ms: config.max_exec_yield_time_ms,
             heartbeat_interval_s: config.heartbeat_interval_s,
             shutdown_token: CancellationToken::new(),
             unavailable_warning_emitted: AtomicBool::new(false),
@@ -260,13 +261,18 @@ impl CodeModeService {
                         return Err("code mode session is shutting down".to_string());
                     }
                     session = async {
-                        if self.heartbeat_interval_s == 0 {
+                        if self.heartbeat_interval_s == 0 && self.max_exec_yield_time_ms.is_none() {
                             self.session_provider.create_session().await
                         } else {
-                            self.session_provider.create_session_with_options(CodeModeSessionOptions {
-                                heartbeat_interval_s: self.heartbeat_interval_s,
-                                ..self.session_provider.default_session_options()
-                            }).await
+                            let mut options = self.session_provider.default_session_options();
+                            if self.heartbeat_interval_s != 0 {
+                                options.heartbeat_interval_s = self.heartbeat_interval_s;
+                            }
+                            if let Some(configured) = self.max_exec_yield_time_ms {
+                                let limit = &mut options.cell_execution_limits.max_yield_time_ms;
+                                *limit = Some(limit.map_or(configured, |provider| provider.min(configured)));
+                            }
+                            self.session_provider.create_session_with_options(options).await
                         }
                     } => session?,
                 };

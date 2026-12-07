@@ -2611,6 +2611,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-chat-wire-compat"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "codex-api",
+ "codex-client",
+ "codex-protocol",
+ "eventsource-stream",
+ "futures",
+ "http 1.4.0",
+ "pretty_assertions",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codex-chatgpt"
 version = "0.0.0"
 dependencies = [
@@ -3037,6 +3056,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "bm25",
+ "bytes",
  "chrono",
  "codex-agent-graph-store",
  "codex-agent-message-board-host",
@@ -3048,6 +3068,7 @@ dependencies = [
  "codex-async-utils",
  "codex-attachment-store",
  "codex-backend-client",
+ "codex-chat-wire-compat",
  "codex-client",
  "codex-code-mode",
  "codex-config",
@@ -4517,6 +4538,7 @@ dependencies = [
  "codex-client",
  "codex-http-client",
  "codex-protocol",
+ "codex-provider-catalog",
  "codex-utils-absolute-path",
  "codex-utils-redacted-string",
  "http 1.4.0",
@@ -4536,6 +4558,7 @@ dependencies = [
  "codex-http-client",
  "codex-login",
  "codex-otel",
+ "codex-product-info",
  "codex-prompts",
  "codex-protocol",
  "codex-utils-cached-str",
@@ -4802,6 +4825,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-product-info"
+version = "0.0.0"
+
+[[package]]
 name = "codex-prompts"
 version = "0.0.0"
 dependencies = [
@@ -4874,6 +4901,15 @@ name = "codex-protocol-test-support"
 version = "0.0.0"
 dependencies = [
  "codex-protocol",
+]
+
+[[package]]
+name = "codex-provider-catalog"
+version = "0.0.0"
+dependencies = [
+ "codex-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
