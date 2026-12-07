@@ -9,7 +9,7 @@ pub const OPEN_INTERPRETER_NON_INTERACTIVE_ENV_VAR: &str = "OPEN_INTERPRETER_NON
 /// Codex feature is embedded. The model service uses it to select the account's
 /// available catalog and to admit requests; update it only after exercising
 /// account model discovery and an actual model/tool turn with the OIX client.
-pub const OPEN_INTERPRETER_CODEX_COMPATIBILITY_VERSION: &str = "0.159.0";
+pub const OPEN_INTERPRETER_CODEX_COMPATIBILITY_VERSION: &str = "0.166.0";
 
 const CODEX_RELEASE_NOTES_URL: &str = "https://github.com/openai/codex/releases/latest";
 const OPEN_INTERPRETER_RELEASE_NOTES_URL: &str =
@@ -276,11 +276,13 @@ mod tests {
 
     #[test]
     fn open_interpreter_advertises_the_validated_model_catalog_profile() {
-        // The account model endpoint omits GPT-6.1 Sol for the 0.158 profile;
-        // the 0.159 profile and an OIX model/tool turn were verified together.
+        // The model service refuses GPT-6.2 Sol (minimal client 0.166.0) for
+        // the 0.159 profile. On 2026-12-07 the 0.166 profile was validated with
+        // an OIX build: account model discovery listed gpt-6.2-sol and one
+        // gpt-6.2-sol model/tool turn (a shell call) completed.
         assert_eq!(
             Product::OpenInterpreter.codex_compatibility_version(),
-            "0.159.0"
+            "0.166.0"
         );
         assert_ne!(
             Product::OpenInterpreter.codex_compatibility_version(),
