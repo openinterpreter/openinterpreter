@@ -55,10 +55,15 @@ jobs:
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
+      - name: Enable long paths for Git on Windows
+        shell: pwsh
+        run: git config --global core.longpaths true
       - name: Verify installer routing in Windows PowerShell
         shell: powershell
         env:
