@@ -1,7 +1,11 @@
 # Workflow Strategy
 
-In Open Interpreter, the required fork checks are `public-ci` and `cargo-ci`.
-The upstream release workflows are inert in this repository.
+In Open Interpreter, the required fork checks are `public-ci` and `cargo-ci`, with
+formatting, an all-targets workspace build, schema validation, and scoped
+provider and compatibility tests in the required Rust job.
+The guidance below describes upstream, not additional fork requirements:
+upstream release workflows are inert here, and full-workspace Nextest runs only
+on manual dispatch and remains unproven for Phase 1.
 
 The workflows in this directory are split so that pull requests get fast, review-friendly signal while `main` still gets the full cross-platform verification pass.
 

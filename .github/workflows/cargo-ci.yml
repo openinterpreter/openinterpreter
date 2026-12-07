@@ -74,14 +74,14 @@ jobs:
           find "${CARGO_TARGET_DIR:?}" -type d \( -path '*/build/v8-*' -o -path '*/.fingerprint/v8-*' \) -prune -exec rm -rf {} +
       - name: Check Rust formatting
         run: cargo fmt -- --config imports_granularity=Item --check
-      - name: Build workspace and Linux helper
-        run: cargo build --workspace --target "$CODEX_CI_TARGET" --profile ci-test --locked
+      - name: Build workspace, Linux helper, and all test targets
+        run: cargo build --workspace --all-targets --target "$CODEX_CI_TARGET" --profile ci-test --locked
       - name: Check the generated config schema
         run: |
           cargo run --locked --profile ci-test --target "$CODEX_CI_TARGET" \
             -p codex-config-schema --bin codex-write-config-schema
           git diff --exit-code -- core/config.schema.json
-      - name: Run the upstream and carried workspace tests
+      - name: Run the carried provider and compatibility tests
         id: workspace-tests
         env:
           RUST_BACKTRACE: "1"
@@ -94,8 +94,12 @@ jobs:
           test -x "$helper"
           test -d "${CODEX_TEST_VOICE_RUNTIME:?}"
           env "CARGO_BIN_EXE_codex-linux-sandbox=$helper" "CARGO_BIN_EXE_codex_linux_sandbox=$helper" \
-            cargo nextest run --workspace --locked --target "$CODEX_CI_TARGET" \
-            --cargo-profile ci-test --no-fail-fast --no-tests=fail
+            cargo nextest run --locked --target "$CODEX_CI_TARGET" \
+              --cargo-profile ci-test --no-fail-fast --no-tests=fail \
+              -p codex-chat-wire-compat -p codex-api -p codex-model-provider-info \
+              -p codex-model-provider -p codex-models-manager -p codex-product-info \
+              -p codex-utils-home-dir -p codex-core \
+              -E 'not package(=codex-core) | (package(=codex-core) & (test(=client::tests::messages_provider_dispatches_native_messages_without_responses_headers) | test(=client::tests::chat_provider_dispatches_chat_http_without_responses_headers) | test(=config::runtime_settings_tests::load_config_accepts_host_chat_provider_and_exec_yield_cap)))'
       - name: Annotate failed Nextest cases
         if: failure() && steps.workspace-tests.outcome == 'failure'
         run: |

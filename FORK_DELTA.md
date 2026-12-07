@@ -12,6 +12,12 @@ The fork also keeps `scripts/install/install-open-interpreter.sh`,
 `scripts/install/test_install_ps1.ps1` for the public install entrypoint
 served from main. These files are not tracked by upstream.
 
+The fork requires `public-ci` and `cargo-ci`, including formatting, an
+all-targets workspace build, schema validation, and scoped provider and
+compatibility tests.
+Upstream workflow guidance does not add fork requirements: full-workspace
+Nextest is manual-only and remains an unproven Phase 2 item.
+
 | Upstream path | Reason |
 | --- | --- |
 | `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
