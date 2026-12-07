@@ -67,7 +67,14 @@ fn cell_content_layout(
     mode: HistoryRenderMode,
     presentation: CellPresentation,
     shortcut: Option<ShortcutHint>,
+    dot_cell_size: Option<(u32, u32)>,
 ) -> TextLayout {
+    if (presentation.detailed || mode == HistoryRenderMode::Rich)
+        && let Some(layout) =
+            TextLayout::from_dot_source(cell, width, presentation.image_protocol, dot_cell_size)
+    {
+        return layout;
+    }
     if presentation.disclosure {
         activity_layout(
             ActivityTranscriptLines {
@@ -107,6 +114,8 @@ pub(super) struct LayoutCache {
     document_resize_preview: bool,
     frame: u64,
     render_state: Option<RenderState>,
+    #[cfg(test)]
+    dot_test_size: Option<Option<(u32, u32)>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -142,6 +151,11 @@ pub(super) struct CellPresentation {
 }
 
 impl TranscriptView {
+    fn rich_image_protocol(&self, mode: HistoryRenderMode) -> Option<crate::pets::ImageProtocol> {
+        self.image_protocol
+            .filter(|_| mode == HistoryRenderMode::Rich)
+    }
+
     fn content_presentation(
         &mut self,
         cell: &dyn HistoryCell,
@@ -164,9 +178,7 @@ impl TranscriptView {
             expanded: disclosure && (full_content || manually_expanded),
             disclosure,
             detailed: full_content,
-            image_protocol: self
-                .image_protocol
-                .filter(|_| mode == HistoryRenderMode::Rich && reveal_image),
+            image_protocol: self.rich_image_protocol(mode).filter(|_| reveal_image),
         }
     }
 
@@ -184,6 +196,9 @@ impl TranscriptView {
         if let Some(layout) = self.search.match_layout(key) {
             if layout.tool_image.is_some() {
                 return Some(self.refit_tool_image(&layout));
+            }
+            if self.stale_dot_size(&layout) {
+                return self.entry_layout(cells, index, /*full_content*/ true);
             }
             return Some(layout);
         }
@@ -226,6 +241,13 @@ impl TranscriptView {
         let key = self.entry_key(cells, index);
         if let Some(layout) = self
             .snapshot()
+            // Use the same frozen Dot source with the current frame's file rows.
+            .filter(|_| {
+                cells
+                    .get(index)
+                    .and_then(|cell| crate::dot::irc::DotMessageCell::from_cell(cell.as_ref()))
+                    .is_none_or(|dot| !dot.has_files())
+            })
             .and_then(|snapshot| snapshot.pinned.get(&key))
             // Inline markdown images still refresh after selection releases.
             .filter(|layout| self.selection.is_some() || !layout.has_markdown_images)
@@ -240,6 +262,15 @@ impl TranscriptView {
             return None;
         }
         self.current_layout(cells, index)
+    }
+
+    /// Find can retain rows after the frame cache has refit its images.
+    fn stale_dot_size(&self, layout: &TextLayout) -> bool {
+        layout.dot_frame.as_ref().is_some_and(|frame| {
+            !frame.files.is_empty()
+                && (frame.cell_size != self.cache.cell_size()
+                    || frame.protocol != self.rich_image_protocol(self.mode))
+        })
     }
 
     /// Resolve the current revision without a reader's retained snapshot.
@@ -305,6 +336,7 @@ impl TranscriptView {
             .disclosure
             .keymap
             .primary_hint(KeymapContext::Global, "open_transcript");
+        let dot_cell_size = self.cache.cell_size();
         let shares_prompt_background = is_rich_user_prompt(cell.as_ref(), mode)
             && (0..index)
                 .rev()
@@ -331,6 +363,7 @@ impl TranscriptView {
                                 mode,
                                 previous_presentation,
                                 shortcut,
+                                dot_cell_size,
                             )
                         })
                 })
@@ -340,7 +373,8 @@ impl TranscriptView {
         presentation.shares_prompt_background = shares_prompt_background;
         presentation.turn_tip_space = self.turn_tip_key == Some(EntryKey::cell(cell));
         Some(self.cache.get(cell, width, presentation, || {
-            let mut layout = cell_content_layout(cell, width, mode, presentation, shortcut);
+            let mut layout =
+                cell_content_layout(cell, width, mode, presentation, shortcut, dot_cell_size);
             if shares_prompt_background {
                 layout = layout.without_leading_blank_row();
             }
@@ -385,6 +419,11 @@ impl LayoutCache {
             background: crate::terminal_palette::default_bg(),
             color_level: crate::terminal_palette::stdout_color_level(),
             cell_size,
+        };
+        #[cfg(test)]
+        let state = RenderState {
+            cell_size: self.dot_test_size.unwrap_or(state.cell_size),
+            ..state
         };
         if self.render_state.as_ref() != Some(&state) {
             self.entries.clear();
@@ -541,6 +580,12 @@ impl LayoutCache {
             entry.layout.text().len()
                 + entry.layout.mapping_bytes
                 + images::retained_bytes(&entry.layout)
+                + entry
+                    .layout
+                    .embedded_images
+                    .iter()
+                    .map(|(_, _, image)| image.pixels.len())
+                    .sum::<usize>()
                 + entry
                     .layout
                     .image

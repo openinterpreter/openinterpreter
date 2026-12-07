@@ -48,8 +48,6 @@ use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::WarningEvent;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
-use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_thread_store::PersistContext;
 
 use crate::context_manager::is_instruction_turn_boundary;
@@ -357,23 +355,6 @@ async fn cancel_patch_approval(sess: &Arc<Session>, id: &str, expected_turn_id: 
     pending.reply(ReviewDecision::Abort);
 }
 
-pub async fn request_user_input_response(
-    sess: &Arc<Session>,
-    id: String,
-    response: RequestUserInputResponse,
-) {
-    sess.notify_user_input_response(&id, response).await;
-}
-
-pub async fn request_permissions_response(
-    sess: &Arc<Session>,
-    id: String,
-    response: RequestPermissionsResponse,
-) {
-    sess.notify_request_permissions_response(&id, response)
-        .await;
-}
-
 pub async fn dynamic_tool_response(
     sess: &Arc<Session>,
     id: String,
@@ -577,7 +558,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     while sess.async_hook_results.try_recv().is_ok() {}
     sess.services
         .unified_exec_manager
-        .terminate_all_processes()
+        .terminate_all_processes(/*graceful*/ false)
         .await;
     if let Err(err) = sess.services.code_mode_service.shutdown().await {
         sess.services.local_agent_runtime.record_shutdown_failure(
@@ -829,6 +810,7 @@ pub(super) async fn submission_loop(
         let dispatch_span = submission_dispatch_span(&sub);
         let should_exit = async {
             let op = match sub.op {
+                SubmissionOp::Answer(reply) => {reply.dispatch(&sess).await;return false;}
                 SubmissionOp::TurnInput {
                     request,
                     mode,
@@ -1078,14 +1060,6 @@ pub(super) async fn submission_loop(
                 }
                 Op::PatchApproval { id, decision } => {
                     sess.notify_approval(&id, decision).await;
-                    false
-                }
-                Op::UserInputAnswer { id, response } => {
-                    request_user_input_response(&sess, id, response).await;
-                    false
-                }
-                Op::RequestPermissionsResponse { id, response } => {
-                    request_permissions_response(&sess, id, response).await;
                     false
                 }
                 Op::DynamicToolResponse { id, response } => {

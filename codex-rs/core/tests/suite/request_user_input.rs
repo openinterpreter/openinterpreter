@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use codex_core::TurnInputRequest;
+use core_test_support::AnswerPrompt;
 use core_test_support::test_codex::local_requests;
 use std::collections::HashMap;
 
@@ -212,12 +213,7 @@ async fn request_user_input_round_trip_for_mode(mode: ModeKind) -> anyhow::Resul
         },
     );
     let response = RequestUserInputResponse { answers };
-    codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id.clone(),
-            response,
-        })
-        .await?;
+    codex.answer_question(&request, response).await?;
 
     wait_for_event(&codex, |event| matches!(event, EventMsg::TokenCount(_))).await;
     wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
@@ -515,10 +511,7 @@ text(await tools[tool.name]({questions: [{
     .await;
     let answer = json!({"answers": {"path": {"answers": ["Left"]}}});
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: serde_json::from_value(answer.clone())?,
-        })
+        .answer_question(&request, serde_json::from_value(answer.clone())?)
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))

@@ -7,6 +7,7 @@ use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use super::app_server_event_targets::server_request_thread_id;
 use super::app_server_requests::BufferedServerRequest;
+use super::app_server_requests::ResolvedAppServerRequest;
 use crate::app_command::AppCommand;
 use crate::app_event::AppEvent;
 use crate::app_event::RateLimitRefreshOrigin;
@@ -19,6 +20,7 @@ use crate::chatwidget::PendingCloudStatus;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_client::TypedRequestError;
+use codex_app_server_protocol::AccountUpdateReason;
 use codex_app_server_protocol::AuthMode;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::JSONRPCErrorError;
@@ -572,8 +574,10 @@ impl App {
                     .threads
                     .pending_app_server_requests
                     .resolve_notification(&notification.thread_id, &notification.request_id)
-                    && self.chat_widget.thread_id().map(|id| id.to_string())
-                        == Some(resolved.thread_id)
+                    // A background permission prompt can be visible in the foreground.
+                    // Its overlay checks both the owning thread and the RPC ID.
+                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. })
+                        || self.chat_widget.thread_id().map(|id| id.to_string()) == Some(resolved.thread_id))
                 {
                     self.chat_widget
                         .dismiss_app_server_request(&resolved.request);
@@ -624,6 +628,11 @@ impl App {
                 return;
             }
             ServerNotification::AccountUpdated(notification) => {
+                if !self.reconnect.offline
+                    && notification.reason != Some(AccountUpdateReason::WorkspaceRoutingReady)
+                {
+                    self.recheck_dot_login(app_server_client);
+                }
                 let owner = app_server_client.backend_id();
                 self.cancel_agents_overview_refresh(owner);
                 self.reset_agents_overview_discovery(owner);

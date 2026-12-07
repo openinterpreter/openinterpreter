@@ -53,6 +53,7 @@ use crate::bottom_pane::StatusLineSetupView;
 use crate::bottom_pane::StatusSurfacePreviewData;
 use crate::bottom_pane::StatusSurfacePreviewItem;
 use crate::bottom_pane::TerminalTitleItem;
+use crate::bottom_pane::UserInputRequest;
 use crate::diff_model::FileChange;
 use crate::git_action_directives::parse_assistant_markdown;
 use crate::legacy_core::config::Config;
@@ -108,7 +109,6 @@ use codex_app_server_protocol::ThreadGoalStatus as AppThreadGoalStatus;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadTokenUsage;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnPlanStepStatus;
@@ -146,7 +146,6 @@ use codex_protocol::items::AgentMessageItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::plan_tool::PlanItemArg as UpdatePlanItemArg;
 use codex_protocol::plan_tool::StepStatus as UpdatePlanItemStatus;
-use codex_protocol::request_permissions::RequestPermissionsEvent;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -720,6 +719,11 @@ pub(crate) struct ChatWidget {
     thread_name: Option<String>,
     thread_rename_block_message: Option<String>,
     active_side_conversation: bool,
+    pub(crate) opening_dot: Option<crate::dot::Opening>,
+    pub(crate) dot_room: Option<String>,
+    dot_typing: Option<crate::dot::cell::TypingIndicator>,
+    pub(crate) dot_retry_draft: Option<crate::dot::RetryDraft>,
+    pub(crate) dot_reply: Option<crate::dot::transport::ReplyTo>,
     blocks_direct_input: bool,
     read_only_thread: Option<ReadOnlyThread>,
     pub(crate) read_only_history: bool,
@@ -976,20 +980,6 @@ fn patch_approval_request_from_params(
     }
 }
 
-fn request_permissions_from_params(
-    params: codex_app_server_protocol::PermissionsRequestApprovalParams,
-) -> std::io::Result<RequestPermissionsEvent> {
-    Ok(RequestPermissionsEvent {
-        turn_id: params.turn_id,
-        call_id: params.item_id,
-        environment_id: params.environment_id,
-        started_at_ms: params.started_at_ms,
-        reason: params.reason,
-        permissions: params.permissions.try_into()?,
-        cwd: Some(params.cwd),
-    })
-}
-
 fn token_usage_info_from_app_server(token_usage: ThreadTokenUsage) -> TokenUsageInfo {
     TokenUsageInfo {
         total_token_usage: token_usage.total.into(),
@@ -1195,6 +1185,7 @@ impl ChatWidget {
 
     fn sync_context_window_visibility(&mut self) {
         let hidden = self.read_only_history || self.token_usage_pending;
+        let hidden = hidden || self.dot_room.is_some();
         self.bottom_pane.set_context_window_hidden(hidden);
     }
 
@@ -1930,6 +1921,10 @@ impl ChatWidget {
         self.bottom_pane.has_active_modal()
     }
 
+    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
+        self.bottom_pane.queued_prompt_needs_draw()
+    }
+
     pub(crate) fn show_esc_backtrack_hint(&mut self) {
         self.bottom_pane.show_esc_backtrack_hint();
     }
@@ -2045,6 +2040,8 @@ impl ChatWidget {
         if self.pets_enabled() != pets_were_enabled {
             self.sync_pets_enabled();
         }
+        self.bottom_pane
+            .set_dot_command_enabled(config.features.enabled(Feature::TuiDots));
         self.config.config_layer_stack = config.config_layer_stack.clone();
         self.config.memories = config.memories.clone();
         self.sync_mentions_v2_enabled();
