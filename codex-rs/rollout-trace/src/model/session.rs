@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -31,6 +33,9 @@ pub enum RolloutStatus {
 /// here because compaction/reconciliation makes it semantic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentThread {
+    /// Assistant passthrough metadata at first local acceptance, keyed by Responses item ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub internal_chat_message_metadata_passthrough: BTreeMap<String, serde_json::Value>,
     pub thread_id: AgentThreadId,
     /// Stable routing identity. Viewer/search should prefer this over nickname.
     pub agent_path: AgentPath,
@@ -45,7 +50,8 @@ pub struct AgentThread {
     pub execution: ExecutionWindow,
     /// Configured model presentation hint. Individual inference calls carry the actual upstream model.
     pub default_model: Option<String>,
-    /// Logical conversation items first observed for this thread, in transcript order.
+    /// Accepted model-visible conversation in transcript order. Unaccepted
+    /// response items remain in the graph, reachable through their inference call.
     pub conversation_item_ids: Vec<ConversationItemId>,
 }
 
@@ -54,6 +60,8 @@ pub struct AgentThread {
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum AgentOrigin {
     Root,
+    /// Child session metadata was omitted by a capture limit.
+    Unknown,
     Spawned {
         parent_thread_id: AgentThreadId,
         /// Interaction edge that carried the spawn task.

@@ -2,13 +2,13 @@ use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
 use sqlx::Connection;
 use sqlx::Row;
-use sqlx::migrate::Migration;
+use sqlx::migrate::MigrateError;
 use sqlx::migrate::Migrator;
 use std::borrow::Cow;
 
 use super::STATE_MIGRATOR;
 use super::THREAD_HISTORY_MIGRATOR;
-use super::repair_legacy_recency_migration_version;
+use super::with_opposite_line_endings;
 use crate::PINNED_THREAD_SECTION_ID;
 use crate::PINNED_THREAD_SECTION_NAME;
 
@@ -30,6 +30,123 @@ fn migrator_through(version: i64) -> Migrator {
         create_schemas: STATE_MIGRATOR.create_schemas.clone(),
         no_tx: STATE_MIGRATOR.no_tx,
     }
+}
+
+#[tokio::test]
+async fn guardian_metadata_cleanup_preserves_custom_names_and_titles() {
+    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
+    tokio::fs::create_dir_all(&sqlite_home)
+        .await
+        .expect("sqlite home should be created");
+    let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
+        let _ = std::fs::remove_dir_all(sqlite_home);
+    });
+    let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
+    let pool = sqlite
+        .open_read_write_pool(&sqlite.state_db_path())
+        .await
+        .expect("sqlite database should open");
+    migrator_through(/*version*/ 56)
+        .run(&pool)
+        .await
+        .expect("pre-cleanup migrations should apply");
+
+    sqlx::query(
+        r#"
+INSERT INTO threads (
+    id, rollout_path, created_at, updated_at, source, model_provider, cwd,
+    title, name, preview, sandbox_policy, approval_mode, first_user_message
+) VALUES
+    ('derived', '/tmp/guardian.jsonl', 1700000000, 1700000100,
+     '{"subagent":{"other":"guardian"}}', 'openai', '/tmp',
+     ' large guardian prompt ', NULL, 'large guardian prompt',
+     'read-only', 'on-request', 'large guardian prompt'),
+    ('empty', '/tmp/empty-guardian.jsonl', 1700000000, 1700000100,
+     '{"subagent":{"other":"guardian"}}', 'openai', '/tmp',
+     ' ', ' ', 'large guardian prompt',
+     'read-only', 'on-request', 'large guardian prompt'),
+    ('worker', '/tmp/worker.jsonl', 1700000000, 1700000100,
+     '{"subagent":{"other":"worker"}}', 'openai', '/tmp',
+     'worker title', 'worker name', 'worker preview',
+     'read-only', 'on-request', 'worker first message'),
+    ('custom-title', '/tmp/named-guardian.jsonl', 1700000000, 1700000100,
+     '{"subagent":{"other":"guardian"}}', 'openai', '/tmp',
+     'Named Guardian review', NULL, 'large guardian prompt',
+     'read-only', 'on-request', 'large guardian prompt'),
+    ('custom-name', '/tmp/explicitly-named-guardian.jsonl', 1700000000, 1700000100,
+     '{"subagent":{"other":"guardian"}}', 'openai', '/tmp',
+     'large guardian prompt', 'Explicit Guardian name', 'large guardian prompt',
+     'read-only', 'on-request', 'large guardian prompt')
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .expect("legacy metadata rows should insert");
+
+    STATE_MIGRATOR
+        .run(&pool)
+        .await
+        .expect("guardian metadata cleanup should apply");
+
+    let rows =
+        sqlx::query("SELECT id, title, name, preview, first_user_message FROM threads ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .expect("cleaned metadata rows should load");
+    let actual = rows
+        .iter()
+        .map(|row| {
+            (
+                row.get::<&str, _>("id"),
+                row.get::<&str, _>("title"),
+                row.get::<Option<&str>, _>("name"),
+                row.get::<&str, _>("preview"),
+                row.get::<&str, _>("first_user_message"),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            (
+                "custom-name",
+                "Guardian review",
+                Some("Explicit Guardian name"),
+                "Approval review",
+                ""
+            ),
+            (
+                "custom-title",
+                "Named Guardian review",
+                Some("Named Guardian review"),
+                "Approval review",
+                ""
+            ),
+            (
+                "derived",
+                "Guardian review",
+                Some("Guardian review"),
+                "Approval review",
+                ""
+            ),
+            (
+                "empty",
+                "Guardian review",
+                Some("Guardian review"),
+                "Approval review",
+                ""
+            ),
+            (
+                "worker",
+                "worker title",
+                Some("worker name"),
+                "worker preview",
+                "worker first message"
+            ),
+        ]
+    );
+
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -497,6 +614,15 @@ async fn realtime_items_preserve_older_thread_history_writers() {
     .await
     .expect("existing turn-scoped item should be inserted");
 
+    sqlx::query("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status) VALUES ('thread-1', 'turn-1', 0, 'completed')")
+        .execute(&pool)
+        .await
+        .expect("insert an existing turn before migration");
+    sqlx::query("INSERT INTO thread_history_projection_state (thread_id, next_rollout_byte_offset, next_rollout_ordinal) VALUES ('thread-1', 42, 3)")
+        .execute(&pool)
+        .await
+        .expect("insert an existing projection checkpoint");
+
     THREAD_HISTORY_MIGRATOR
         .run(&pool)
         .await
@@ -515,12 +641,13 @@ async fn realtime_items_preserve_older_thread_history_writers() {
     .execute(&pool)
     .await
     .expect("thread-scoped realtime item should be inserted separately");
-    sqlx::query(
-        "INSERT INTO thread_history_projection_state (thread_id, next_rollout_byte_offset, next_rollout_ordinal) VALUES ('thread-1', 0, 0)",
+    let checkpoint = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT next_rollout_byte_offset, next_rollout_ordinal FROM thread_history_projection_state WHERE thread_id = 'thread-1'",
     )
-    .execute(&pool)
+    .fetch_one(&pool)
     .await
-    .expect("thread projection checkpoint should be inserted");
+    .expect("existing projection checkpoint survives migration");
+    assert_eq!(checkpoint, (42, 3));
 
     let older_pool = sqlite
         .open_thread_history_db(&older_migrator, /*telemetry_override*/ None)
@@ -532,6 +659,17 @@ async fn realtime_items_preserve_older_thread_history_writers() {
     .execute(&older_pool)
     .await
     .expect("older binaries should continue writing ordinary turn-scoped items");
+    sqlx::query("INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status) VALUES ('thread-1', 'turn-2', 4, 'completed')")
+        .execute(&older_pool)
+        .await
+        .expect("older writers can still insert turns without roots");
+    let roots = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT root_turn_id FROM thread_turns ORDER BY rollout_ordinal",
+    )
+    .fetch_all(&older_pool)
+    .await
+    .expect("old turns and older writers leave causal roots unknown");
+    assert_eq!(roots, vec![None, None]);
     let ordinary_items = sqlx::query_as::<_, (String, String)>(
         "SELECT item_id, turn_id FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal",
     )
@@ -546,6 +684,13 @@ async fn realtime_items_preserve_older_thread_history_writers() {
             ("older-writer-item".to_string(), "turn-1".to_string()),
         ]
     );
+    let lifecycle_timestamps = sqlx::query_as::<_, (Option<i64>, Option<i64>)>(
+        "SELECT started_at_ms, completed_at_ms FROM thread_items ORDER BY rollout_ordinal",
+    )
+    .fetch_all(&older_pool)
+    .await
+    .expect("old rows and older writers leave lifecycle timestamps unknown");
+    assert_eq!(lifecycle_timestamps, vec![(None, None), (None, None)]);
     sqlx::query("DELETE FROM thread_history_projection_state WHERE thread_id = ?")
         .bind("thread-1")
         .execute(&older_pool)
@@ -773,119 +918,202 @@ INSERT INTO threads (
 }
 
 #[tokio::test]
-async fn repairs_recency_migration_that_was_applied_as_version_38() {
-    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
-    tokio::fs::create_dir_all(&sqlite_home)
-        .await
-        .expect("sqlite home should be created");
-    let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
-        let _ = std::fs::remove_dir_all(sqlite_home);
-    });
-    let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let state_path = sqlite.state_db_path();
-    let pool = sqlite
-        .open_read_write_pool(&state_path)
-        .await
-        .expect("sqlite database should open");
-    migrator_through(/*version*/ 37)
-        .run(&pool)
-        .await
-        .expect("pre-recency migrations should apply");
-
-    let recency_migration = STATE_MIGRATOR
-        .migrations
+async fn repairs_recency_migration_that_was_applied_as_version_38() -> anyhow::Result<()> {
+    let recency = STATE_MIGRATOR
         .iter()
         .find(|migration| migration.version == 39)
         .expect("recency migration should exist");
-    let mut legacy_migrations = STATE_MIGRATOR
-        .migrations
-        .iter()
-        .filter(|migration| migration.version <= 37)
-        .cloned()
-        .collect::<Vec<_>>();
-    legacy_migrations.push(Migration::new(
-        38,
-        recency_migration.description.clone(),
-        recency_migration.migration_type,
-        recency_migration.sql.clone(),
-        recency_migration.no_tx,
-    ));
-    let legacy_recency_migrator = Migrator::with_migrations(legacy_migrations);
-    legacy_recency_migrator
-        .run(&pool)
-        .await
-        .expect("legacy recency migration should apply as version 38");
+    for mut legacy in [recency.clone(), with_opposite_line_endings(recency)] {
+        let home = tempfile::tempdir()?;
+        let sqlite = crate::SqliteConfig::new_for_testing(home.path().abs());
+        let mut migrations = migrator_through(/*version*/ 37).migrations.into_owned();
+        let recency_checksum = legacy.checksum.clone();
+        legacy.version = 38;
+        migrations.push(legacy);
+        let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+        Migrator::with_migrations(migrations).run(&pool).await?;
+        pool.close().await;
 
-    repair_legacy_recency_migration_version(&pool, &STATE_MIGRATOR)
-        .await
-        .expect("legacy migration history should be repaired");
-    STATE_MIGRATOR
-        .run(&pool)
-        .await
-        .expect("current migrations should apply after repair");
-
-    let applied = sqlx::query(
-        "SELECT version, checksum FROM _sqlx_migrations WHERE version >= 38 ORDER BY version",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("applied migrations should load")
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<i64, _>("version"),
-            row.get::<Vec<u8>, _>("checksum"),
+        let pool = sqlite
+            .open_state_db(
+                &super::runtime_state_migrator(),
+                /*telemetry_override*/ None,
+            )
+            .await?;
+        let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, checksum FROM _sqlx_migrations WHERE version >= 38 ORDER BY version",
         )
-    })
-    .collect::<Vec<_>>();
-    let expected = STATE_MIGRATOR
-        .migrations
+        .fetch_all(&pool)
+        .await?;
+        let expected = STATE_MIGRATOR
+            .iter()
+            .filter(|migration| migration.version >= 38)
+            .map(|migration| {
+                let checksum = if migration.version == 39 {
+                    &recency_checksum
+                } else {
+                    &migration.checksum
+                };
+                (migration.version, checksum.to_vec())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(applied, expected);
+        pool.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opposite_line_endings_survive_upgrade_and_reopen_with_an_active_writer()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sqlite = crate::SqliteConfig::new_for_testing(home.path().abs());
+    let old = Migrator::with_migrations(
+        migrator_through(/*version*/ 2)
+            .iter()
+            .map(with_opposite_line_endings)
+            .collect(),
+    );
+    let current = super::runtime_state_migrator();
+    assert_ne!(old.migrations[0].checksum, current.migrations[0].checksum);
+    let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+    old.run(&pool).await?;
+    pool.close().await;
+
+    let pool = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
+        .await?;
+    let mut connection = pool.acquire().await?;
+    let writer = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let reopened = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
+        .await?;
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&reopened)
+            .await?;
+    let expected = old
         .iter()
-        .filter(|migration| migration.version >= 38)
+        .chain(current.iter().skip(2))
         .map(|migration| (migration.version, migration.checksum.to_vec()))
         .collect::<Vec<_>>();
     assert_eq!(applied, expected);
 
+    writer.rollback().await?;
+    drop(connection);
+    reopened.close().await;
     pool.close().await;
+    Ok(())
 }
 
 #[tokio::test]
-async fn repair_recency_migration_succeeds_while_another_connection_holds_writer_slot() {
-    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
-    tokio::fs::create_dir_all(&sqlite_home)
+async fn opposite_line_endings_do_not_hide_other_migration_errors() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sqlite = crate::SqliteConfig::new_for_testing(home.path().abs());
+    let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+    let mut old = migrator_through(/*version*/ 2);
+    let first = &mut old.migrations.to_mut()[0];
+    *first = with_opposite_line_endings(first);
+    old.run(&pool).await?;
+    // A recognized checksum for one version is invalid for a different version.
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
+        .bind(old.migrations[0].checksum.as_ref())
+        .execute(&pool)
+        .await?;
+    let current = super::runtime_state_migrator();
+    let error = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
         .await
-        .expect("sqlite home should be created");
+        .unwrap_err();
+    assert!(matches!(
+        error.root_cause().downcast_ref::<MigrateError>(),
+        Some(MigrateError::VersionMismatch(2))
+    ));
+
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ?, success = 0 WHERE version = 2")
+        .bind(old.migrations[1].checksum.as_ref())
+        .execute(&pool)
+        .await?;
+    let error = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.root_cause().downcast_ref::<MigrateError>(),
+        Some(MigrateError::Dirty(2))
+    ));
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn writable_pool_reads_do_not_wait_for_an_existing_writer() {
+    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
+    tokio::fs::create_dir_all(&sqlite_home).await.unwrap();
     let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
         let _ = std::fs::remove_dir_all(sqlite_home);
     });
     let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let state_path = sqlite.state_db_path();
-    let pool = sqlite
-        .open_read_write_pool(&state_path)
-        .await
-        .expect("database should open");
-    STATE_MIGRATOR
-        .run(&pool)
-        .await
-        .expect("current migrations should apply");
-    let read_pool = sqlite
-        .open_read_only_pool(&state_path, /*busy_timeout*/ None)
-        .await
-        .expect("read-only pool should open");
-    let mut write_connection = pool.acquire().await.expect("write connection should open");
-    let write_transaction = write_connection
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("write transaction should acquire the writer slot");
 
-    let repair_result = repair_legacy_recency_migration_version(&read_pool, &STATE_MIGRATOR).await;
+    for (index, (setup, expected_mode)) in [
+        ("PRAGMA auto_vacuum = INCREMENTAL", 2_i64),
+        ("PRAGMA auto_vacuum = FULL", 1),
+        ("PRAGMA auto_vacuum = NONE; VACUUM", 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = sqlite_home.join(format!("pool-{index}.sqlite"));
+        let pool = sqlite.open_read_write_pool(&path).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            2,
+            "new databases must support incremental vacuum"
+        );
+        sqlx::query(setup).execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE sample (value INTEGER); INSERT INTO sample VALUES (7)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
 
-    write_transaction
-        .rollback()
-        .await
-        .expect("write transaction should roll back");
-    drop(write_connection);
-    read_pool.close().await;
-    pool.close().await;
-    repair_result.expect("current migration history should not need the writer slot");
+        // Reopening preserves existing FULL and legacy NONE without taking a writer lock.
+        let pool = sqlite.open_read_write_pool(&path).await.unwrap();
+        let mut connection = pool.acquire().await.unwrap();
+        let writer = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let read_result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let readers = sqlite.open_read_write_pool(&path).await.unwrap();
+            let mode = sqlx::query_scalar::<_, i64>("PRAGMA auto_vacuum")
+                .fetch_one(&readers)
+                .await
+                .unwrap();
+            let mut held_connections = Vec::new();
+            let mut values = Vec::new();
+            // Keep every connection checked out to exercise lazy pool expansion too.
+            for _ in 0..5 {
+                let mut reader = readers.acquire().await.unwrap();
+                values.push(
+                    sqlx::query_scalar::<_, i64>("SELECT value FROM sample")
+                        .fetch_one(&mut *reader)
+                        .await
+                        .unwrap(),
+                );
+                held_connections.push(reader);
+            }
+            drop(held_connections);
+            readers.close().await;
+            (mode, values)
+        })
+        .await;
+        writer.rollback().await.unwrap();
+        drop(connection);
+        pool.close().await;
+        assert_eq!(
+            read_result.expect("opening and expanding a read pool must not wait for a writer"),
+            (expected_mode, vec![7; 5])
+        );
+    }
 }

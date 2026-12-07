@@ -9,27 +9,27 @@ doctest = false
 name = "codex_code_mode_runtime"
 path = "src/lib.rs"
 
-[features]
-# Open Interpreter ships code mode, so normal builds must include its V8
-# runtime. Development-only builds can still opt out with --no-default-features.
-default = ["v8-runtime"]
-v8-runtime = ["dep:deno_core_icudata", "dep:v8"]
-
 [lints]
 workspace = true
 
 [dependencies]
 base64 = { workspace = true }
 codex-code-mode-protocol = { workspace = true }
+codex-plugin-host = { workspace = true }
 codex-protocol = { workspace = true }
-deno_core_icudata = { workspace = true, optional = true }
-futures = { workspace = true }
+codex-utils-audio = { workspace = true }
+codex-utils-output-truncation = { workspace = true }
+codex-utils-string = { workspace = true }
+deno_core_icudata = { workspace = true }
+futures = { workspace = true, features = ["executor", "std"] }
 opentelemetry = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_with = { workspace = true, features = ["macros"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util = { workspace = true, features = ["codec", "compat", "rt"] }
 tracing = { workspace = true }
-v8 = { workspace = true, features = ["v8_enable_sandbox"], optional = true }
+v8 = { workspace = true, features = ["v8_enable_sandbox"] }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }

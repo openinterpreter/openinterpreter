@@ -1,9 +1,88 @@
 //! Browsing restores its origin and gives selection/search priority over rewind keys.
 
 use super::*;
+use crate::app::tests::make_test_app_with_channels;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::PlainHistoryCell;
+use codex_app_server_protocol::ModelProviderError;
 use pretty_assertions::assert_eq;
+
+#[tokio::test]
+async fn provider_error_escape_opens_resume_picker() -> Result<()> {
+    for (owned, draft) in [
+        (true, ""),
+        (true, "unsent draft"),
+        (false, ""),
+        (false, "unsent draft"),
+    ] {
+        let (mut app, mut events, _operations) = make_test_app_with_channels().await;
+        attach_thread(&mut app, ThreadId::new());
+        app.transcript_cells = vec![user_cell("first prompt"), user_cell("second prompt")];
+        app.chat_widget.apply_external_edit(draft.to_string());
+        app.chat_widget.show_provider_error(
+            ModelProviderError::ModelProviderMismatch {
+                model_provider: "old-provider".into(),
+                current_model_provider: "test-provider".into(),
+            },
+            /*rejected_message_id*/ None,
+        );
+        let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        tui.set_owned_screen(owned)?;
+        while events.try_recv().is_ok() {}
+        if owned {
+            app.render_owned_transcript(&mut tui, Size::new(/*width*/ 80, /*height*/ 16))?;
+            app.jump_to_transcript_entry(/*index*/ 0);
+            for search in [true, false] {
+                if search {
+                    app.transcript_view.begin_search();
+                } else {
+                    assert!(app.begin_transcript_selection());
+                }
+                assert!(app.transcript_view.has_active_interaction());
+                app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+                    .await?;
+                assert!(!app.transcript_view.has_active_interaction());
+                assert!(
+                    !std::iter::from_fn(|| events.try_recv().ok())
+                        .any(|event| matches!(event, AppEvent::OpenResumePicker))
+                );
+                // Release Escape so selection's exit guard does not consume the next press.
+                app.handle_tui_event(
+                    &mut tui,
+                    &mut server,
+                    TuiEvent::Key(KeyEvent::new_with_kind(
+                        KeyCode::Esc,
+                        KeyModifiers::NONE,
+                        KeyEventKind::Release,
+                    )),
+                )
+                .await?;
+            }
+        }
+        app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+            .await?;
+        assert_eq!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter(|event| matches!(event, AppEvent::OpenResumePicker))
+                .count(),
+            1
+        );
+        assert_eq!(
+            (
+                app.chat_widget.has_provider_error(),
+                app.backtrack.primed,
+                app.backtrack.overlay_preview_active,
+                app.chat_widget.composer_text_with_pending(),
+                app.transcript_cells.len(),
+            ),
+            (true, false, false, draft.to_string(), 2)
+        );
+        tui.set_owned_screen(/*owned*/ false)?;
+        server.shutdown().await?;
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn escape_restores_reading_origin_after_details_navigation_and_resize() -> Result<()> {
@@ -26,14 +105,12 @@ async fn escape_restores_reading_origin_after_details_navigation_and_resize() ->
         app.transcript_view
             .set_presentation(detailed, HistoryRenderMode::Rich);
         app.render_owned_transcript(&mut tui, Size::new(/*width*/ 80, /*height*/ 16))?;
-        app.transcript_view
-            .scroll(&app.transcript_cells, /*rows*/ -12);
+        app.scroll_transcript(/*rows*/ -12);
         let area = Rect::new(
             /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 8,
         );
         let mut before = Buffer::empty(area);
-        app.transcript_view
-            .render(area, &mut before, &app.transcript_cells);
+        app.render_transcript(area, &mut before);
         let escape_count = if detailed { 1 } else { 2 };
         for _ in 0..escape_count {
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
@@ -61,8 +138,7 @@ async fn escape_restores_reading_origin_after_details_navigation_and_resize() ->
                 .await?;
             assert_eq!(app.transcript_view.is_detailed(), expected_details);
             let mut selected = Buffer::empty(area);
-            app.transcript_view
-                .render(area, &mut selected, &app.transcript_cells);
+            app.render_transcript(area, &mut selected);
             assert!(buffer_text(&selected).contains("first prompt"));
         }
         assert_eq!(app.backtrack.nth_user_message, 0);
@@ -70,8 +146,7 @@ async fn escape_restores_reading_origin_after_details_navigation_and_resize() ->
         app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
             .await?;
         let mut after = Buffer::empty(area);
-        app.transcript_view
-            .render(area, &mut after, &app.transcript_cells);
+        app.render_transcript(area, &mut after);
         assert_eq!(buffer_text(&after), buffer_text(&before));
         assert_eq!(
             (
@@ -101,11 +176,13 @@ async fn browsing_search_and_selection_consume_escape_before_mode_exit() -> Resu
     app.transcript_view.begin_search();
     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("first".to_string()))
         .await?;
-    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
+        .await?;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
         .await?;
     assert_eq!(
         (
-            app.transcript_view.is_search_active(),
+            app.transcript_view.is_search_editing(),
             app.backtrack.overlay_preview_active
         ),
         (false, true)
@@ -120,6 +197,9 @@ async fn browsing_search_and_selection_consume_escape_before_mode_exit() -> Resu
     }
     assert!(app.transcript_view.has_active_interaction());
     assert_eq!(app.backtrack.nth_user_message, 1);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+        .await?;
+    assert!(app.transcript_view.has_active_interaction());
     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
         .await?;
     assert_eq!(
@@ -251,6 +331,7 @@ async fn browsing_details_use_the_remapped_chord_without_cancelling_preview() ->
     app.keymap = RuntimeKeymap::from_config(&config).expect("valid transcript chord");
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    tokio::time::pause();
     for owned in [true, false] {
         tui.set_owned_screen(owned)?;
         app.handle_backtrack_esc_key(&mut tui);
@@ -260,7 +341,7 @@ async fn browsing_details_use_the_remapped_chord_without_cancelling_preview() ->
                 .expect("footer")
                 .text
                 .to_string()
-                .contains("ctrl+x ctrl+t")
+                .contains("⌃x ⌃t")
         );
         for (keys, expected_details) in [
             (
@@ -295,12 +376,13 @@ async fn browsing_details_use_the_remapped_chord_without_cancelling_preview() ->
                 )
                 .await?;
                 if code == 'x' {
+                    tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
                     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Draw)
                         .await?;
                     let text = buffer_text(
                         crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal),
                     );
-                    assert!(text.contains("page down"), "pending pager chord is visible");
+                    assert!(text.contains("Page Down"), "pending pager chord is visible");
                 }
             }
         }
@@ -375,12 +457,14 @@ async fn browsing_requires_fresh_escape_presses_and_ignores_confirmation_repeats
     )
     .await?;
     assert!(!app.backtrack.overlay_preview_active);
-    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::PageUp.into()))
-        .await?;
-    assert!(!app.backtrack.primed);
-    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
-        .await?;
-    assert!(!app.backtrack.overlay_preview_active);
+    for key in [KeyCode::PageUp, KeyCode::F(8)] {
+        app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key.into()))
+            .await?;
+        assert!(!app.backtrack.primed);
+        app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+            .await?;
+        assert!(!app.backtrack.overlay_preview_active);
+    }
     app.handle_tui_event(
         &mut tui,
         &mut server,
@@ -416,6 +500,33 @@ async fn browsing_requires_fresh_escape_presses_and_ignores_confirmation_repeats
         !std::iter::from_fn(|| events.try_recv().ok())
             .any(|event| matches!(event, AppEvent::RevertSessionForPromptEdit { .. }))
     );
+    for (binding, keys) in [
+        ("f8", vec![KeyCode::F(8)]),
+        ("f8 v", vec![KeyCode::F(8), KeyCode::Char('v')]),
+    ] {
+        app.keymap = RuntimeKeymap::from_config(&toml::from_str(&format!(
+            "[chat]\ntoggle_voice = '{binding}'"
+        ))?)
+        .expect("valid voice binding");
+        let thread_id = app.chat_widget.thread_id().unwrap();
+        crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
+        for key in keys {
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key.into()))
+                .await?;
+        }
+        assert_eq!(
+            (
+                app.backtrack.overlay_preview_active,
+                app.chat_widget.realtime_conversation_is_running()
+            ),
+            (false, false)
+        );
+        for _ in 0..2 {
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+                .await?;
+        }
+        assert!(app.backtrack.overlay_preview_active);
+    }
     app.keymap = RuntimeKeymap::from_config(&toml::from_str(
         "[global]\nopen_external_editor = [\"f6 f7\"]",
     )?)

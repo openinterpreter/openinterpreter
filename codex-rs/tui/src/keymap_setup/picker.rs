@@ -221,7 +221,7 @@ fn build_keymap_picker_params_for_action(
         items: keymap_selection_items(
             rows.iter(),
             "No shortcuts available",
-            "No configurable shortcuts are available.",
+            "No configurable shortcuts are available",
         ),
     });
 
@@ -237,7 +237,7 @@ fn build_keymap_picker_params_for_action(
         items: keymap_selection_items(
             common_rows,
             "No common shortcuts",
-            "No common shortcut actions are available.",
+            "No common shortcut actions are available",
         ),
     });
 
@@ -255,7 +255,7 @@ fn build_keymap_picker_params_for_action(
         items: keymap_selection_items(
             custom_rows,
             "No customized shortcuts",
-            "No root-level keymap overrides have been configured.",
+            "No root-level keymap overrides have been configured",
         ),
     });
 
@@ -273,7 +273,7 @@ fn build_keymap_picker_params_for_action(
         items: keymap_selection_items(
             unbound_rows,
             "No unbound shortcuts",
-            "Every configurable action currently has a shortcut.",
+            "Every configurable action currently has a shortcut",
         ),
     });
 
@@ -290,13 +290,14 @@ fn build_keymap_picker_params_for_action(
             items: keymap_selection_items(
                 tab_rows,
                 "No shortcuts in this group",
-                "No configurable actions are available in this group.",
+                "No configurable actions are available in this group",
             ),
         });
     }
     tabs.push(keymap_debug_tab());
 
     SelectionViewParams {
+        allow_input_when_disconnected: true,
         view_id: Some(KEYMAP_PICKER_VIEW_ID),
         picker_surface: PickerSurface::Panel,
         max_visible_rows: 24,
@@ -322,19 +323,16 @@ fn keymap_debug_tab() -> SelectionTab {
         label: "Debug".to_string(),
         header: keymap_header(
             "Inspect keypresses from your terminal.".to_string(),
-            format!(
-                "See the key {} detects and any shortcuts assigned to it.",
-                codex_product_info::Product::current().short_display_name()
-            ),
+            "See the key Codex detects and any shortcuts assigned to it.".to_string(),
         ),
         items: vec![SelectionItem {
             name: "Inspect keypresses".to_string(),
             description: Some(
-                "Press Enter to start. Then press any key to inspect it; Ctrl+C exits."
+                "Press Enter, then any key to inspect it (Ctrl+C exits)"
                     .to_string(),
             ),
             selected_description: Some(
-                "Open a live inspector that shows the detected key, config key, and matching actions."
+                "Open a live inspector that shows the detected key, config key, and matching actions"
                     .to_string(),
             ),
             actions: vec![Box::new(|tx| {

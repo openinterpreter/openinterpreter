@@ -4,7 +4,6 @@ use crate::legacy_core::config::Config;
 use crate::npm_registry;
 use crate::npm_registry::NpmPackageInfo;
 use crate::update_action;
-use crate::update_action::ProductUpdateSource;
 use crate::update_action::UpdateAction;
 use crate::update_versions::extract_version_from_latest_tag;
 use crate::update_versions::is_newer;
@@ -12,7 +11,6 @@ use crate::update_versions::is_source_build_version;
 use crate::updates_cache::VersionInfo;
 use crate::updates_cache::read_version_info;
 use crate::updates_cache::version_filepath;
-use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
 use codex_http_client::ClientRouteClass;
@@ -35,7 +33,10 @@ pub fn get_upgrade_version(config: &Config) -> Option<String> {
     let version_file = version_filepath(config);
     let info = read_version_info(&version_file).ok();
 
-    if should_check_for_update(info.as_ref(), Utc::now()) {
+    if match &info {
+        None => true,
+        Some(info) => info.last_checked_at < Utc::now() - Duration::hours(20),
+    } {
         let http_client_factory = config.http_client_factory();
         // Refresh the cached latest version in the background so TUI startup
         // isn’t blocked by a network call. The UI reads the previously cached
@@ -56,15 +57,9 @@ pub fn get_upgrade_version(config: &Config) -> Option<String> {
     })
 }
 
-fn should_check_for_update(info: Option<&VersionInfo>, now: DateTime<Utc>) -> bool {
-    let Some(info) = info else {
-        return true;
-    };
-    info.last_checked_at < now - Duration::hours(20)
-}
-
 // We use the latest version from the cask if installation is via homebrew - homebrew does not immediately pick up the latest release and can lag behind.
 const HOMEBREW_CASK_API_URL: &str = "https://formulae.brew.sh/api/cask/codex.json";
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/openai/codex/releases/latest";
 
 #[derive(Deserialize, Debug, Clone)]
 struct ReleaseInfo {
@@ -103,9 +98,7 @@ async fn check_for_update(
         | Some(UpdateAction::BunGlobalLatest)
         | Some(UpdateAction::VitePlusGlobalLatest)
         | Some(UpdateAction::PnpmGlobalLatest) => {
-            let latest_version =
-                fetch_latest_github_release_version(&client_pool, ProductUpdateSource::Codex)
-                    .await?;
+            let latest_version = fetch_latest_github_release_version(&client_pool).await?;
             let package_info = client_pool
                 .get(npm_registry::PACKAGE_URL)
                 .headers(default_headers())
@@ -118,8 +111,7 @@ async fn check_for_update(
             latest_version
         }
         Some(UpdateAction::StandaloneUnix) | Some(UpdateAction::StandaloneWindows) | None => {
-            fetch_latest_github_release_version(&client_pool, ProductUpdateSource::current())
-                .await?
+            fetch_latest_github_release_version(&client_pool).await?
         }
     };
 
@@ -141,12 +133,11 @@ async fn check_for_update(
 
 async fn fetch_latest_github_release_version(
     client_pool: &RouteAwareClientPool,
-    source: ProductUpdateSource,
 ) -> anyhow::Result<String> {
     let ReleaseInfo {
         tag_name: latest_tag_name,
     } = client_pool
-        .get(source.latest_release_url())
+        .get(LATEST_RELEASE_URL)
         .headers(default_headers())
         .send()
         .await?
@@ -172,29 +163,4 @@ pub fn get_upgrade_version_for_popup(config: &Config) -> Option<String> {
         return None;
     }
     Some(latest)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn update_check_uses_upstream_twenty_hour_throttle() {
-        let now = Utc::now();
-        let info = |checked| VersionInfo {
-            latest_version: CODEX_CLI_VERSION.to_string(),
-            last_checked_at: checked,
-            dismissed_version: None,
-        };
-
-        assert!(should_check_for_update(None, now));
-        assert!(!should_check_for_update(
-            Some(&info(now - Duration::hours(1))),
-            now
-        ));
-        assert!(should_check_for_update(
-            Some(&info(now - Duration::hours(21))),
-            now
-        ));
-    }
 }

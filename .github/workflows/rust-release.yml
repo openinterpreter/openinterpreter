@@ -1,80 +1,45 @@
-# Release workflow for Open Interpreter and the upstream Codex-compatible
-# release artifacts.
+# Release workflow for codex-rs.
 # To release, follow a workflow like:
 # ```
 # git tag -a rust-v0.1.0 -m "Release 0.1.0"
 # git push origin rust-v0.1.0
 # ```
 #
-# When complete signing configuration is available, tag releases sign macOS
-# binaries and DMGs through the protected `codesigning` GitHub environment and
-# Azure Key Vault before final verification. Otherwise, the explicit unsigned
-# mode packages and verifies the same release artifacts without claiming they
-# are signed.
+# Tag releases sign macOS binaries and DMGs through the protected `codesigning`
+# GitHub environment and Azure Key Vault before final verification on macOS.
 
 name: rust-release
 on:
   push:
     tags:
       - "rust-v*.*.*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing annotated release tag (rust-vX.Y.Z)
-        required: true
-        type: string
-      include_llama_server:
-        description: Opt in to bundling the separately verified local engine in Open Interpreter archives.
-        required: false
-        type: boolean
-        default: false
 
 env:
-  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  CODEX_BAZEL_GCS_BUCKET: ${{ secrets.CODEX_BAZEL_GCS_BUCKET }}
+  CODEX_BAZEL_GCS_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.CODEX_BAZEL_GCS_WORKLOAD_IDENTITY_PROVIDER }}
   CODEX_REPO_ROOT: ${{ github.workspace }}
-  CODEX_ZSH_REPOSITORY: openai/codex
-  CODEX_ZSH_RELEASE_TAG: codex-zsh-v0.1.0
-  CODEX_ZSH_MANIFEST_SHA256: c534eab89dcea7e3d8a5e5b3f49c025c7c64cd4e4d9814ee24871de58a9359a1
 
+# The launcher uses this per-tag group as the migration boundary. Keep shared
+# publication jobs on the original queued group below when changing this.
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   tag-check:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    if: github.repository == 'openai/codex'
     outputs:
-      commit: ${{ steps.verify.outputs.commit }}
+      build-systems: >-
+        ${{ github.repository == 'openai/codex' && github.ref_protected &&
+            vars.CODEX_BAZEL_RELEASES == 'true' &&
+            secrets.CODEX_BAZEL_GCS_BUCKET != '' && secrets.CODEX_BAZEL_GCS_WORKLOAD_IDENTITY_PROVIDER != '' &&
+            '["cargo","bazel"]' || '["cargo"]' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ env.RELEASE_REF }}
           persist-credentials: false
-      - name: Verify existing annotated tag and pinned checkout
-        id: verify
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+(-(alpha(\.[0-9]+){0,2}|beta(\.[0-9]+)?))?$ ]]
-          [[ "$RELEASE_REF" == "refs/tags/$RELEASE_TAG" ]]
-          [[ "$(git cat-file -t "$RELEASE_REF")" == tag ]]
-          commit="$(git rev-parse "$RELEASE_REF^{commit}")"
-          [[ "$(git rev-parse HEAD)" == "$commit" ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$RELEASE_TAG" != rust-v0.0.65 || "$commit" == c09a7e4c4d2ead8eb08c7d5351ada51312e870ad ]]
-          fi
-          release_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
-          [[ "$release_status" == 404 ]] || { echo "Release already exists or status is unavailable ($release_status)"; exit 1; }
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
       - name: Validate tag matches Cargo.toml version
         shell: bash
         run: |
@@ -82,15 +47,15 @@ jobs:
           echo "::group::Tag validation"
 
           # Release runs must come from a tag.
-          [[ "${GITHUB_REF_TYPE}" == "tag" || "${GITHUB_EVENT_NAME}" == workflow_dispatch ]] \
+          [[ "${GITHUB_REF_TYPE}" == "tag" ]] \
             || { echo "❌  Not a tag ref"; exit 1; }
 
-          # Release tags must match the version in Cargo.toml.
-          # Release tags may be stable or prerelease versions.
-          [[ "${RELEASE_TAG}" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+(-(alpha(\.[0-9]+){0,2}|beta(\.[0-9]+)?))?$ ]] \
-            || { echo "❌  Tag '${RELEASE_TAG}' doesn't match expected format"; exit 1; }
+          tag_ver="${GITHUB_REF_NAME#rust-v}"
+          [[ "${GITHUB_REF_NAME}" == rust-v* ]] \
+            && python3 .github/scripts/releases.py "${tag_ver}" \
+            || { echo "❌  Tag '${GITHUB_REF_NAME}' doesn't match expected format"; exit 1; }
 
-          tag_ver="${RELEASE_TAG#rust-v}"
+          # Release tags must match the version in Cargo.toml.
           cargo_ver="$(grep -m1 '^version' codex-rs/Cargo.toml \
                         | sed -E 's/version *= *"([^"]+)".*/\1/')"
 
@@ -100,155 +65,94 @@ jobs:
           echo "✅  Tag and Cargo.toml agree (${tag_ver})"
           echo "::endgroup::"
 
-          if [[ "$tag_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            .github/scripts/copy-release-notes.sh \
-              ".github/release-notes/${tag_ver}.md" \
-              "${RUNNER_TEMP}/validated-release-notes.md"
-          fi
-
-  resolve_macos_signing_mode:
-    needs: tag-check
-    name: Resolve macOS signing mode
-    runs-on: ubuntu-latest
-    environment:
-      name: codesigning
-    permissions:
-      contents: read
-    outputs:
-      signing_mode: ${{ steps.resolve.outputs.signing_mode }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ needs.tag-check.outputs.commit }}
-          persist-credentials: false
-      - name: Detect complete macOS signing configuration
-        id: resolve
-        shell: bash
-        env:
-          AKV_CODESIGN_RCODESIGN_BLOB_URI: ${{ secrets.AKV_CODESIGN_RCODESIGN_BLOB_URI }}
-          AKV_CODESIGN_RCODESIGN_SHA256: ${{ secrets.AKV_CODESIGN_RCODESIGN_SHA256 }}
-          AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI: ${{ secrets.AKV_CODESIGN_PKCS11_LIBRARY_BLOB_URI }}
-          AKV_CODESIGN_PKCS11_LIBRARY_SHA256: ${{ secrets.AKV_CODESIGN_PKCS11_LIBRARY_SHA256 }}
-          AKV_CODESIGN_AZURE_CLIENT_ID: ${{ secrets.AKV_CODESIGN_AZURE_CLIENT_ID }}
-          AKV_CODESIGN_TENANT: ${{ secrets.AKV_CODESIGN_TENANT }}
-          AKV_CODESIGN_SUBSCRIPTION: ${{ secrets.AKV_CODESIGN_SUBSCRIPTION }}
-          AKV_CODESIGN_KEY_VAULT_NAME: ${{ secrets.AKV_CODESIGN_KEY_VAULT_NAME }}
-          AKV_CODESIGN_KEY_NAME: ${{ secrets.AKV_CODESIGN_KEY_NAME }}
-          AKV_CODESIGN_CERTIFICATE_SHA256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 }}
-          AKV_NOTARIZATION_KEY_NAME: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/resolve-release-signing-mode.sh" macos "$GITHUB_OUTPUT"
-
-  resolve_windows_signing_mode:
-    needs: tag-check
-    name: Resolve Windows signing mode
-    runs-on: ubuntu-latest
-    environment:
-      name: azure-artifact-signing
-    permissions:
-      contents: read
-    outputs:
-      signing_mode: ${{ steps.resolve.outputs.signing_mode }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ needs.tag-check.outputs.commit }}
-          persist-credentials: false
-      - name: Detect complete Windows signing configuration
-        id: resolve
-        shell: bash
-        env:
-          AZURE_ARTIFACT_SIGNING_CLIENT_ID: ${{ secrets.AZURE_ARTIFACT_SIGNING_CLIENT_ID }}
-          AZURE_ARTIFACT_SIGNING_TENANT_ID: ${{ secrets.AZURE_ARTIFACT_SIGNING_TENANT_ID }}
-          AZURE_ARTIFACT_SIGNING_SUBSCRIPTION_ID: ${{ secrets.AZURE_ARTIFACT_SIGNING_SUBSCRIPTION_ID }}
-          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ secrets.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
-          AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME: ${{ secrets.AZURE_ARTIFACT_SIGNING_ACCOUNT_NAME }}
-          AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.AZURE_ARTIFACT_SIGNING_CERTIFICATE_PROFILE_NAME }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/resolve-release-signing-mode.sh" windows "$GITHUB_OUTPUT"
-
   build:
-    needs:
-      - tag-check
-      - resolve_macos_signing_mode
-      - resolve_windows_signing_mode
-    name: Build - ${{ matrix.runner }} - ${{ matrix.target }} - ${{ matrix.bundle }}
-    runs-on: ${{ matrix.runs_on || matrix.runner }}
+    if: github.repository == 'openai/codex'
+    needs: tag-check
+    name: Build - ${{ matrix.runner }} - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
+    runs-on: ${{ matrix.runner }}
+    environment:
+      name: bazel
+      deployment: false
     # Linux releases also build the native voice runtime in this job.
-    timeout-minutes: 300
+    timeout-minutes: 120
     permissions:
       contents: read
       id-token: write
-      attestations: write
-      artifact-metadata: write
     defaults:
       run:
         working-directory: codex-rs
     env:
-      # macOS release packages archive packed dSYM bundles before stripping.
+      # Preserve Cargo names while teams opt into the additional Bazel artifacts.
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
+      # Archive packed macOS dSYMs before stripping the Cargo binaries.
       CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO: ${{ contains(matrix.target, 'apple-darwin') && 'packed' || 'off' }}
-      # Use the git CLI instead of Cargo's libgit2 path for git dependencies.
-      # macOS release runners have intermittently failed to fetch nested
-      # submodules through SecureTransport/libgit2, especially libwebrtc's
-      # libyuv submodule from chromium.googlesource.com.
+      # The git CLI reliably fetches nested native-library submodules on macOS.
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+        bundle: [primary, app-server]
         include:
-          - runner: macos-15
+          - runner: macos-15-xlarge
             target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
-          - runner: macos-15
+          - runner: macos-15-xlarge
             target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
-          - runner: macos-15-intel
+          - runner: macos-15-xlarge
             target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
-          - runner: macos-15-intel
+          - runner: macos-15-xlarge
             target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
           # Release artifacts intentionally ship MUSL-linked Linux binaries.
-          - runner: ubuntu-24.04
+          - runner: ${{ github.event.repository.name }}-linux-x64-xl
             target: x86_64-unknown-linux-musl
             bundle: primary
             artifact_name: x86_64-unknown-linux-musl
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy bwrap"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
             build_dmg: "false"
-          - runner: ubuntu-24.04
+          - runner: ${{ github.event.repository.name }}-linux-x64-xl
             target: x86_64-unknown-linux-musl
             bundle: app-server
             artifact_name: x86_64-unknown-linux-musl-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
-          - runner: ubuntu-24.04-arm
+          - runner: ${{ github.event.repository.name }}-linux-arm64
             target: aarch64-unknown-linux-musl
             bundle: primary
             artifact_name: aarch64-unknown-linux-musl
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy bwrap"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
             build_dmg: "false"
-          - runner: ubuntu-24.04-arm
+          - runner: ${{ github.event.repository.name }}-linux-arm64
             target: aarch64-unknown-linux-musl
             bundle: app-server
             artifact_name: aarch64-unknown-linux-musl-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
       - name: Print runner specs (Linux)
         if: ${{ runner.os == 'Linux' }}
@@ -286,11 +190,12 @@ jobs:
           set -euo pipefail
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends binutils pkg-config libcap-dev
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.build-system == 'cargo' && matrix.target || '' }}
 
-      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'}}
+      - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
         name: Use hermetic Cargo home (musl)
         shell: bash
         run: |
@@ -301,20 +206,21 @@ jobs:
           echo "${cargo_home}/bin" >> "$GITHUB_PATH"
           : > "${cargo_home}/config.toml"
 
-      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'}}
+      - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
         name: Install Zig
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.14.0
           use-cache: false
 
-      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'}}
+      - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
         name: Install musl build tools
         env:
           TARGET: ${{ matrix.target }}
+          CODEX_MUSL_RELEASE_LINK_FLAGS: "1"
         run: bash "${GITHUB_WORKSPACE}/.github/scripts/install-musl-build-tools.sh"
 
-      - if: ${{ matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl'}}
+      - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
         name: Disable aws-lc jitter entropy (musl)
         shell: bash
         run: |
@@ -326,11 +232,12 @@ jobs:
           echo "${target_no_jitter}=1" >> "$GITHUB_ENV"
 
       - name: Configure rusty_v8 artifact overrides and verify checksums
+        if: ${{ matrix.build-system == 'cargo' }}
         uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
 
-      - if: ${{ contains(matrix.target, 'linux') }}
+      - if: ${{ matrix.build-system == 'cargo' && contains(matrix.target, 'linux') }}
         name: Build bwrap and export digest
         shell: bash
         run: |
@@ -353,12 +260,12 @@ jobs:
           echo "Built bwrap ${bwrap_path} with sha256:${digest}"
 
       - name: Cargo build
+        if: ${{ matrix.build-system == 'cargo' }}
         shell: bash
+        env:
+          CODEX_BUNDLED_STATSIG_CLIENT_KEY: ${{ vars.CODEX_STATSIG_CLIENT_KEY }}
         run: |
           target="${{ matrix.target }}"
-          if [[ "$target" == "x86_64-pc-windows-msvc" ]]; then
-            export LIBSQLITE3_FLAGS=SQLITE_DISABLE_INTRINSIC
-          fi
           build_args=()
           for binary in ${{ matrix.binaries }}; do
             # bwrap was built, finalized, and hashed before this build so
@@ -372,12 +279,22 @@ jobs:
           export STABLE_GIT_COMMIT
           cargo build --target "$target" --release --timings "${build_args[@]}"
 
-      - name: Upload Cargo timings
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      - name: Prepare Bazel for release binaries or Linux voice
+        if: matrix.build-system == 'bazel' || (matrix.bundle == 'primary' && contains(matrix.target, 'linux'))
+        uses: ./.github/actions/prepare-bazel-ci
         with:
-          name: cargo-timings-rust-release-${{ matrix.target }}-${{ matrix.bundle }}
-          path: codex-rs/target/**/cargo-timings/cargo-timing.html
-          if-no-files-found: warn
+          target: ${{ matrix.target }}
+          cache-scope: bazel-release-${{ matrix.bundle }}
+
+      - name: Build Bazel release binaries and symbols
+        if: ${{ matrix.build-system == 'bazel' }}
+        uses: ./.github/actions/build-bazel-release
+        env:
+          CODEX_BUNDLED_STATSIG_CLIENT_KEY: ${{ vars.CODEX_STATSIG_CLIENT_KEY }}
+        with:
+          target: ${{ matrix.target }}
+          bundle: ${{ matrix.bundle }}
+          release-dir: ${{ github.workspace }}/codex-rs/target/${{ matrix.target }}/release
 
       - name: Build symbols archive and strip binaries
         shell: bash
@@ -398,18 +315,23 @@ jobs:
             --archive-dir "symbols-dist/${{ matrix.artifact_name }}" \
             --binaries "${binaries[*]}"
 
+      - name: Suffix Bazel artifact filenames
+        if: ${{ matrix.build-system == 'bazel' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for artifact in "symbols-dist/${{ matrix.artifact_name }}"/*; do
+            name="${artifact##*/}"
+            stem="${name%%.*}"
+            mv "$artifact" "${artifact%/*}/${stem}-bazel${name#"$stem"}"
+          done
+
       - name: Upload symbols archive
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-symbols
+          name: ${{ matrix.artifact_name }}-symbols${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/symbols-dist/${{ matrix.artifact_name }}/*
           if-no-files-found: error
-
-      - name: Set up Bazel for Linux voice
-        if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
-        uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
-        with:
-          bazelisk-version: 1.28.1
 
       - name: Build Linux voice runtime
         if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
@@ -425,7 +347,8 @@ jobs:
             x86_64-unknown-linux-gnu) prefix=linux_x86_64 ;;
             *) exit 1 ;;
           esac
-          bazel build -c opt //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
+          python3 .github/scripts/run_bazel.py build --config=release \
+            //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
           source="bazel-bin/third_party/voice/native_runtime_${prefix}"
           output="${RUNNER_TEMP}/signed-voice/${APP_TARGET}"
           mkdir -p "$output"
@@ -465,7 +388,7 @@ jobs:
         name: Upload unsigned macOS artifacts
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-unsigned
+          name: ${{ matrix.artifact_name }}-unsigned${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/unsigned-dist/${{ matrix.target }}/*
           if-no-files-found: error
 
@@ -485,9 +408,9 @@ jobs:
           mkdir -p "$dest"
 
           for binary in ${{ matrix.binaries }}; do
-            # Both variants package the host, but only the primary bundle publishes
+            # Both variants package the host and executor; only the primary publishes
             # standalone binary archives to avoid duplicate release asset names.
-            if [[ "${{ matrix.bundle }}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            if [[ "${{ matrix.bundle }}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
             cp "target/${{ matrix.target }}/release/${binary}" "$dest/${binary}-${{ matrix.target }}"
@@ -501,17 +424,6 @@ jobs:
             cp target/${{ matrix.target }}/release/codex-${{ matrix.target }}.dmg "$dest/codex-${{ matrix.target }}.dmg"
           fi
 
-      - name: Download packaged zsh manifest
-        if: ${{ runner.os != 'macOS' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl -fsSL \
-            "https://github.com/${CODEX_ZSH_REPOSITORY}/releases/download/${CODEX_ZSH_RELEASE_TAG}/codex-zsh" \
-            -o "${RUNNER_TEMP}/codex-zsh"
-          bash "${GITHUB_WORKSPACE}/.github/scripts/verify-zsh-manifest.sh" \
-            "${RUNNER_TEMP}/codex-zsh" "$CODEX_ZSH_MANIFEST_SHA256"
-
       - name: Build Codex package archive
         if: ${{ runner.os != 'macOS' }}
         shell: bash
@@ -523,14 +435,13 @@ jobs:
           voice_args=()
           if [[ "$BUNDLE" == "primary" && "$TARGET" == *-unknown-linux-musl ]]; then
             voice_args+=(--voice-release-dir "${RUNNER_TEMP}/signed-voice/${TARGET}")
-            voice_args+=(--release-version "${RELEASE_TAG#rust-v}")
+            voice_args+=(--release-version "${GITHUB_REF_NAME#rust-v}")
           fi
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" \
             --bundle "$BUNDLE" \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
-            --zsh-manifest "${RUNNER_TEMP}/codex-zsh" \
             "${voice_args[@]}"
 
       - name: Cosign Linux voice package archives
@@ -541,44 +452,14 @@ jobs:
           artifacts-dir: ${{ github.workspace }}/codex-rs/dist/${{ matrix.target }}
           binaries: codex-package-${{ matrix.target }}.tar.gz codex-package-${{ matrix.target }}.tar.zst
 
-      - name: Fetch pinned llama-server for Open Interpreter
-        if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' && runner.os != 'macOS' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "$TARGET"
-      - name: Assemble Open Interpreter package archive
-        if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          llama_args=()
-          if [[ "${{ inputs.include_llama_server }}" == "true" ]]; then
-            llama_args+=(--llama-server-bin "$LLAMA_SERVER_BIN" --llama-server-sha256 "$LLAMA_SERVER_SHA256")
-          fi
-          bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
-            --target "$TARGET" \
-            --bundle open-interpreter \
-            ${llama_args[@]+"${llama_args[@]}"} \
-            --entrypoint-dir "target/${TARGET}/release" \
-            --archive-dir "dist/${TARGET}" \
-            --zsh-manifest "${RUNNER_TEMP}/codex-zsh"
-
-      - name: Attest Linux Open Interpreter package archives
-        if: ${{ matrix.bundle == 'primary' && contains(matrix.target, 'linux') }}
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+      - name: Set up Python release tools
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' && runner.os != 'macOS' }}
+        uses: ./.github/actions/setup-python-release-tools
         with:
-          subject-path: |
-            codex-rs/dist/${{ matrix.target }}/open-interpreter-package-${{ matrix.target }}.tar.gz
-            codex-rs/dist/${{ matrix.target }}/open-interpreter-package-${{ matrix.target }}.tar.zst
+          group: runtime
 
       - name: Build Python runtime wheel
-        if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' && runner.os != 'macOS' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -602,11 +483,6 @@ jobs:
               ;;
           esac
 
-          python3 -m venv "${RUNNER_TEMP}/python-runtime-build-venv"
-          # Do not install into the runner's system Python; macOS runners mark
-          # the Homebrew Python as externally managed under PEP 668.
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m pip install build
-
           # Keep the existing manylinux_2_17 wheel compatible with older glibc.
           # GNU voice libraries belong in the signed release package archives,
           # but their minimum glibc version is not covered by this wheel tag.
@@ -615,8 +491,7 @@ jobs:
             --target "${{ matrix.target }}" \
             --bundle primary \
             --entrypoint-dir "target/${{ matrix.target }}/release" \
-            --archive-dir "$wheel_archives" \
-            --zsh-manifest "${RUNNER_TEMP}/codex-zsh"
+            --archive-dir "$wheel_archives"
           wheel_archive="${wheel_archives}/codex-package-${{ matrix.target }}.tar.gz"
           python3 - "$wheel_archive" <<'PY'
           import sys
@@ -632,14 +507,15 @@ jobs:
             stage-runtime
             "$stage_dir"
             "$wheel_archive"
-            --codex-version "${RELEASE_TAG}"
+            --codex-version "${GITHUB_REF_NAME}"
             --platform-tag "$platform_tag"
           )
           python3 "${stage_runtime_args[@]}"
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m build --wheel --outdir "$wheel_dir" "$stage_dir"
+          uv build --offline --no-build-isolation --no-create-gitignore \
+            --python "${RUNNER_TEMP}/python-runtime-build-venv" --wheel --out-dir "$wheel_dir" "$stage_dir"
 
       - name: Upload Python runtime wheel
-        if: ${{ matrix.bundle == 'primary' && runner.os != 'macOS' }}
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' && runner.os != 'macOS' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: python-runtime-wheel-${{ matrix.target }}
@@ -683,22 +559,38 @@ jobs:
             zstd -T0 -19 --rm "$dest/$base"
           done
 
+      - name: Suffix Bazel artifact filenames
+        if: ${{ matrix.build-system == 'bazel' && runner.os != 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for artifact in "dist/${{ matrix.target }}"/*; do
+            name="${artifact##*/}"
+            stem="${name%%.*}"
+            mv "$artifact" "${artifact%/*}/${stem}-bazel${name#"$stem"}"
+          done
+
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         if: ${{ runner.os != 'macOS' }}
         with:
-          name: ${{ matrix.artifact_name }}
+          name: ${{ matrix.artifact_name }}${{ env.ARTIFACT_SUFFIX }}
           # Upload the per-binary .zst files, .tar.gz equivalents, and any
           # prebuilt archives staged above.
           path: |
             codex-rs/dist/${{ matrix.target }}/*
 
   build-macos-voice:
+    if: github.repository == 'openai/codex'
     needs: tag-check
     name: Build voice runtime - ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    environment:
+      name: bazel
+      deployment: false
     timeout-minutes: 120
     permissions:
       contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -712,14 +604,15 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: "3.12"
-      - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+      - name: Prepare Bazel CI
+        uses: ./.github/actions/prepare-bazel-ci
         with:
-          bazelisk-version: 1.28.1
+          target: ${{ matrix.target }}
+          cache-scope: bazel-release-primary
       - name: Build matching helper and native runtime
         shell: bash
         env:
@@ -730,7 +623,8 @@ jobs:
           # Release tags bump Cargo.toml without rewriting the workspace lockfile.
           # Refresh workspace versions before Bazel reads the Cargo dependency graph.
           (cd codex-rs && cargo update --workspace)
-          bazel build -c opt //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
+          python3 .github/scripts/run_bazel.py build --config=release \
+            --macos_minimum_os=14.0 //codex-rs/voice-host:codex-voice-host //third_party/voice:native_runtime
           runtime="bazel-bin/third_party/voice/native_runtime_${PREFIX}"
           PYTHONPATH=third_party/voice python3 - "$runtime" "$TARGET" <<'PY'
           from pathlib import Path
@@ -751,52 +645,56 @@ jobs:
           if-no-files-found: error
 
   sign-macos-binaries:
-    needs:
-      - tag-check
-      - build
-      - build-macos-voice
-      - resolve_macos_signing_mode
-    if: ${{ needs.resolve_macos_signing_mode.outputs.signing_mode == 'signed' && needs.build-macos-voice.result == 'success' }}
-    name: Sign macOS binaries (signed mode) - ${{ matrix.target }} - ${{ matrix.bundle }}
+    needs: [tag-check, build, build-macos-voice]
+    if: ${{ github.repository == 'openai/codex' && (always() && needs.build.result == 'success' && needs.build-macos-voice.result == 'success') }}
+    name: Sign macOS binaries - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
       name: codesigning
+      deployment: false
     permissions:
       contents: read
       id-token: write
 
+    env:
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
+
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+        bundle: [primary, app-server]
         include:
           - target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
           - target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
           - target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
           - target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
 
       - name: Download unsigned macOS binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact_name }}-unsigned
+          name: ${{ matrix.artifact_name }}-unsigned${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/unsigned-macos
 
       - name: Download unsigned voice runtime
@@ -820,6 +718,10 @@ jobs:
           key-name: ${{ secrets.AKV_CODESIGN_KEY_NAME }}
           key-version: ${{ secrets.AKV_CODESIGN_KEY_VERSION || '' }}
           certificate-sha256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 || '' }}
+          signer-service-enabled: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENABLED || 'false' }}
+          signer-service-endpoint: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENDPOINT }}
+          signer-service-purpose: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_PURPOSE }}
+          signer-service-key-id: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_KEY_ID }}
 
       - name: Sign and notarize macOS binaries
         shell: bash
@@ -882,33 +784,22 @@ jobs:
           set -euo pipefail
 
           signed_root="${GITHUB_WORKSPACE}/signed-resources/${TARGET}"
-          zsh_manifest="${RUNNER_TEMP}/codex-zsh-${TARGET}"
           mkdir -p "$signed_root"
-          curl -fsSL \
-            "https://github.com/${CODEX_ZSH_REPOSITORY}/releases/download/${CODEX_ZSH_RELEASE_TAG}/codex-zsh" \
-            -o "$zsh_manifest"
-          bash "${GITHUB_WORKSPACE}/.github/scripts/verify-zsh-manifest.sh" \
-            "$zsh_manifest" "$CODEX_ZSH_MANIFEST_SHA256"
 
-          PYTHONPATH="${GITHUB_WORKSPACE}/scripts" python3 - "$TARGET" "$signed_root" "$zsh_manifest" <<'PY'
+          PYTHONPATH="${GITHUB_WORKSPACE}/scripts" python3 - "$TARGET" "$signed_root" <<'PY'
           import shutil
           import sys
           from pathlib import Path
 
           from codex_package.ripgrep import fetch_rg
           from codex_package.targets import TARGET_SPECS
-          from codex_package.zsh import resolve_zsh_bin
 
           spec = TARGET_SPECS[sys.argv[1]]
           signed_root = Path(sys.argv[2])
-          zsh_bin = resolve_zsh_bin(spec, Path(sys.argv[3]))
-          if zsh_bin is None:
-              raise RuntimeError(f"Pinned zsh release is missing {spec.target}")
           shutil.copy2(fetch_rg(spec), signed_root / "rg")
-          shutil.copy2(zsh_bin, signed_root / "zsh")
           PY
 
-          for resource in rg zsh; do
+          for resource in rg; do
             binary="${signed_root}/${resource}"
             report_dir="${GITHUB_WORKSPACE}/macos-binary-signing-verification/${TARGET}/${resource}"
             mkdir -p "$report_dir"
@@ -976,14 +867,14 @@ jobs:
         if: ${{ matrix.bundle == 'primary' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: voice-${{ matrix.target }}-signed
+          name: voice-${{ matrix.target }}-signed${{ env.ARTIFACT_SUFFIX }}
           path: signed-voice-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
       - name: Upload signed macOS binaries
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-signed-binaries
+          name: ${{ matrix.artifact_name }}-signed-binaries${{ env.ARTIFACT_SUFFIX }}
           path: signed-macos/${{ matrix.target }}/*
           if-no-files-found: error
 
@@ -991,7 +882,7 @@ jobs:
         if: ${{ matrix.bundle == 'primary' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.target }}-signed-resources
+          name: ${{ matrix.target }}-signed-resources${{ env.ARTIFACT_SUFFIX }}
           path: signed-resources/${{ matrix.target }}/*
           if-no-files-found: error
 
@@ -999,151 +890,15 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-binary-signing-verification
+          name: ${{ matrix.artifact_name }}-binary-signing-verification${{ env.ARTIFACT_SUFFIX }}
           path: macos-binary-signing-verification/${{ matrix.target }}/
           if-no-files-found: warn
 
-  prepare-unsigned-macos:
-    needs:
-      - tag-check
-      - build
-      - resolve_macos_signing_mode
-    if: ${{ needs.resolve_macos_signing_mode.outputs.signing_mode == 'unsigned' }}
-    name: Prepare macOS artifacts (unsigned mode) - ${{ matrix.target }} - ${{ matrix.bundle }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            bundle: primary
-            artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
-          - target: aarch64-apple-darwin
-            bundle: app-server
-            artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
-          - target: x86_64-apple-darwin
-            bundle: primary
-            artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
-          - target: x86_64-apple-darwin
-            bundle: app-server
-            artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
-
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ needs.tag-check.outputs.commit }}
-          persist-credentials: false
-
-      - name: Download unsigned macOS binaries
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: ${{ matrix.artifact_name }}-unsigned
-          path: ${{ runner.temp }}/unsigned-macos
-
-      - name: Prepare unsigned macOS binaries
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          BINARIES: ${{ matrix.binaries }}
-        run: |
-          set -euo pipefail
-
-          input_dir="${RUNNER_TEMP}/unsigned-macos"
-          output_dir="${GITHUB_WORKSPACE}/unsigned-macos/${TARGET}"
-          mkdir -p "$output_dir"
-
-          for binary in ${BINARIES}; do
-            unsigned_path="${input_dir}/${binary}-${TARGET}-unsigned.zst"
-            output_path="${output_dir}/${binary}"
-            if [[ ! -f "$unsigned_path" ]]; then
-              echo "Unsigned binary $unsigned_path not found"
-              exit 1
-            fi
-
-            zstd -d --stdout "$unsigned_path" >"$output_path"
-            chmod 0755 "$output_path"
-          done
-
-      - name: Upload unsigned macOS binaries
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: ${{ matrix.artifact_name }}-unsigned-binaries
-          path: unsigned-macos/${{ matrix.target }}/*
-          if-no-files-found: error
-
-      - name: Fetch pinned unsigned macOS helpers
-        if: ${{ matrix.bundle == 'primary' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-
-          resources_root="${GITHUB_WORKSPACE}/unsigned-resources/${TARGET}"
-          zsh_manifest="${RUNNER_TEMP}/codex-zsh-${TARGET}"
-          mkdir -p "$resources_root"
-          curl -fsSL \
-            "https://github.com/${CODEX_ZSH_REPOSITORY}/releases/download/${CODEX_ZSH_RELEASE_TAG}/codex-zsh" \
-            -o "$zsh_manifest"
-          bash "${GITHUB_WORKSPACE}/.github/scripts/verify-zsh-manifest.sh" \
-            "$zsh_manifest" "$CODEX_ZSH_MANIFEST_SHA256"
-
-          PYTHONPATH="${GITHUB_WORKSPACE}/scripts" python3 - "$TARGET" "$resources_root" "$zsh_manifest" <<'PY'
-          import shutil
-          import sys
-          from pathlib import Path
-
-          from codex_package.ripgrep import fetch_rg
-          from codex_package.targets import TARGET_SPECS
-          from codex_package.zsh import resolve_zsh_bin
-
-          spec = TARGET_SPECS[sys.argv[1]]
-          resources_root = Path(sys.argv[2])
-          zsh_bin = resolve_zsh_bin(spec, Path(sys.argv[3]))
-          if zsh_bin is None:
-              raise RuntimeError(f"Pinned zsh release is missing {spec.target}")
-          shutil.copy2(fetch_rg(spec), resources_root / "rg")
-          shutil.copy2(zsh_bin, resources_root / "zsh")
-          PY
-
-          chmod 0755 "$resources_root/rg" "$resources_root/zsh"
-
-      - name: Upload unsigned macOS helpers
-        if: ${{ matrix.bundle == 'primary' }}
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: ${{ matrix.target }}-unsigned-resources
-          path: unsigned-resources/${{ matrix.target }}/*
-          if-no-files-found: error
-
   package-macos:
-    needs:
-      - tag-check
-      - build
-      - build-macos-voice
-      - resolve_macos_signing_mode
-      - sign-macos-binaries
-      - prepare-unsigned-macos
-    if: >-
-      ${{
-        always() &&
-        needs.build.result == 'success' &&
-        needs.build-macos-voice.result == 'success' &&
-        (
-          (needs.resolve_macos_signing_mode.outputs.signing_mode == 'signed' && needs.sign-macos-binaries.result == 'success') ||
-          (needs.resolve_macos_signing_mode.outputs.signing_mode == 'unsigned' && needs.prepare-unsigned-macos.result == 'success')
-        )
-      }}
-    name: Package macOS artifacts (${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}) - ${{ matrix.target }} - ${{ matrix.bundle }}
-    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'macos-15-intel' }}
+    if: github.repository == 'openai/codex'
+    needs: [tag-check, sign-macos-binaries]
+    name: Package macOS artifacts - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
+    runs-on: macos-15-xlarge
     timeout-minutes: 45
     permissions:
       contents: read
@@ -1151,79 +906,73 @@ jobs:
       run:
         working-directory: codex-rs
 
+    env:
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
+
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+        bundle: [primary, app-server]
         include:
           - target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
           - target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
 
-      - name: Download mode-selected macOS binaries
+      - name: Download signed macOS binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact_name }}-${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}-binaries
+          name: ${{ matrix.artifact_name }}-signed-binaries${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/target/${{ matrix.target }}/release
 
-      - name: Download mode-selected macOS helpers
+      - name: Download signed macOS helpers
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.target }}-${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}-resources
-          path: codex-rs/macos-resources/${{ matrix.target }}
+          name: ${{ matrix.target }}-signed-resources${{ env.ARTIFACT_SUFFIX }}
+          path: codex-rs/signed-resources/${{ matrix.target }}
 
-      - name: Download mode-selected voice runtime
+      - name: Download signed voice runtime
         if: ${{ matrix.bundle == 'primary' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: voice-${{ matrix.target }}-${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}
-          path: ${{ runner.temp }}/release-voice
+          name: voice-${{ matrix.target }}-signed${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/signed-voice
 
-      - name: Prepare and verify mode-selected voice runtime
+      - name: Verify signed voice runtime
         if: ${{ matrix.bundle == 'primary' }}
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          MACOS_SIGNING_MODE: ${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}
         run: |
           set -euo pipefail
-          root="${RUNNER_TEMP}/release-voice/${TARGET}"
+          root="${RUNNER_TEMP}/signed-voice/${TARGET}"
           mkdir -p "$root"
-          if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-            archive="signed-voice-${TARGET}.tar.gz"
-          else
-            archive="voice-unsigned-${TARGET}.tar.gz"
-          fi
-          tar -xzf "${RUNNER_TEMP}/release-voice/${archive}" -C "$root"
-          if [[ "$MACOS_SIGNING_MODE" == "unsigned" ]]; then
-            mv "$root/runtime" "$root/development-runtime"
-            python3 "${GITHUB_WORKSPACE}/third_party/voice/release_runtime.py" stage \
-              --target "$TARGET" --source "$root/development-runtime" --output "$root/runtime"
-            python3 "${GITHUB_WORKSPACE}/third_party/voice/release_runtime.py" seal \
-              --target "$TARGET" --output "$root/runtime"
-          fi
+          tar -xzf "${RUNNER_TEMP}/signed-voice/signed-voice-${TARGET}.tar.gz" -C "$root"
           case "$TARGET" in
             aarch64-apple-darwin) arch=arm64 ;;
             x86_64-apple-darwin) arch=x86_64 ;;
@@ -1237,54 +986,25 @@ jobs:
           PY
           while IFS= read -r -d '' binary; do
             lipo "$binary" -verify_arch "$arch"
-            if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-              codesign --verify --strict --verbose=2 "$binary"
-            fi
+            codesign --verify --strict --verbose=2 "$binary"
           done < <(find "$root/runtime" -name '*.dylib' -type f -print0)
           lipo "$root/codex-voice-host" -verify_arch "$arch"
-          if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-            codesign --verify --strict --verbose=2 "$root/codex-voice-host"
-          fi
+          codesign --verify --strict --verbose=2 "$root/codex-voice-host"
 
-      - name: Verify mode-selected macOS binaries and helpers
+      - name: Verify signed macOS binaries
         shell: bash
-        env:
-          MACOS_SIGNING_MODE: ${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}
         run: |
           set -euo pipefail
-          case "${{ matrix.target }}" in
-            aarch64-apple-darwin) expected_arch="arm64" ;;
-            x86_64-apple-darwin) expected_arch="x86_64" ;;
-            *)
-              echo "Unexpected macOS target: ${{ matrix.target }}"
-              exit 1
-              ;;
-          esac
-
           for binary in ${{ matrix.binaries }}; do
             binary_path="target/${{ matrix.target }}/release/${binary}"
-            if [[ ! -f "$binary_path" ]]; then
-              echo "macOS binary $binary_path not found"
-              exit 1
-            fi
             chmod 0755 "$binary_path"
-            lipo "$binary_path" -verify_arch "$expected_arch"
-            if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-              codesign --verify --strict --verbose=2 "$binary_path"
-            fi
+            codesign --verify --strict --verbose=2 "$binary_path"
           done
 
-          for resource in rg zsh; do
-            resource_path="macos-resources/${{ matrix.target }}/${resource}"
-            if [[ ! -f "$resource_path" ]]; then
-              echo "macOS helper $resource_path not found"
-              exit 1
-            fi
+          for resource in rg; do
+            resource_path="signed-resources/${{ matrix.target }}/${resource}"
             chmod 0755 "$resource_path"
-            lipo "$resource_path" -verify_arch "$expected_arch"
-            if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-              codesign --verify --strict --verbose=2 "$resource_path"
-            fi
+            codesign --verify --strict --verbose=2 "$resource_path"
           done
 
       - name: Stage macOS artifacts
@@ -1295,9 +1015,9 @@ jobs:
           mkdir -p "$dest"
 
           for binary in ${{ matrix.binaries }}; do
-            # Both variants package the host, but only the primary bundle publishes
+            # Both variants package the host and executor; only the primary publishes
             # standalone binary archives to avoid duplicate release asset names.
-            if [[ "${{ matrix.bundle }}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            if [[ "${{ matrix.bundle }}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
             cp "target/${{ matrix.target }}/release/${binary}" "$dest/${binary}-${{ matrix.target }}"
@@ -1312,16 +1032,15 @@ jobs:
           set -euo pipefail
           voice_args=()
           if [[ "$BUNDLE" == "primary" ]]; then
-            voice_args+=(--voice-release-dir "${RUNNER_TEMP}/release-voice/${TARGET}")
-            voice_args+=(--release-version "${RELEASE_TAG#rust-v}")
+            voice_args+=(--voice-release-dir "${RUNNER_TEMP}/signed-voice/${TARGET}")
+            voice_args+=(--release-version "${GITHUB_REF_NAME#rust-v}")
           fi
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" \
             --bundle "$BUNDLE" \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
-            --rg-bin "macos-resources/${TARGET}/rg" \
-            --zsh-bin "macos-resources/${TARGET}/zsh" \
+            --rg-bin "signed-resources/${TARGET}/rg" \
             ${voice_args[@]+"${voice_args[@]}"}
 
       - name: Build unsigned macOS DMG
@@ -1369,47 +1088,23 @@ jobs:
             echo "DMG $dmg_path not found after build"
             exit 1
           fi
-          dest="dist/${target}"
-          cp "$dmg_path" "$dest/"
 
       - name: Upload unsigned macOS DMG
         if: ${{ matrix.build_dmg == 'true' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-unsigned-dmg
+          name: ${{ matrix.artifact_name }}-unsigned-dmg${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/target/${{ matrix.target }}/release/codex-${{ matrix.target }}.dmg
           if-no-files-found: error
 
-      - name: Fetch pinned llama-server for Open Interpreter
-        if: ${{ inputs.include_llama_server == true && matrix.bundle == 'primary' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          python3 "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" fetch "$TARGET"
-      - name: Assemble Open Interpreter package archive
-        if: ${{ matrix.bundle == 'primary' }}
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          llama_args=()
-          if [[ "${{ inputs.include_llama_server }}" == "true" ]]; then
-            llama_args+=(--llama-server-bin "$LLAMA_SERVER_BIN" --llama-server-sha256 "$LLAMA_SERVER_SHA256")
-          fi
-          bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
-            --target "$TARGET" \
-            --bundle open-interpreter \
-            ${llama_args[@]+"${llama_args[@]}"} \
-            --entrypoint-dir "target/${TARGET}/release" \
-            --archive-dir "dist/${TARGET}" \
-            --rg-bin "macos-resources/${TARGET}/rg" \
-            --zsh-bin "macos-resources/${TARGET}/zsh"
+      - name: Set up Python release tools
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' }}
+        uses: ./.github/actions/setup-python-release-tools
+        with:
+          group: runtime
+
       - name: Build Python runtime wheel
-        if: ${{ matrix.bundle == 'primary' }}
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1427,9 +1122,6 @@ jobs:
               ;;
           esac
 
-          python3 -m venv "${RUNNER_TEMP}/python-runtime-build-venv"
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m pip install build
-
           # The wheel keeps its macOS 10.9/11 tags. The native voice build
           # currently targets macOS 14, so keep it in the release archives and
           # DMG but leave this older-OS-compatible wheel unchanged.
@@ -1439,8 +1131,7 @@ jobs:
             --bundle primary \
             --entrypoint-dir "target/${{ matrix.target }}/release" \
             --archive-dir "$wheel_archives" \
-            --rg-bin "macos-resources/${{ matrix.target }}/rg" \
-            --zsh-bin "macos-resources/${{ matrix.target }}/zsh"
+            --rg-bin "signed-resources/${{ matrix.target }}/rg"
           wheel_archive="${wheel_archives}/codex-package-${{ matrix.target }}.tar.gz"
           python3 - "$wheel_archive" <<'PY'
           import sys
@@ -1456,12 +1147,13 @@ jobs:
             stage-runtime \
             "$stage_dir" \
             "$wheel_archive" \
-            --codex-version "${RELEASE_TAG}" \
+            --codex-version "${GITHUB_REF_NAME}" \
             --platform-tag "$platform_tag"
-          "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m build --wheel --outdir "$wheel_dir" "$stage_dir"
+          uv build --offline --no-build-isolation --no-create-gitignore \
+            --python "${RUNNER_TEMP}/python-runtime-build-venv" --wheel --out-dir "$wheel_dir" "$stage_dir"
 
       - name: Upload Python runtime wheel
-        if: ${{ matrix.bundle == 'primary' }}
+        if: ${{ matrix.build-system == 'cargo' && matrix.bundle == 'primary' }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: python-runtime-wheel-${{ matrix.target }}
@@ -1486,28 +1178,33 @@ jobs:
       - name: Upload packaged macOS artifacts
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-packaged
+          name: ${{ matrix.artifact_name }}-packaged${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/dist/${{ matrix.target }}/*
           if-no-files-found: error
 
   sign-macos-dmg:
-    needs:
-      - tag-check
-      - package-macos
-      - resolve_macos_signing_mode
-    if: ${{ needs.resolve_macos_signing_mode.outputs.signing_mode == 'signed' }}
-    name: Sign macOS DMG (signed mode) - ${{ matrix.target }}
+    if: github.repository == 'openai/codex'
+    needs: [tag-check, package-macos]
+    name: Sign macOS DMG - ${{ matrix.target }} - ${{ matrix.build-system }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
       name: codesigning
+      deployment: false
     permissions:
       contents: read
       id-token: write
 
+    env:
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
+
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
         include:
           - target: aarch64-apple-darwin
             artifact_name: aarch64-apple-darwin
@@ -1517,13 +1214,12 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
 
       - name: Download unsigned macOS DMG
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact_name }}-unsigned-dmg
+          name: ${{ matrix.artifact_name }}-unsigned-dmg${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/unsigned-dmg
 
       - name: Set up AKV PKCS11 macOS signing
@@ -1540,6 +1236,10 @@ jobs:
           key-name: ${{ secrets.AKV_CODESIGN_KEY_NAME }}
           key-version: ${{ secrets.AKV_CODESIGN_KEY_VERSION || '' }}
           certificate-sha256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 || '' }}
+          signer-service-enabled: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENABLED || 'false' }}
+          signer-service-endpoint: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENDPOINT }}
+          signer-service-purpose: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_PURPOSE }}
+          signer-service-key-id: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_KEY_ID }}
 
       - name: Sign, notarize, and staple macOS DMG
         shell: bash
@@ -1577,7 +1277,7 @@ jobs:
       - name: Upload signed macOS DMG
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-signed-dmg
+          name: ${{ matrix.artifact_name }}-signed-dmg${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/unsigned-dmg/codex-${{ matrix.target }}.dmg
           if-no-files-found: error
 
@@ -1585,27 +1285,18 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}-dmg-signing-verification
+          name: ${{ matrix.artifact_name }}-dmg-signing-verification${{ env.ARTIFACT_SUFFIX }}
           path: macos-dmg-signing-verification/${{ matrix.target }}/
           if-no-files-found: warn
 
   finalize-macos:
+    if: github.repository == 'openai/codex'
     needs:
       - tag-check
       - package-macos
       - sign-macos-dmg
-      - resolve_macos_signing_mode
-    if: >-
-      ${{
-        always() &&
-        needs.package-macos.result == 'success' &&
-        (
-          (needs.resolve_macos_signing_mode.outputs.signing_mode == 'signed' && needs['sign-macos-dmg'].result == 'success') ||
-          (needs.resolve_macos_signing_mode.outputs.signing_mode == 'unsigned' && needs['sign-macos-dmg'].result == 'skipped')
-        )
-      }}
-    name: Verify macOS artifacts (${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}) - ${{ matrix.target }} - ${{ matrix.bundle }}
-    runs-on: ${{ matrix.target == 'aarch64-apple-darwin' && 'macos-15' || 'macos-15-intel' }}
+    name: Verify macOS artifacts - ${{ matrix.target }} - ${{ matrix.bundle }} - ${{ matrix.build-system }}
+    runs-on: macos-15-xlarge
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1613,60 +1304,65 @@ jobs:
       run:
         working-directory: codex-rs
 
+    env:
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
+
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(needs.tag-check.outputs.build-systems) }}
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+        bundle: [primary, app-server]
         include:
           - target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             verify_dmg: "true"
           - target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             verify_dmg: "false"
           - target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             verify_dmg: "true"
           - target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             verify_dmg: "false"
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
 
       - name: Download packaged macOS artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact_name }}-packaged
+          name: ${{ matrix.artifact_name }}-packaged${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/dist/${{ matrix.target }}
 
-      - name: Download mode-selected macOS binaries
+      - name: Download signed macOS binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact_name }}-${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}-binaries
-          path: ${{ runner.temp }}/macos-binaries
+          name: ${{ matrix.artifact_name }}-signed-binaries${{ env.ARTIFACT_SUFFIX }}
+          path: ${{ runner.temp }}/signed-binaries
 
       - name: Download signed macOS DMG
-        if: ${{ matrix.verify_dmg == 'true' && needs.resolve_macos_signing_mode.outputs.signing_mode == 'signed' }}
+        if: ${{ matrix.verify_dmg == 'true' }}
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.artifact_name }}-signed-dmg
+          name: ${{ matrix.artifact_name }}-signed-dmg${{ env.ARTIFACT_SUFFIX }}
           path: ${{ runner.temp }}/signed-dmg
 
-      - name: Verify mode-selected macOS artifacts
+      - name: Verify signed macOS artifacts
         shell: bash
-        env:
-          MACOS_SIGNING_MODE: ${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}
         run: |
           set -euo pipefail
 
@@ -1681,22 +1377,13 @@ jobs:
               ;;
           esac
 
-          verify_macos_binary() {
+          verify_signed_binary() {
             local path="$1"
             local binary="$2"
             local actual_entitlements expected_entitlements normalized_actual normalized_expected
 
-            if [[ ! -f "$path" ]]; then
-              echo "macOS binary $path not found"
-              exit 1
-            fi
             chmod 0755 "$path"
             lipo "$path" -verify_arch "$expected_arch"
-
-            if [[ "$MACOS_SIGNING_MODE" != "signed" ]]; then
-              return 0
-            fi
-
             codesign --verify --strict --verbose=2 "$path"
 
             expected_entitlements="${GITHUB_WORKSPACE}/.github/scripts/macos-signing/${binary}.entitlements.plist"
@@ -1708,6 +1395,15 @@ jobs:
             normalized_actual="$(mktemp)"
             normalized_expected="$(mktemp)"
             codesign -d --entitlements :- "$path" >"$actual_entitlements"
+            # An omitted entitlement blob is valid only when the expected plist is empty.
+            python3 - "$expected_entitlements" "$actual_entitlements" <<'PY'
+          import plistlib
+          import sys
+          from pathlib import Path
+          expected, actual = map(Path, sys.argv[1:])
+          if not actual.stat().st_size and plistlib.loads(expected.read_bytes()) == {}:
+              actual.write_bytes(expected.read_bytes())
+          PY
             plutil -convert xml1 -o "$normalized_actual" "$actual_entitlements"
             plutil -convert xml1 -o "$normalized_expected" "$expected_entitlements"
             diff -u "$normalized_expected" "$normalized_actual"
@@ -1715,12 +1411,12 @@ jobs:
           }
 
           for binary in ${{ matrix.binaries }}; do
-            binary_path="${RUNNER_TEMP}/macos-binaries/${binary}"
-            verify_macos_binary "$binary_path" "$binary"
+            binary_path="${RUNNER_TEMP}/signed-binaries/${binary}"
+            verify_signed_binary "$binary_path" "$binary"
 
-            # The app-server package contains the host, but its standalone archives
+            # The app-server package contains both helpers, but their standalone archives
             # are omitted above to avoid duplicate release asset names.
-            if [[ "${{ matrix.bundle }}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            if [[ "${{ matrix.bundle }}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
 
@@ -1728,11 +1424,11 @@ jobs:
             rm -rf "$direct_archive_dir"
             mkdir -p "$direct_archive_dir"
             tar -xzf "${packaged_dir}/${binary}-${target}.tar.gz" -C "$direct_archive_dir"
-            verify_macos_binary "${direct_archive_dir}/${binary}-${target}" "$binary"
+            verify_signed_binary "${direct_archive_dir}/${binary}-${target}" "$binary"
 
             direct_zstd_path="${RUNNER_TEMP}/${binary}-${target}-from-zstd"
             zstd -d --stdout "${packaged_dir}/${binary}-${target}.zst" >"$direct_zstd_path"
-            verify_macos_binary "$direct_zstd_path" "$binary"
+            verify_signed_binary "$direct_zstd_path" "$binary"
           done
 
           case "${{ matrix.bundle }}" in
@@ -1754,41 +1450,24 @@ jobs:
           rm -rf "$package_dir"
           mkdir -p "$package_dir"
           tar -xzf "${packaged_dir}/${package_stem}-${target}.tar.gz" -C "$package_dir"
-          verify_macos_binary "${package_dir}/bin/${package_entrypoint}" "$package_entrypoint"
-          verify_macos_binary "${package_dir}/bin/codex-code-mode-host" "codex-code-mode-host"
-
-          if [[ "${{ matrix.bundle }}" == "primary" ]]; then
-            oi_package_dir="${RUNNER_TEMP}/open-interpreter-package-${target}"
-            rm -rf "$oi_package_dir"
-            mkdir -p "$oi_package_dir"
-            tar -xzf "${packaged_dir}/open-interpreter-package-${target}.tar.gz" -C "$oi_package_dir"
-            # The Open Interpreter package renames the Codex entrypoint to
-            # interpreter while retaining the same binary bytes.
-            verify_macos_binary "${oi_package_dir}/bin/interpreter" "codex"
-            verify_macos_binary "${oi_package_dir}/bin/codex-code-mode-host" "codex-code-mode-host"
-          fi
+          verify_signed_binary "${package_dir}/bin/${package_entrypoint}" "$package_entrypoint"
+          verify_signed_binary "${package_dir}/bin/codex-code-mode-host" "codex-code-mode-host"
+          verify_signed_binary "${package_dir}/bin/codex-exec-server" "codex-exec-server"
 
           for resource in \
-            "${package_dir}/codex-path/rg" \
-            "${package_dir}/codex-resources/zsh/bin/zsh"
+            "${package_dir}/codex-path/rg"
           do
-            if [[ ! -f "$resource" ]]; then
-              echo "Bundled helper $resource not found"
-              exit 1
-            fi
             chmod 0755 "$resource"
             lipo "$resource" -verify_arch "$expected_arch"
-            if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-              codesign --verify --strict --verbose=2 "$resource"
-              entitlements="$(mktemp)"
-              codesign -d --entitlements :- "$resource" >"$entitlements"
-              if [[ -s "$entitlements" ]]; then
-                echo "Bundled helper $resource must not have code-signing entitlements." >&2
-                plutil -p "$entitlements" >&2
-                exit 1
-              fi
-              rm -f "$entitlements"
+            codesign --verify --strict --verbose=2 "$resource"
+            entitlements="$(mktemp)"
+            codesign -d --entitlements :- "$resource" >"$entitlements"
+            if [[ -s "$entitlements" ]]; then
+              echo "Bundled helper $resource must not have code-signing entitlements." >&2
+              plutil -p "$entitlements" >&2
+              exit 1
             fi
+            rm -f "$entitlements"
           done
 
           if [[ "${{ matrix.bundle }}" == "primary" ]]; then
@@ -1813,37 +1492,25 @@ jobs:
             [[ "$("$helper" --build-commit)" == "$VOICE_BUILD_COMMIT" ]]
             while IFS= read -r -d '' library; do
               lipo "$library" -verify_arch "$expected_arch"
-              if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-                codesign --verify --strict --verbose=2 "$library"
-              fi
+              codesign --verify --strict --verbose=2 "$library"
             done < <(find "$voice" -name '*.dylib' -type f -print0)
-            if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-              verify_signed_binary "$helper" "codex-voice-host"
-            else
-              lipo "$helper" -verify_arch "$expected_arch"
-            fi
+            verify_signed_binary "$helper" "codex-voice-host"
           fi
 
           if [[ "${{ matrix.verify_dmg }}" != "true" ]]; then
             exit 0
           fi
 
-          if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-            dmg_path="${RUNNER_TEMP}/signed-dmg/codex-${target}.dmg"
-          else
-            dmg_path="${packaged_dir}/codex-${target}.dmg"
-          fi
+          dmg_path="${RUNNER_TEMP}/signed-dmg/codex-${target}.dmg"
           mount_dir="${RUNNER_TEMP}/codex-dmg-mount-${target}"
           if [[ ! -f "$dmg_path" ]]; then
-            echo "Mode-selected DMG $dmg_path not found"
+            echo "Signed DMG $dmg_path not found"
             exit 1
           fi
 
           hdiutil verify "$dmg_path"
-          if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-            codesign --verify --strict --verbose=2 "$dmg_path"
-            xcrun stapler validate "$dmg_path"
-          fi
+          codesign --verify --strict --verbose=2 "$dmg_path"
+          xcrun stapler validate "$dmg_path"
 
           rm -rf "$mount_dir"
           mkdir -p "$mount_dir"
@@ -1854,7 +1521,7 @@ jobs:
           trap cleanup_mount EXIT
 
           for binary in ${{ matrix.binaries }}; do
-            verify_macos_binary "${mount_dir}/${binary}" "$binary"
+            verify_signed_binary "${mount_dir}/${binary}" "$binary"
           done
 
           if [[ "${{ matrix.bundle }}" == "primary" ]]; then
@@ -1868,78 +1535,206 @@ jobs:
 
           cleanup_mount
           trap - EXIT
-          if [[ "$MACOS_SIGNING_MODE" == "signed" ]]; then
-            cp "$dmg_path" "dist/${target}/codex-${target}.dmg"
-          fi
+          cp "$dmg_path" "dist/${target}/codex-${target}.dmg"
+
+      - name: Suffix Bazel artifact filenames
+        if: ${{ matrix.build-system == 'bazel' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for artifact in "dist/${{ matrix.target }}"/*; do
+            name="${artifact##*/}"
+            stem="${name%%.*}"
+            mv "$artifact" "${artifact%/*}/${stem}-bazel${name#"$stem"}"
+          done
 
       - name: Upload verified macOS artifacts
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: ${{ matrix.artifact_name }}
+          name: ${{ matrix.artifact_name }}${{ env.ARTIFACT_SUFFIX }}
           path: codex-rs/dist/${{ matrix.target }}/*
           if-no-files-found: error
 
   # Keep provisioned packages separate from the legacy CLI/npm/installer layout.
   # Desktop consumes the versioned codex-provisioned manifest from this release.
   provisioned-macos-candidate:
-    needs: finalize-macos
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
+    needs: [tag-check, finalize-macos]
+    if: ${{ github.repository == 'openai/codex' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true') }}
     permissions:
       contents: read
       id-token: write
     uses: ./.github/workflows/rust-release-provisioned-macos.yml
+    with:
+      build-systems: ${{ needs.tag-check.outputs.build-systems }}
     secrets: inherit
 
   build-windows:
-    needs:
-      - tag-check
-      - resolve_windows_signing_mode
-    uses: ./.github/workflows/rust-release-windows.yml
-    with:
-      signing_mode: ${{ needs.resolve_windows_signing_mode.outputs.signing_mode }}
-      source_commit: ${{ needs.tag-check.outputs.commit }}
-      release_tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      include_llama_server: ${{ inputs.include_llama_server == true }}
+    if: github.repository == 'openai/codex'
     permissions:
       contents: read
       id-token: write
+    needs: tag-check
+    uses: ./.github/workflows/rust-release-windows.yml
+    with:
+      build-systems: ${{ needs.tag-check.outputs.build-systems }}
     secrets: inherit
 
-  release:
+  argument-comment-lint-release-assets:
+    if: github.repository == 'openai/codex'
+    name: argument-comment-lint release assets
+    needs: tag-check
+    uses: ./.github/workflows/rust-release-argument-comment-lint.yml
+    with:
+      publish: true
+
+  stage-npm-packages:
+    if: github.repository == 'openai/codex'
+    name: stage npm packages
     needs:
-      - tag-check
       - build
       - finalize-macos
       - build-windows
-    if: >-
-      ${{
-        always() &&
-        needs.tag-check.result == 'success' &&
-        needs.build.result == 'success' &&
-        needs.finalize-macos.result == 'success' &&
-        needs.build-windows.result == 'success'
-      }}
-    name: release
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
-      artifact-metadata: write
-    outputs:
-      version: ${{ steps.release_name.outputs.name }}
-      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-      make_latest: ${{ steps.release_name.outputs.make_latest }}
-      prerelease: ${{ steps.release_name.outputs.prerelease }}
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ needs.tag-check.outputs.commit }}
           persist-credentials: false
 
-      - name: Prepare reviewed release notes
+      - name: Download target artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: dist
+          pattern: "{aarch64,x86_64}-{apple-darwin{,-app-server},unknown-linux-musl{,-app-server},pc-windows-msvc}"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a8198c4bff370c8506180b035930dea56dbd5288 # v5
+        with:
+          run_install: false
+
+      - name: Setup Node.js for npm packaging
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage npm packages
+        run: |
+          release_version="${GITHUB_REF_NAME#rust-v}"
+          ./scripts/stage_npm_packages.py \
+            --release-version "$release_version" \
+            --artifacts-dir "${GITHUB_WORKSPACE}/dist" \
+            --package codex \
+            --package codex-responses-api-proxy \
+            --package codex-sdk
+
+      - name: Compress npm tarballs with libdeflate
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/npm/*.tgz)
+          if (( ${#tarballs[@]} == 0 )); then
+            echo "::error::No npm tarballs found in dist/npm"
+            exit 1
+          fi
+
+          package="$RUNNER_TEMP/libdeflate-tools_1.19-1build1_amd64.deb"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://archive.ubuntu.com/ubuntu/pool/universe/libd/libdeflate/libdeflate-tools_1.19-1build1_amd64.deb \
+            --output "$package"
+          echo "437b0eb96745d394a7ec13d41f58b8eb80f815b460cc9239dd48ac1327363638  $package" | sha256sum --check
+          dpkg-deb --extract "$package" "$RUNNER_TEMP/libdeflate"
+
+          recompress() (
+            tarball="$1"
+            scratch="$(mktemp -d)"
+            trap 'rm -rf "$scratch"' EXIT
+            candidate="$scratch/candidate.tgz"
+
+            # npm pack always emits gzip. Preserve its exact tar stream.
+            gzip -dc "$tarball" | tee "$scratch/package.tar" |
+              "$RUNNER_TEMP/libdeflate/usr/bin/libdeflate-gzip" -12 -c > "$candidate"
+            gzip -dc "$candidate" | cmp "$scratch/package.tar" -
+
+            original_size="$(stat -c %s "$tarball")"
+            candidate_size="$(stat -c %s "$candidate")"
+            size="$original_size"
+            if (( candidate_size < size )); then
+              mv "$candidate" "$tarball"
+              size="$candidate_size"
+            fi
+            echo "${tarball##*/}: $original_size -> $size bytes"
+          )
+          export -f recompress
+
+          # Lead with the largest tarballs and share the runner's available CPUs.
+          # shellcheck disable=SC2016 # The worker shell expands $1.
+          stat --printf='%s\t%n\0' -- "${tarballs[@]}" | sort -znr | cut -zf2- |
+            xargs -0 -n 1 -P "$(nproc)" bash -eo pipefail -c 'recompress "$1"' _
+
+      - name: Upload npm packages
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: npm-packages
+          path: dist/npm/*.tgz
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    # Each job checks its channel under this lock; out-of-order builds cannot
+    # roll back GitHub, npm, R2, or the canary branch.
+    concurrency: &release-publication
+      group: rust-release
+      queue: max
+      cancel-in-progress: false
+    needs:
+      - tag-check
+      - build
+      - finalize-macos
+      - build-windows
+      - argument-comment-lint-release-assets
+      - stage-npm-packages
+      - provisioned-macos-candidate
+    if: >-
+      ${{
+        github.repository == 'openai/codex' && (
+        always() &&
+        needs.tag-check.result == 'success' &&
+        needs.build.result == 'success' &&
+        needs.finalize-macos.result == 'success' &&
+        needs.build-windows.result == 'success' &&
+        needs.argument-comment-lint-release-assets.result == 'success' &&
+        needs.stage-npm-packages.result == 'success' &&
+        (needs.provisioned-macos-candidate.result == 'success' ||
+          (vars.CODEX_PROVISIONED_MACOS_CANDIDATE != 'true' &&
+            needs.provisioned-macos-candidate.result == 'skipped'))
+        )
+      }}
+    name: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.release_name.outputs.name }}
+      tag: ${{ github.ref_name }}
+      make_latest: ${{ steps.release_name.outputs.make_latest }}
+      prerelease: ${{ steps.release_name.outputs.prerelease }}
+      should_publish_npm: ${{ steps.npm_publish_settings.outputs.should_publish }}
+      npm_tag: ${{ steps.npm_publish_settings.outputs.npm_tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Generate release notes from tag commit message
         id: release_notes
         shell: bash
         run: |
@@ -1947,19 +1742,15 @@ jobs:
 
           # On tag pushes, GITHUB_SHA may be a tag object for annotated tags;
           # peel it to the underlying commit.
-          commit="$(git rev-parse HEAD)"
+          commit="$(git rev-parse "${GITHUB_SHA}^{commit}")"
           notes_path="${RUNNER_TEMP}/release-notes.md"
 
-          version="${RELEASE_TAG#rust-v}"
-          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            .github/scripts/copy-release-notes.sh \
-              ".github/release-notes/${version}.md" "$notes_path"
-          else
-            git log -1 --format=%B "${commit}" > "${notes_path}"
-          fi
-          # Ensure trailing newline so GitHub's markdown renderer doesn't
-          # occasionally run the last line into subsequent content.
-          echo >> "${notes_path}"
+          # Use the commit message for the commit the tag points at (not the
+          # annotated tag message).
+          # Preserve the previous publisher's 124,999-character cap, reserving
+          # the last character for a trailing newline for GitHub's renderer.
+          git log -1 --format=%B "${commit}" |
+            python3 -c 'import sys; print(sys.stdin.read()[:124998])' > "${notes_path}"
 
           echo "path=${notes_path}" >> "${GITHUB_OUTPUT}"
 
@@ -1967,51 +1758,30 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist
-          pattern: "{aarch64,x86_64}-{apple-darwin{,-app-server},unknown-linux-musl{,-app-server},pc-windows-msvc}"
+          pattern: "{{aarch64,x86_64}-{apple-darwin{,-app-server},unknown-linux-musl{,-app-server},pc-windows-msvc}{,-bazel},*-symbols{,-bazel},argument-comment-lint-*,python-runtime-wheel-*,npm-packages}"
 
-      - name: Download supplemental release artifacts
+      - name: Download verified provisioned macOS packages
+        if: vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist
-          pattern: "{*-symbols,python-runtime-wheel-*}"
+          pattern: "provisioned-macos-verified-candidate-*"
+
+      - name: Remove per-architecture checksum filenames before release upload
+        if: vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
+        run: rm dist/provisioned-macos-verified-candidate-*/SHA256SUMS
 
       - name: List
         run: ls -R dist/
 
-      - name: Validate Open Interpreter release assets
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          targets=(
-            aarch64-apple-darwin
-            aarch64-pc-windows-msvc
-            aarch64-unknown-linux-musl
-            x86_64-apple-darwin
-            x86_64-pc-windows-msvc
-            x86_64-unknown-linux-musl
-          )
-          for target in "${targets[@]}"; do
-            for suffix in tar.gz tar.zst; do
-              mapfile -t matches < <(
-                find dist -type f -name "open-interpreter-package-${target}.${suffix}" -print
-              )
-              if [[ "${#matches[@]}" -ne 1 ]]; then
-                echo "Expected exactly one Open Interpreter ${target}.${suffix} asset, found ${#matches[@]}"
-                printf '%s\n' "${matches[@]}"
-                exit 1
-              fi
-            done
-          done
-
-      - name: Add Codex and Open Interpreter package checksum manifest
+      - name: Add Codex package checksum manifest
         run: |
           set -euo pipefail
 
           manifest="dist/codex-package_SHA256SUMS"
           tmp_manifest="$(mktemp)"
           find dist -type f \
-            \( -name 'codex-package-*.tar.gz' -o -name 'codex-app-server-package-*.tar.gz' -o -name 'open-interpreter-package-*.tar.gz' \) \
+            \( -name 'codex-package-*.tar.gz' -o -name 'codex-app-server-package-*.tar.gz' -o -name 'codex-provisioned-package-*.tar.gz' \) \
             -print |
             sort |
             while IFS= read -r archive; do
@@ -2020,50 +1790,12 @@ jobs:
             done > "$tmp_manifest"
 
           if [[ ! -s "$tmp_manifest" ]]; then
-            echo "No release package archives found for checksum manifest"
+            echo "No Codex package archives found for checksum manifest"
             exit 1
           fi
 
           mv "$tmp_manifest" "$manifest"
           cat "$manifest"
-
-      - name: Verify original Linux package provenance and prepare checksum manifest
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          commit="$(git rev-parse HEAD)"
-          workflow_commit="$commit"
-          provenance_script=".github/scripts/oix-release-provenance.py"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            workflow_commit="$GITHUB_SHA"
-            # The workflow is selected from main, but the release checkout is
-            # the immutable tag. Use the helper from the workflow commit so its
-            # accepted arguments match this workflow without moving the tag.
-            git fetch --no-tags --depth=1 origin "$workflow_commit"
-            [[ "$(git cat-file -t "$workflow_commit")" == commit ]]
-            provenance_script="${RUNNER_TEMP}/oix-release-provenance.py"
-            git show "$workflow_commit:.github/scripts/oix-release-provenance.py" > "$provenance_script"
-            [[ -s "$provenance_script" ]]
-          fi
-          python3 "$provenance_script" prepare \
-            --dist dist --repo "$GITHUB_REPOSITORY" --ref "$RELEASE_REF" \
-            --workflow-ref "$GITHUB_REF" --workflow-commit "$workflow_commit" \
-            --commit "$commit" --run-id "$GITHUB_RUN_ID"
-
-      - name: Attest Open Interpreter package checksum manifest
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: dist/open-interpreter-package_SHA256SUMS
-
-      - name: Preserve original attested manifest for publish-existing
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: open-interpreter-release-provenance
-          path: dist/open-interpreter-package_SHA256SUMS
-          if-no-files-found: error
-          retention-days: 30
 
       - name: Add config schema release asset
         run: |
@@ -2071,50 +1803,464 @@ jobs:
 
       - name: Define release name
         id: release_name
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           # Extract the version from the tag name, which is in the format
           # "rust-v0.1.0".
-          version="${RELEASE_TAG#rust-v}"
+          version="${GITHUB_REF_NAME#rust-v}"
           echo "name=${version}" >> $GITHUB_OUTPUT
           if [[ "${version}" == *-* ]]; then
             echo "make_latest=false" >> $GITHUB_OUTPUT
             echo "prerelease=true" >> $GITHUB_OUTPUT
           else
-            echo "make_latest=true" >> $GITHUB_OUTPUT
+            make_latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
+              | python3 .github/scripts/releases.py "$version" --check-github latest)"
+            echo "make_latest=${make_latest}" >> $GITHUB_OUTPUT
             echo "prerelease=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Determine npm publish settings
+        id: npm_publish_settings
+        env:
+          VERSION: ${{ steps.release_name.outputs.name }}
+        run: |
+          set -euo pipefail
+          version="${VERSION}"
+
+          if [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "npm_tag=" >> "$GITHUB_OUTPUT"
+          elif [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "npm_tag=alpha" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "npm_tag=" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Stage installer scripts
         run: |
           cp scripts/install/install.sh dist/install.sh
-          cp scripts/install/install.ps1 dist/install.ps1
+          mv dist/x86_64-pc-windows-msvc/install.ps1 dist/install.ps1
 
-      - name: Refuse an existing release before publication
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NAME: ${{ steps.release_name.outputs.name }}
+          RELEASE_NOTES: ${{ steps.release_notes.outputs.path }}
+          MAKE_LATEST: ${{ steps.release_name.outputs.make_latest }}
+          PRERELEASE: ${{ steps.release_name.outputs.prerelease }}
+        run: bash .github/scripts/publish-github-release.sh
+
+  publish-r2-assets:
+    name: publish-r2-assets
+    needs: release
+    if: ${{ github.repository == 'openai/codex' && (!cancelled() && needs.release.result == 'success') }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/r2-release.yml
+    secrets: inherit
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      make_latest: ${{ fromJSON(needs.release.outputs.make_latest) }}
+      prerelease: ${{ fromJSON(needs.release.outputs.prerelease) }}
+      stage: assets
+
+  publish-r2:
+    concurrency: *release-publication
+    name: publish-r2
+    needs: [release, publish-dotslash, publish-r2-assets]
+    if: >-
+      ${{
+        github.repository == 'openai/codex' && (
+        !cancelled() &&
+        needs.release.result == 'success' &&
+        needs.publish-dotslash.result == 'success' &&
+        needs.publish-r2-assets.result == 'success'
+        )
+      }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/r2-release.yml
+    secrets: inherit
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      make_latest: ${{ fromJSON(needs.release.outputs.make_latest) }}
+      prerelease: ${{ fromJSON(needs.release.outputs.prerelease) }}
+      stage: finalize
+
+  publish-dotslash:
+    name: publish-dotslash
+    needs: release
+    if: ${{ github.repository == 'openai/codex' && (!cancelled() && needs.release.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/publish-dotslash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag: ${{ github.ref_name }}
+          configs: |
+            .github/dotslash-config.json
+            .github/dotslash-argument-comment-lint-config.json
+
+      - name: Publish the provisioned macOS package manifest
+        if: vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
+        uses: facebook/dotslash-publish-release@9c9ec027515c34db9282a09a25a9cab5880b2c52 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag: ${{ github.ref_name }}
+          config: .github/dotslash-provisioned-config.json
+
+  # Publish to npm using OIDC authentication.
+  # July 31, 2025: https://github.blog/changelog/2025-07-31-npm-trusted-publishing-with-oidc-is-generally-available/
+  # npm docs: https://docs.npmjs.com/trusted-publishers
+  publish-npm:
+    concurrency: *release-publication
+    # Publish to npm for stable releases, numbered alphas, and alpha hotfixes.
+    if: >-
+      ${{
+        github.repository == 'openai/codex' && (
+        !cancelled() &&
+        needs.release.result == 'success' &&
+        needs.release.outputs.should_publish_npm == 'true'
+        )
+      }}
+    name: publish-npm
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write # Required for OIDC
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          # Trusted publishing requires the selected Node.js release to include npm >= 11.5.1.
+          node-version-file: .nvmrc
+          registry-url: "https://registry.npmjs.org"
+          scope: "@openai"
+
+      - name: Download npm tarballs from release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          version="$RELEASE_VERSION"
+          tag="$RELEASE_TAG"
+          mkdir -p dist/npm
+          patterns=(
+            "codex-npm-${version}.tgz"
+            "codex-npm-linux-*-${version}.tgz"
+            "codex-npm-darwin-*-${version}.tgz"
+            "codex-npm-win32-*-${version}.tgz"
+            "codex-responses-api-proxy-npm-${version}.tgz"
+            "codex-sdk-npm-${version}.tgz"
+          )
+          for pattern in "${patterns[@]}"; do
+            gh release download "$tag" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "$pattern" \
+              --dir dist/npm
+          done
+
+      # No NODE_AUTH_TOKEN needed because we use OIDC.
+      - name: Publish to npm
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          NPM_TAG: ${{ needs.release.outputs.npm_tag }}
+          NPM_CONFIG_LOGLEVEL: verbose
+          NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-publish-logs
+          NPM_CONFIG_LOGS_MAX: "100"
+        run: |
+          set -euo pipefail
+          prefix=""
+          if [[ -n "${NPM_TAG}" ]]; then
+            prefix="${NPM_TAG}-"
+          fi
+
+          root_tarball="dist/npm/codex-npm-${VERSION}.tgz"
+          sdk_tarball="dist/npm/codex-sdk-npm-${VERSION}.tgz"
+          # Keep this list in sync with CODEX_PLATFORM_PACKAGES in
+          # codex-cli/scripts/build_npm_package.py. The root wrapper advances
+          # @openai/codex@latest as soon as it publishes, so every platform
+          # package it aliases must already exist in the registry first.
+          platform_tarballs=(
+            "dist/npm/codex-npm-linux-x64-${VERSION}.tgz"
+            "dist/npm/codex-npm-linux-arm64-${VERSION}.tgz"
+            "dist/npm/codex-npm-darwin-x64-${VERSION}.tgz"
+            "dist/npm/codex-npm-darwin-arm64-${VERSION}.tgz"
+            "dist/npm/codex-npm-win32-x64-${VERSION}.tgz"
+            "dist/npm/codex-npm-win32-arm64-${VERSION}.tgz"
+          )
+
+          for required_tarball in "${platform_tarballs[@]}" "${root_tarball}"; do
+            if [[ ! -f "${required_tarball}" ]]; then
+              echo "Missing npm tarball: ${required_tarball}"
+              exit 1
+            fi
+          done
+
+          shopt -s nullglob
+          other_tarballs=()
+          for tarball in dist/npm/*-"${VERSION}".tgz; do
+            if [[ "${tarball}" == "${root_tarball}" || "${tarball}" == "${sdk_tarball}" ]]; then
+              continue
+            fi
+
+            is_platform_tarball=false
+            for platform_tarball in "${platform_tarballs[@]}"; do
+              if [[ "${tarball}" == "${platform_tarball}" ]]; then
+                is_platform_tarball=true
+                break
+              fi
+            done
+            if [[ "${is_platform_tarball}" == true ]]; then
+              continue
+            fi
+
+            other_tarballs+=("${tarball}")
+          done
+
+          # npm returns HTTP 409 when concurrent publishes update the same
+          # packument. Every platform tarball is a version of @openai/codex,
+          # so publish all tarballs serially.
+          tarballs=(
+            "${platform_tarballs[@]}"
+            "${other_tarballs[@]}"
+            "${root_tarball}"
+          )
+          # The SDK depends on this exact root package version.
+          if [[ -f "${sdk_tarball}" ]]; then
+            tarballs+=("${sdk_tarball}")
+          fi
+
+          for tarball in "${tarballs[@]}"; do
+            filename="$(basename "${tarball}")"
+            tag=""
+
+            case "${filename}" in
+              codex-npm-linux-*-"${VERSION}".tgz|codex-npm-darwin-*-"${VERSION}".tgz|codex-npm-win32-*-"${VERSION}".tgz)
+                platform="${filename#codex-npm-}"
+                platform="${platform%-${VERSION}.tgz}"
+                tag="${prefix}${platform}"
+                ;;
+              codex-npm-"${VERSION}".tgz|codex-responses-api-proxy-npm-"${VERSION}".tgz|codex-sdk-npm-"${VERSION}".tgz)
+                tag="${NPM_TAG}"
+                ;;
+              *)
+                echo "Unexpected npm tarball: ${filename}"
+                exit 1
+                ;;
+            esac
+
+            # The publication workflow holds the lock from this lookup through
+            # publish, including concurrent releases from other version lines.
+            tag="$(python3 .github/scripts/npm_alpha_tag.py "${tarball}" "${VERSION}" "${tag:-latest}")"
+
+            publish_cmd=(npm publish "${GITHUB_WORKSPACE}/${tarball}")
+            if [[ -n "${tag}" ]]; then
+              publish_cmd+=(--tag "${tag}")
+            fi
+
+            # A fresh npm process obtains new OIDC credentials on each attempt.
+            for attempt in 1 2 3; do
+              echo "+ ${publish_cmd[*]} (attempt ${attempt}/3)"
+              set +e
+              publish_output="$("${publish_cmd[@]}" 2>&1)"
+              publish_status=$?
+              set -e
+
+              echo "${publish_output}"
+              if [[ ${publish_status} -eq 0 ]]; then
+                break
+              fi
+
+              if grep -qiE "previously published|cannot publish over|version already exists" <<< "${publish_output}"; then
+                echo "Skipping already-published package version for ${filename}"
+                break
+              fi
+
+              if [[ ${attempt} -eq 3 ]]; then
+                exit "${publish_status}"
+              fi
+              delay=$((attempt * 10))
+              echo "Publishing ${filename} failed; retrying in ${delay} seconds."
+              sleep "${delay}"
+            done
+          done
+
+      - name: Retain npm debug logs
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: npm-publish-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-publish-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deploy-dev-website:
+    name: Trigger developers.openai.com deploy
+    needs: release
+    # Only trigger the deploy for a stable release.
+    # The deploy updates developers.openai.com with the new config schema json file.
+    if: >-
+      ${{
+        github.repository == 'openai/codex' && (
+        !cancelled() &&
+        needs.release.result == 'success' &&
+        !contains(needs.release.outputs.version, '-')
+        )
+      }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions: {}
+    environment:
+      name: dev-website-vercel-deploy
+      deployment: false
+
+    steps:
+      - name: Trigger developers.openai.com deploy
+        continue-on-error: true
+        env:
+          DEV_WEBSITE_VERCEL_DEPLOY_HOOK_URL: ${{ secrets.DEV_WEBSITE_VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          if ! curl -sS -f -o /dev/null -X POST "$DEV_WEBSITE_VERCEL_DEPLOY_HOOK_URL"; then
+            echo "::warning title=developers.openai.com deploy hook failed::Vercel deploy hook POST failed for ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
+  winget:
+    concurrency: *release-publication
+    name: winget
+    needs: release
+    # Only publish stable/mainline releases to WinGet; pre-releases include a
+    # '-' in the semver string (e.g., 1.2.3-alpha.1).
+    if: >-
+      ${{
+        github.repository == 'openai/codex' && (
+        !cancelled() &&
+        needs.release.result == 'success' &&
+        !contains(needs.release.outputs.version, '-')
+        )
+      }}
+    # komac opens the winget-pkgs PR using the published Windows archives;
+    # it runs on Linux and does not execute the Windows binaries.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment:
+      name: mainline-release-winget
+      deployment: false
+
+    steps:
+      # Adapted from the WinGet Releaser version previously used by this job:
+      # https://github.com/vedantmgoyal9/winget-releaser/blob/7bd472be23763def6e16bd06cc8b1cdfab0e2fd5/action.yml
+      # Keep dependencies explicit because its cargo-binstall@main reference
+      # violates the policy requiring full commit SHA action pins.
+      - name: Install cargo-binstall
+        uses: cargo-bins/cargo-binstall@b874e25ea559687bec77e281e9b271aa1367b624 # v1.23.0
+        with:
+          version: "1.23.0"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Install komac
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: cargo-binstall komac --version 2.16.0 --no-confirm
+
+      - name: Publish to WinGet
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ secrets.WINGET_PUBLISH_PAT }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          KOMAC_FORK_OWNER: openai-oss-forks
+          KOMAC_CREATED_WITH: Codex release workflow
+          KOMAC_CREATED_WITH_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          release_status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
-            --header "Authorization: Bearer $GH_TOKEN" \
-            --header 'Accept: application/vnd.github+json' \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
-          [[ "$release_status" == 404 ]] || { echo "Release already exists or status is unavailable ($release_status)"; exit 1; }
+          installer_urls="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets \
+            --jq '.assets[] | select(.name | test("^codex-(x86_64|aarch64)-pc-windows-msvc\\.exe\\.zip$")) | .url')"
+          mapfile -t urls <<< "$installer_urls"
+          if [[ ${#urls[@]} -ne 2 ]]; then
+            echo "::error::Expected x86_64 and aarch64 Windows archives for $RELEASE_TAG"
+            exit 1
+          fi
+          komac sync-fork
+          komac update OpenAI.Codex --version "$RELEASE_VERSION" --submit --urls "${urls[@]}"
+          komac cleanup --only-merged
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+  update-branch:
+    concurrency: *release-publication
+    name: Update latest-alpha-cli branch
+    if: >-
+      ${{
+        github.repository == 'openai/codex' && (
+        !cancelled() &&
+        needs.release.result == 'success' &&
+        needs.release.outputs.npm_tag == 'alpha' &&
+        needs.publish-r2.result == 'success' &&
+        needs.publish-npm.result == 'success'
+        )
+      }}
+    permissions:
+      contents: write
+    # R2 waits for the GitHub release and DotSlash release-asset uploads.
+    needs:
+      - release
+      - publish-r2
+      - publish-npm
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          name: Open Interpreter ${{ steps.release_name.outputs.name }}
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          body_path: ${{ steps.release_notes.outputs.path }}
-          files: dist/**
-          overwrite_files: true
-          # Release asset uploads follow normal REST API behavior. GitHub recommends
-          # serial API requests to avoid secondary rate limits:
-          # https://docs.github.com/en/rest/releases/assets#upload-a-release-asset
-          # https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#avoid-concurrent-requests
-          preserve_order: true
-          make_latest: ${{ steps.release_name.outputs.make_latest }}
-          # Mark as prerelease only when the version has a suffix after x.y.z
-          # (e.g. -alpha, -beta). Otherwise publish a normal release.
-          prerelease: ${{ steps.release_name.outputs.prerelease }}
+          persist-credentials: false
+      - name: Determine whether to update the GitHub canary branch
+        id: github_canary
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          PYTHONPATH: .github/scripts
+        run: |
+          set -euo pipefail
+          # Despite its name, raw+json returns raw TOML. The default response
+          # is JSON metadata with the file contents encoded as base64.
+          update="$(gh api "repos/$GITHUB_REPOSITORY/contents/codex-rs/Cargo.toml?ref=latest-alpha-cli" \
+            -H 'Accept: application/vnd.github.raw+json' \
+            | python3 .github/scripts/releases.py "$RELEASE_VERSION" --check-github canary)"
+          echo "update=$update" >> "$GITHUB_OUTPUT"
+      - name: Update latest-alpha-cli branch
+        if: success() && steps.github_canary.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api \
+            repos/${GITHUB_REPOSITORY}/git/refs/heads/latest-alpha-cli \
+            -X PATCH \
+            -f sha="${GITHUB_SHA}" \
+            -F force=true

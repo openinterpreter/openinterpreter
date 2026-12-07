@@ -11,6 +11,3 @@ doctest = false
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-tempfile = { workspace = true }

@@ -9,6 +9,12 @@ use app_test_support::DEFAULT_CLIENT_NAME;
 use app_test_support::encode_id_token;
 use app_test_support::write_chatgpt_auth;
 use app_test_support::write_models_cache;
+use axum::Router;
+use axum::body::Body;
+use axum::http::HeaderMap;
+use axum::http::Uri;
+use axum::http::header::HOST;
+use axum::routing::get;
 use chrono::Duration as ChronoDuration;
 use chrono::Utc;
 use codex_app_server_protocol::Account;
@@ -61,8 +67,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use url::Url;
 use wiremock::Mock;
 use wiremock::MockServer;
@@ -79,7 +88,6 @@ const WORKSPACE_ID_SECOND_ALLOWED: &str = "123e4567-e89b-42d3-a456-426614174001"
 const WORKSPACE_ID_DISALLOWED: &str = "123e4567-e89b-42d3-a456-426614174002";
 const WORKSPACE_ID_EMBEDDED: &str = "123e4567-e89b-42d3-a456-426614174010";
 const WORKSPACE_ID_INITIAL: &str = "123e4567-e89b-42d3-a456-426614174011";
-const WORKSPACE_ID_REFRESHED: &str = "123e4567-e89b-42d3-a456-426614174012";
 const WORKSPACE_ID_DEVICE: &str = "123e4567-e89b-42d3-a456-426614174013";
 const WORKSPACE_ID_STALE: &str = "123e4567-e89b-42d3-a456-426614174014";
 
@@ -92,6 +100,9 @@ fn expected_workspace_routing(
         account_routing_override: codex_app_server_protocol::AccountRoutingOverride::NoConstraint,
     })
 }
+
+#[path = "account_enterprise_tests.rs"]
+mod enterprise_tests;
 
 // Helper to create a minimal config.toml for the app server
 #[derive(Default)]
@@ -223,6 +234,7 @@ async fn assert_account_updated(
     assert_eq!(
         payload,
         AccountUpdatedNotification {
+            reason: None,
             auth_mode,
             plan_type: None,
         }
@@ -282,23 +294,62 @@ async fn mock_oauth_token(server: &MockServer, id_token: &str) {
         .await;
 }
 
+#[test_case(false; "api_key")]
+#[test_case(true; "enterprise_cleanup_failure")]
 #[tokio::test]
-async fn logout_account_removes_auth_and_notifies() -> Result<()> {
+async fn logout_account_removes_auth_and_notifies(enterprise_cleanup_failure: bool) -> Result<()> {
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(u64::from(enterprise_cleanup_failure))
+        .mount(&oauth_server)
+        .await;
     let codex_home = TempDir::new()?;
     create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
 
-    login_with_api_key(
-        codex_home.path(),
-        "sk-test-key",
-        AuthCredentialsStoreMode::File,
-        AuthKeyringBackendKind::default(),
-    )?;
+    if enterprise_cleanup_failure {
+        write_chatgpt_auth(
+            codex_home.path(),
+            ChatGptAuthFixture::new("access-token")
+                .account_id(WORKSPACE_ID_INITIAL)
+                .chatgpt_user_id("enterprise-user"),
+            AuthCredentialsStoreMode::File,
+        )?;
+        let mut config = read_config_toml(codex_home.path())?;
+        config.as_table_mut().expect("config table").insert(
+            "mcp_enterprise_managed_auth".into(),
+            toml::toml! {
+                [idp]
+                issuer = "https://idp.example"
+                client_id = "enterprise-client"
+            }
+            .into(),
+        );
+        std::fs::write(
+            codex_home.path().join("config.toml"),
+            toml::to_string(&config)?,
+        )?;
+        // Fail credential cleanup before touching the platform keyring.
+        std::fs::write(codex_home.path().join("mcp-oauth-locks"), "not a directory")?;
+    } else {
+        login_with_api_key(
+            codex_home.path(),
+            "sk-test-key",
+            AuthCredentialsStoreMode::File,
+            AuthKeyringBackendKind::default(),
+        )?;
+    }
     assert!(codex_home.path().join("auth.json").exists());
 
+    let refresh_url = format!("{}/oauth/token", oauth_server.uri());
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            (REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, Some(&refresh_url)),
+        ])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
 
@@ -333,6 +384,69 @@ async fn logout_account_removes_auth_and_notifies() -> Result<()> {
     let account: GetAccountResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(get_id)).await??;
     assert_eq!(account.account, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_account_requires_a_successful_auth_reload() -> Result<()> {
+    let oauth_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/revoke"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"token": "refresh-b"}),
+        ))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&oauth_server)
+        .await;
+    let codex_home = TempDir::new()?;
+    create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("access-a").refresh_token("refresh-a"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let refresh_url = format!("{}/oauth/token", oauth_server.uri());
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            (REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR, Some(&refresh_url)),
+        ])
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    let auth_file = codex_home.path().join("auth.json");
+    let unreadable = "{";
+    std::fs::write(&auth_file, unreadable)?;
+    let id = mcp.send_logout_account_request().await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(id)),
+    )
+    .await??;
+    assert_eq!(error.error.code, -32603);
+    assert_eq!(std::fs::read_to_string(&auth_file)?, unreadable);
+    assert!(
+        oauth_server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| request.url.path() != "/oauth/revoke"),
+    );
+
+    // Once storage is readable, logout must revoke the newly loaded account.
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("access-b").refresh_token("refresh-b"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let id = mcp.send_logout_account_request().await?;
+    let _: LogoutAccountResponse = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(id)).await??;
+    assert!(!auth_file.exists());
+    oauth_server.verify().await;
     Ok(())
 }
 
@@ -372,10 +486,30 @@ async fn logout_account_succeeds_when_config_reload_fails() -> Result<()> {
     Ok(())
 }
 
+#[test_case(false, false; "local_auth_before_cloud")]
+#[test_case(true, false; "local_mxc_after_cloud_selection")]
+#[test_case(false, true; "cloud_mxc_without_default_recovery")]
 #[tokio::test]
-async fn startup_enforces_local_auth_requirements_before_cloud_fetch() -> Result<()> {
+async fn startup_enforces_requirements_at_the_correct_load_stage(
+    local_mxc: bool,
+    cloud_mxc: bool,
+) -> Result<()> {
     let codex_home = TempDir::new()?;
     let mock_server = MockServer::start().await;
+    let require_mxc = "[windows]\nrequire_mxc = true\n";
+    let fetch_cloud = local_mxc || cloud_mxc;
+    if fetch_cloud {
+        let bundle = codex_config::test_support::CloudConfigBundleFixture::enterprise_requirement(
+            if cloud_mxc { require_mxc } else { "" },
+        )
+        .add_enterprise_config(format!("[features]\nprefer_mxc = {local_mxc}\n"))
+        .into_bundle();
+        Mock::given(path("/backend-api/wham/config/bundle"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(bundle))
+            .expect(1..)
+            .mount(&mock_server)
+            .await;
+    }
     create_config_toml(
         codex_home.path(),
         CreateConfigTomlParams {
@@ -385,7 +519,13 @@ async fn startup_enforces_local_auth_requirements_before_cloud_fetch() -> Result
     )?;
     std::fs::write(
         codex_home.path().join("requirements.toml"),
-        "allowed_login_methods = [\"api\"]\n",
+        if local_mxc {
+            require_mxc
+        } else if cloud_mxc {
+            ""
+        } else {
+            "allowed_login_methods = [\"api\"]\n"
+        },
     )?;
     write_chatgpt_auth(
         codex_home.path(),
@@ -400,19 +540,29 @@ async fn startup_enforces_local_auth_requirements_before_cloud_fetch() -> Result
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .build()
         .await?;
 
-    assert!(
+    if cfg!(windows) && fetch_cloud && (!local_mxc || !codex_sandboxing::windows_mxc_available()) {
+        assert!(
+            !timeout(DEFAULT_READ_TIMEOUT, mcp.wait_for_exit())
+                .await??
+                .success()
+        );
+    } else {
+        timeout(DEFAULT_READ_TIMEOUT, mcp.initialize()).await??;
+        if !fetch_cloud {
+            assert_eq!(read_account(&mut mcp).await?.account, None);
+        }
+    }
+    assert_eq!(
         mock_server
             .received_requests()
             .await
             .expect("recorded requests")
             .is_empty(),
-        "disallowed ChatGPT auth must not fetch cloud requirements"
+        !fetch_cloud,
     );
-
-    assert_eq!(read_account(&mut mcp).await?.account, None);
 
     Ok(())
 }
@@ -479,10 +629,12 @@ async fn set_auth_token_updates_account_and_notifies() -> Result<()> {
     assert_eq!(
         account,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: expected_workspace_routing(WORKSPACE_ID_EMBEDDED),
             account: Some(Account::Chatgpt {
                 email: Some("embedded@example.com".to_string()),
                 plan_type: AccountPlanType::Pro,
+                workspace_name: None,
             }),
             requires_openai_auth: true,
         }
@@ -557,10 +709,12 @@ async fn account_read_refresh_token_is_noop_in_external_mode() -> Result<()> {
     assert_eq!(
         account,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: expected_workspace_routing(WORKSPACE_ID_EMBEDDED),
             account: Some(Account::Chatgpt {
                 email: Some("embedded@example.com".to_string()),
                 plan_type: AccountPlanType::Pro,
+                workspace_name: None,
             }),
             requires_openai_auth: true,
         }
@@ -659,19 +813,15 @@ async fn external_auth_refreshes_on_unauthorized(model_path: &str) -> Result<()>
     let initial_access_token = encode_id_token(
         &ChatGptIdTokenClaims::new()
             .email("initial@example.com")
-            .chatgpt_user_id("user")
+            .chatgpt_user_id("refresh-user")
             .plan_type("pro")
             .chatgpt_account_id(WORKSPACE_ID_INITIAL),
     )?;
-    let refreshed_workspace = if model_path == "/v1" {
-        WORKSPACE_ID_REFRESHED
-    } else {
-        WORKSPACE_ID_INITIAL
-    };
+    let refreshed_workspace = WORKSPACE_ID_INITIAL;
     let refreshed_access_token = encode_id_token(
         &ChatGptIdTokenClaims::new()
             .email("refreshed@example.com")
-            .chatgpt_user_id("user")
+            .chatgpt_user_id("refresh-user")
             .plan_type("pro")
             .chatgpt_account_id(refreshed_workspace),
     )?;
@@ -709,12 +859,8 @@ async fn external_auth_refreshes_on_unauthorized(model_path: &str) -> Result<()>
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(thread_req)).await??;
 
     if model_path != "/v1" {
-        // Force discovery after login cached the same workspace's route.
-        let config_path = codex_home.path().join("config.toml");
-        std::fs::write(
-            &config_path,
-            std::fs::read_to_string(&config_path)?.replace("/backend-api\"", "/backend-api/\""),
-        )?;
+        // Arm the failure before invalidating the route cached during login. Background
+        // discovery can otherwise cache a successful response before this mock is mounted.
         Mock::given(path("/backend-api/wham/accounts/check"))
             .and(header(
                 "authorization",
@@ -725,6 +871,11 @@ async fn external_auth_refreshes_on_unauthorized(model_path: &str) -> Result<()>
             .expect(/*r*/ 1)
             .mount(&backend)
             .await;
+        let config_path = codex_home.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            std::fs::read_to_string(&config_path)?.replace("/backend-api\"", "/backend-api/\""),
+        )?;
     }
 
     let turn_req = mcp
@@ -747,11 +898,15 @@ async fn external_auth_refreshes_on_unauthorized(model_path: &str) -> Result<()>
     .await?;
     let _: codex_app_server_protocol::TurnStartResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(turn_req)).await??;
-    let _turn_completed = timeout(
+    let turn_completed = timeout(
         DEFAULT_READ_TIMEOUT,
         mcp.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
+
+    let completed: TurnCompletedNotification =
+        serde_json::from_value(turn_completed.params.expect("turn/completed params"))?;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
 
     let requests = responses_mock.requests();
     assert_eq!(requests.len(), if model_path == "/v1" { 2 } else { 1 });
@@ -1150,11 +1305,14 @@ async fn login_account_api_key_succeeds_and_notifies() -> Result<()> {
     Ok(())
 }
 
-#[test_case("amazonBedrock"; "api_key")]
-#[test_case("amazonBedrockAccessKeys"; "access_keys")]
+#[test_case("amazonBedrock", "amazon-bedrock"; "legacy_api_key")]
+#[test_case("amazonBedrockAccessKeys", "amazon-bedrock"; "legacy_access_keys")]
+#[test_case("amazonBedrock", "amazon-bedrock-runtime"; "runtime_api_key")]
+#[test_case("amazonBedrockAccessKeys", "amazon-bedrock-runtime"; "runtime_access_keys")]
 #[tokio::test]
 async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     credential_type: &str,
+    provider_id: &str,
 ) -> Result<()> {
     let managed_access_keys = credential_type == "amazonBedrockAccessKeys";
     let codex_home = TempDir::new()?;
@@ -1164,9 +1322,9 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     std::fs::write(
         &config_path,
         format!(
-            "{original_config}\n[model_providers.amazon-bedrock]\n\
+            "{original_config}\n[model_providers.{provider_id}]\n\
              http_headers = {{ X-Existing = \"preserved\" }}\n\
-             [model_providers.amazon-bedrock.aws]\n\
+             [model_providers.{provider_id}.aws]\n\
              profile = \"stale-profile\"\n\
              region = \"us-east-1\"\n\
              auth_refresh = {{ command = \"aws\" }}\n"
@@ -1181,7 +1339,11 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("OPENAI_API_KEY", None)])
+        .with_env_overrides(&[
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+        ])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
     let mut expected_config = read_config_toml(codex_home.path())?;
@@ -1190,17 +1352,17 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
         .expect("config should be a table")
         .insert(
             "model_provider".to_string(),
-            toml::Value::String("amazon-bedrock".to_string()),
+            toml::Value::String(provider_id.to_string()),
         );
-    expected_config["model_providers"]["amazon-bedrock"]["aws"]
+    expected_config["model_providers"][provider_id]["aws"]
         .as_table_mut()
         .expect("AWS configuration should be a table")
         .remove("profile");
     if managed_access_keys {
-        expected_config["model_providers"]["amazon-bedrock"]["aws"]["region"] =
+        expected_config["model_providers"][provider_id]["aws"]["region"] =
             toml::Value::String("us-west-2".to_string());
     }
-    let params = if managed_access_keys {
+    let mut params = if managed_access_keys {
         json!({
             "type": credential_type,
             "accessKeyId": " test-id ",
@@ -1215,6 +1377,9 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
             "region": " us-west-2 ",
         })
     };
+    if provider_id == "amazon-bedrock-runtime" {
+        params["providerId"] = json!(provider_id);
+    }
     let request_id = mcp.send_login_account_request(params).await?;
     let response: JSONRPCResponse = timeout(
         DEFAULT_READ_TIMEOUT,
@@ -1279,6 +1444,7 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: Some(Account::AmazonBedrock {
                 uses_codex_managed_credentials: true,
@@ -1294,7 +1460,7 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
             .expect("config should be a table");
         expected_logout_config_root.remove("model_provider");
         expected_logout_config_root.remove("model");
-        expected_logout_config["model_providers"]["amazon-bedrock"]
+        expected_logout_config["model_providers"][provider_id]
             .as_table_mut()
             .expect("Bedrock provider config should be a table")
             .remove("aws");
@@ -1310,6 +1476,7 @@ async fn login_amazon_bedrock_replaces_primary_auth_and_persists_provider(
         assert_eq!(
             read_account(&mut mcp).await?,
             GetAccountResponse {
+                user_id: None,
                 workspace_routing: None,
                 account: None,
                 requires_openai_auth: true,
@@ -1352,7 +1519,7 @@ async fn login_amazon_bedrock_rejects_non_bedrock_provider_override_without_chan
     .await??;
     assert_eq!(
         error.error.message,
-        "Amazon Bedrock login cannot select `amazon-bedrock` because session-flags sets `model_provider` to \"mock_provider\""
+        "Cannot configure `model_provider`: Overridden by session flags"
     );
     assert_eq!(load_file_auth(codex_home.path())?, expected_auth);
     assert_eq!(read_config_toml(codex_home.path())?, expected_config);
@@ -1381,10 +1548,9 @@ async fn login_amazon_bedrock_rejects_non_bedrock_provider_override_without_chan
 
 #[tokio::test]
 async fn login_amazon_bedrock_access_keys_rejects_overridden_aws_configuration() -> Result<()> {
-    for config_override in [
-        r#"model_providers.amazon-bedrock.aws.profile="other-account""#,
-        r#"model_providers.amazon-bedrock.aws.region="eu-west-1""#,
-    ] {
+    for (field, value) in [("profile", "other-account"), ("region", "eu-west-1")] {
+        let key = format!("model_providers.amazon-bedrock.aws.{field}");
+        let config_override = format!(r#"{key}="{value}""#);
         let codex_home = TempDir::new()?;
         create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
         login_with_api_key(
@@ -1399,9 +1565,11 @@ async fn login_amazon_bedrock_access_keys_rejects_overridden_aws_configuration()
             .with_codex_home(codex_home.path())
             .without_auto_env()
             .with_env_overrides(&[("OPENAI_API_KEY", None)])
-            .with_args(&["-c", config_override])
+            .with_args(&["-c", &config_override])
             .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
             .await?;
+        let config_path = codex_home.path().join("config.toml");
+        let expected_config = std::fs::read_to_string(&config_path)?;
 
         let request_id = mcp
             .send_login_account_request(json!({
@@ -1419,9 +1587,10 @@ async fn login_amazon_bedrock_access_keys_rejects_overridden_aws_configuration()
 
         assert_eq!(
             error.error.message,
-            "Amazon Bedrock configuration cannot take effect: Overridden by session flags"
+            format!("Cannot configure `{key}`: Overridden by session flags")
         );
         assert_eq!(load_file_auth(codex_home.path())?, expected_auth);
+        assert_eq!(std::fs::read_to_string(&config_path)?, expected_config);
     }
 
     Ok(())
@@ -1524,6 +1693,7 @@ async fn logout_managed_bedrock_restores_default_account(
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: Some(Account::AmazonBedrock {
                 uses_codex_managed_credentials: true,
@@ -1575,6 +1745,7 @@ async fn logout_managed_bedrock_restores_default_account(
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: None,
             requires_openai_auth: true,
@@ -1640,6 +1811,7 @@ async fn logout_aws_managed_bedrock_clears_provider_and_restores_default_account
         assert_eq!(
             read_account(&mut mcp).await?,
             GetAccountResponse {
+                user_id: None,
                 workspace_routing: None,
                 account: Some(Account::AmazonBedrock {
                     uses_codex_managed_credentials: false,
@@ -1679,6 +1851,7 @@ async fn logout_aws_managed_bedrock_clears_provider_and_restores_default_account
         assert_eq!(
             read_account(&mut mcp).await?,
             GetAccountResponse {
+                user_id: None,
                 workspace_routing: None,
                 account: None,
                 requires_openai_auth: true,
@@ -1748,6 +1921,7 @@ async fn logout_managed_bedrock_preserves_changed_provider_without_experimental_
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: None,
             requires_openai_auth: false,
@@ -1828,6 +2002,7 @@ async fn login_managed_bedrock_updates_active_bedrock_account() -> Result<()> {
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: Some(Account::AmazonBedrock {
                 uses_codex_managed_credentials: true,
@@ -2114,6 +2289,20 @@ async fn login_account_chatgpt_device_code_returns_error_when_disabled() -> Resu
 
 #[tokio::test]
 async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()> {
+    assert_device_login(DeviceLoginStorage::Writable).await
+}
+
+#[tokio::test]
+async fn device_code_login_reports_failed_save_with_client_originator() -> Result<()> {
+    assert_device_login(DeviceLoginStorage::BlockSave).await
+}
+
+enum DeviceLoginStorage {
+    Writable,
+    BlockSave,
+}
+
+async fn assert_device_login(storage: DeviceLoginStorage) -> Result<()> {
     let codex_home = TempDir::new()?;
     let mock_server = MockServer::start().await;
     create_config_toml(
@@ -2125,6 +2314,12 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
         },
     )?;
     write_models_cache(codex_home.path()).await?;
+    let collector = match storage {
+        DeviceLoginStorage::Writable => None,
+        DeviceLoginStorage::BlockSave => {
+            Some(super::auth_storage_originator::configure_collector(codex_home.path()).await?)
+        }
+    };
 
     mock_device_code_usercode(&mock_server, /*interval_seconds*/ 0).await;
     mock_device_code_token_success(&mock_server).await;
@@ -2143,11 +2338,23 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
         .without_auto_env()
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
+            ("OTEL_METRIC_EXPORT_INTERVAL", Some("200")),
             (LOGIN_ISSUER_ENV_VAR, Some(issuer.as_str())),
         ])
-        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .build()
         .await?;
+    mcp.initialize_with_client_info(ClientInfo {
+        name: "codex_vscode".into(),
+        title: None,
+        version: "1".into(),
+    })
+    .await?;
 
+    if collector.is_some() {
+        // A successful account switch revokes in-flight exports for the old account.
+        // Exercise attribution on the same async device-login save path without switching.
+        std::fs::create_dir(codex_home.path().join("auth.json"))?;
+    }
     let request_id = mcp.send_login_account_chatgpt_device_code_request().await?;
     let login: LoginAccountResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
@@ -2172,6 +2379,15 @@ async fn login_account_chatgpt_device_code_succeeds_and_notifies() -> Result<()>
         bail!("unexpected notification: {parsed:?}");
     };
     assert_eq!(payload.login_id, Some(login_id));
+    if let Some(collector) = collector {
+        assert!(!payload.success);
+        assert!(payload.error.is_some());
+        return super::auth_storage_originator::assert_saved_originators(
+            &collector,
+            &["codex_vscode"],
+        )
+        .await;
+    }
     assert_eq!(payload.success, true);
     assert_eq!(payload.error, None);
 
@@ -2209,11 +2425,53 @@ async fn login_survives_same_owner_token_refresh(
 ) -> Result<()> {
     let codex_home = TempDir::new()?;
     let backend = MockServer::start().await;
+    let release_response = CancellationToken::new();
+    let (chatgpt_base_url, _response_gate) = match refresh_trigger {
+        LoginRefreshTrigger::AuthStatus => {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let base_url = format!("http://{}/backend-api", listener.local_addr()?);
+            let upstream = backend.uri();
+            let gated_path = delayed_path.to_string();
+            let release = release_response.clone();
+            let client = HttpClientBuilder::new().build_direct()?;
+            // Keep Wiremock's matching and request recording, but hold the response
+            // asynchronously so the token refresh can use the same mock backend.
+            let router = Router::new().fallback(get(move |uri: Uri, mut headers: HeaderMap| {
+                let upstream = upstream.clone();
+                let gated_path = gated_path.clone();
+                let release = release.clone();
+                let client = client.clone();
+                async move {
+                    let hold_response = uri.path() == gated_path
+                        && headers
+                            .get("authorization")
+                            .is_some_and(|value| value == "Bearer access-token-123");
+                    headers.remove(HOST);
+                    let response = client
+                        .get(format!("{upstream}{uri}"))
+                        .headers(headers)
+                        .send()
+                        .await
+                        .expect("mock backend response");
+                    if hold_response {
+                        release.cancelled().await;
+                    }
+                    response.into_http_response().map(Body::new)
+                }
+            }));
+            let task =
+                AbortOnDropHandle::new(tokio::spawn(
+                    async move { axum::serve(listener, router).await },
+                ));
+            (base_url, Some(task))
+        }
+        LoginRefreshTrigger::UnauthorizedConfig => (format!("{}/backend-api", backend.uri()), None),
+    };
     create_config_toml(
         codex_home.path(),
         CreateConfigTomlParams {
             requires_openai_auth: Some(true),
-            chatgpt_base_url: Some(format!("{}/backend-api", backend.uri())),
+            chatgpt_base_url: Some(chatgpt_base_url),
             ..Default::default()
         },
     )?;
@@ -2265,11 +2523,11 @@ async fn login_survives_same_owner_token_refresh(
                 .and(header("authorization", "Bearer access-token-123"))
                 .respond_with(move |_: &wiremock::Request| {
                     request_started.notify_one();
-                    ResponseTemplate::new(match refresh_trigger {
-                        LoginRefreshTrigger::AuthStatus => 200,
-                        LoginRefreshTrigger::UnauthorizedConfig => 401,
-                    })
-                    .set_delay(Duration::from_secs(/*secs*/ 2))
+                    match refresh_trigger {
+                        LoginRefreshTrigger::AuthStatus => ResponseTemplate::new(200),
+                        LoginRefreshTrigger::UnauthorizedConfig => ResponseTemplate::new(401)
+                            .set_delay(Duration::from_secs(/*secs*/ 2)),
+                    }
                     .set_body_json(response.clone())
                 })
                 .with_priority(1)
@@ -2281,6 +2539,7 @@ async fn login_survives_same_owner_token_refresh(
     let issuer = backend.uri();
     let refresh_url = format!("{issuer}/oauth/refresh");
     let mut server = TestAppServer::builder()
+        .with_json_logging("warn,codex_login::auth::manager=info,codex_app_server=info")
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[
             ("OPENAI_API_KEY", None),
@@ -2302,9 +2561,11 @@ async fn login_survives_same_owner_token_refresh(
     };
     timeout(DEFAULT_READ_TIMEOUT, started.notified()).await?;
     let expected_account = GetAccountResponse {
+        user_id: Some("device-user".to_string()),
         account: Some(Account::Chatgpt {
             email: Some("device@example.com".into()),
             plan_type: AccountPlanType::Enterprise,
+            workspace_name: None,
         }),
         requires_openai_auth: true,
         workspace_routing: expected_workspace_routing(WORKSPACE_ID_DEVICE),
@@ -2317,6 +2578,26 @@ async fn login_survives_same_owner_token_refresh(
                     refresh_token: Some(true),
                 })
                 .await?;
+            // getAuthStatus reloads config before replying, which can wait for
+            // this held response. The reload log records the credential change
+            // after publishing the refreshed auth cache and its generation.
+            let request_id = request.to_string();
+            server
+                .wait_for_matching_json_log_event(
+                    "auth cache refresh in getAuthStatus",
+                    |event| {
+                        event["fields"]["auth_changed_for_refresh"] == true
+                            && event["spans"].as_array().is_some_and(|spans| {
+                                spans.iter().any(|span| {
+                                    span["rpc.method"] == "getAuthStatus"
+                                        && span["rpc.request_id"] == request_id
+                                })
+                            })
+                    },
+                    DEFAULT_READ_TIMEOUT,
+                )
+                .await?;
+            release_response.cancel();
             let refreshed: GetAuthStatusResponse =
                 timeout(DEFAULT_READ_TIMEOUT, server.read_response(request)).await??;
             assert_eq!(
@@ -2350,6 +2631,7 @@ async fn login_survives_same_owner_token_refresh(
     assert_eq!(
         updated,
         AccountUpdatedNotification {
+            reason: None,
             auth_mode: Some(AuthMode::Chatgpt),
             plan_type: Some(AccountPlanType::Enterprise),
         }
@@ -2555,8 +2837,8 @@ async fn login_account_chatgpt_start_can_be_cancelled() -> Result<()> {
         bail!("unexpected login response: {login:?}");
     };
     assert!(
-        auth_url.contains("redirect_uri=http%3A%2F%2Flocalhost"),
-        "auth_url should contain a redirect_uri to localhost"
+        auth_url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A"),
+        "auth_url should contain a redirect_uri to 127.0.0.1"
     );
 
     let cancel_id = mcp
@@ -2600,12 +2882,44 @@ async fn login_account_chatgpt_start_can_be_cancelled() -> Result<()> {
 #[serial(login_port)]
 async fn login_account_chatgpt_uses_oauth_overrides() -> Result<()> {
     let codex_home = TempDir::new()?;
-    create_config_toml(codex_home.path(), CreateConfigTomlParams::default())?;
     let mock_server = MockServer::start().await;
+    create_config_toml(
+        codex_home.path(),
+        CreateConfigTomlParams {
+            chatgpt_base_url: Some(format!("{}/backend-api", mock_server.uri())),
+            ..Default::default()
+        },
+    )?;
+    app_test_support::mount_workspace_routing(&mock_server).await;
+    let requirements = format!(
+        "model_provider = 'gateway'\n[model_providers.gateway]\nname = 'Gateway'\nrequires_openai_auth = true\nbase_url = '{0}/v1'\nmodel_catalog_url = '{0}/v1/models'",
+        mock_server.uri(),
+    );
+    Mock::given(method("GET"))
+        .and(path("/backend-api/wham/config/bundle"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "requirements_toml": {"enterprise_managed": [{
+                "id": "gateway", "name": "Gateway", "contents": requirements,
+            }]}
+        })))
+        .mount(&mock_server)
+        .await;
+    let mut model = codex_models_manager::bundled_models_response()?
+        .models
+        .remove(0);
+    model.slug = "workspace-gateway-model".into();
+    model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer access-token-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": [model]})))
+        .expect(1..)
+        .mount(&mock_server)
+        .await;
     let id_token = encode_id_token(
         &ChatGptIdTokenClaims::new()
             .email("staging@example.com")
-            .plan_type("pro")
+            .plan_type("enterprise")
             .chatgpt_account_id(WORKSPACE_ID_EMBEDDED),
     )?;
     mock_oauth_token(&mock_server, &id_token).await;
@@ -2623,6 +2937,15 @@ async fn login_account_chatgpt_uses_oauth_overrides() -> Result<()> {
         ])
         .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
+
+    let request = mcp.send_list_models_request(Default::default()).await?;
+    let initial: codex_app_server_protocol::ModelListResponse = mcp.read_response(request).await?;
+    assert!(
+        !initial
+            .data
+            .iter()
+            .any(|model| model.id == "workspace-gateway-model")
+    );
 
     let request_id = mcp.send_login_account_chatgpt_request().await?;
     let login: LoginAccountResponse =
@@ -2647,6 +2970,7 @@ async fn login_account_chatgpt_uses_oauth_overrides() -> Result<()> {
         .query_pairs()
         .find_map(|(key, value)| (key == "state").then_some(value.into_owned()))
         .ok_or_else(|| anyhow::anyhow!("missing state"))?;
+    let token_redirect_uri = callback_url.clone();
     let mut callback_url = Url::parse(&callback_url)?;
     callback_url
         .query_pairs_mut()
@@ -2682,6 +3006,7 @@ async fn login_account_chatgpt_uses_oauth_overrides() -> Result<()> {
         token_form.get("client_id").map(String::as_str),
         Some("staging-client")
     );
+    assert_eq!(token_form.get("redirect_uri"), Some(&token_redirect_uri));
 
     let notification = timeout(
         DEFAULT_READ_TIMEOUT,
@@ -2700,6 +3025,18 @@ async fn login_account_chatgpt_uses_oauth_overrides() -> Result<()> {
             onboarding_entrypoint: None,
         }
     );
+    // Listing immediately after asynchronous login completion must use the new cloud provider.
+    let request = mcp.send_list_models_request(Default::default()).await?;
+    let models: codex_app_server_protocol::ModelListResponse = mcp.read_response(request).await?;
+    assert_eq!(
+        models
+            .data
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["workspace-gateway-model"]
+    );
+    mock_server.verify().await;
     Ok(())
 }
 
@@ -2966,8 +3303,15 @@ async fn get_account_no_auth() -> Result<()> {
     let account: GetAccountResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
-    assert_eq!(account.account, None, "expected no account");
-    assert_eq!(account.requires_openai_auth, true);
+    assert_eq!(
+        account,
+        GetAccountResponse {
+            account: None,
+            user_id: None,
+            requires_openai_auth: true,
+            workspace_routing: None,
+        }
+    );
     Ok(())
 }
 
@@ -3003,6 +3347,7 @@ async fn get_account_with_api_key() -> Result<()> {
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     let expected = GetAccountResponse {
+        user_id: None,
         workspace_routing: None,
         account: Some(Account::ApiKey {}),
         requires_openai_auth: true,
@@ -3037,6 +3382,7 @@ async fn get_account_when_auth_not_required() -> Result<()> {
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     let expected = GetAccountResponse {
+        user_id: None,
         workspace_routing: None,
         account: None,
         requires_openai_auth: false,
@@ -3078,6 +3424,7 @@ region = "us-west-2"
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     let expected = GetAccountResponse {
+        user_id: None,
         workspace_routing: None,
         account: Some(Account::AmazonBedrock {
             uses_codex_managed_credentials: false,
@@ -3117,6 +3464,7 @@ command = "print-token"
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: Some(Account::AmazonBedrock {
                 uses_codex_managed_credentials: false,
@@ -3156,6 +3504,7 @@ region = "us-west-2"
     assert_eq!(
         read_account(&mut mcp).await?,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: Some(Account::AmazonBedrock {
                 uses_codex_managed_credentials: false,
@@ -3222,6 +3571,7 @@ async fn get_account_with_managed_bedrock_provider() -> Result<()> {
     assert_eq!(
         received,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: Some(Account::AmazonBedrock {
                 uses_codex_managed_credentials: true,
@@ -3247,6 +3597,7 @@ async fn get_account_with_chatgpt() -> Result<()> {
         ChatGptAuthFixture::new("access-chatgpt")
             .account_id("account-123")
             .email("user@example.com")
+            .chatgpt_user_id("user-123")
             .plan_type("pro"),
         AuthCredentialsStoreMode::File,
     )?;
@@ -3267,10 +3618,12 @@ async fn get_account_with_chatgpt() -> Result<()> {
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     let expected = GetAccountResponse {
+        user_id: Some("user-123".to_string()),
         workspace_routing: expected_workspace_routing("account-123"),
         account: Some(Account::Chatgpt {
             email: Some("user@example.com".to_string()),
             plan_type: AccountPlanType::Pro,
+            workspace_name: None,
         }),
         requires_openai_auth: true,
     };
@@ -3278,9 +3631,12 @@ async fn get_account_with_chatgpt() -> Result<()> {
     Ok(())
 }
 
+#[test_case("promax", AccountPlanType::ProMax; "pro_max")]
 #[test_case("self_serve_business_prolite", AccountPlanType::SelfServeBusinessProLite; "business_prolite")]
 #[test_case("edu_plus", AccountPlanType::EduPlus; "edu_plus")]
 #[test_case("edu_pro", AccountPlanType::EduPro; "edu_pro")]
+#[test_case("sci", AccountPlanType::Sci; "sci")]
+#[test_case("sci_plus", AccountPlanType::SciPlus; "sci_plus")]
 #[tokio::test]
 async fn get_account_with_chatgpt_plan_variants_returns_plan_type(
     plan_type: &str,
@@ -3321,10 +3677,12 @@ async fn get_account_with_chatgpt_plan_variants_returns_plan_type(
     assert_eq!(
         received,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: expected_workspace_routing("account-123"),
             account: Some(Account::Chatgpt {
                 email: Some("user@example.com".to_string()),
                 plan_type: expected_plan,
+                workspace_name: None,
             }),
             requires_openai_auth: true,
         }
@@ -3368,10 +3726,12 @@ async fn get_account_with_chatgpt_without_email() -> Result<()> {
     assert_eq!(
         received,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: expected_workspace_routing("account-123"),
             account: Some(Account::Chatgpt {
                 email: None,
                 plan_type: AccountPlanType::Pro,
+                workspace_name: None,
             }),
             requires_openai_auth: true,
         }
@@ -3450,6 +3810,7 @@ async fn get_account_omits_chatgpt_after_permanent_refresh_failure() -> Result<(
     assert_eq!(
         received,
         GetAccountResponse {
+            user_id: None,
             workspace_routing: None,
             account: None,
             requires_openai_auth: true,
@@ -3493,13 +3854,18 @@ async fn get_account_with_chatgpt_missing_plan_claim_returns_unknown() -> Result
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     let expected = GetAccountResponse {
+        user_id: None,
         workspace_routing: expected_workspace_routing("account-123"),
         account: Some(Account::Chatgpt {
             email: Some("user@example.com".to_string()),
             plan_type: AccountPlanType::Unknown,
+            workspace_name: None,
         }),
         requires_openai_auth: true,
     };
     assert_eq!(received, expected);
     Ok(())
 }
+
+#[path = "account_workspace_switching.rs"]
+mod workspace_switching;

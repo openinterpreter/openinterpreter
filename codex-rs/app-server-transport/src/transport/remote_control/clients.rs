@@ -2,17 +2,15 @@ use super::auth::RemoteControlAuth;
 use super::auth::RemoteControlConnectionAuth;
 use super::auth::load_remote_control_auth;
 use super::auth::recover_remote_control_auth;
-use super::enroll::format_headers;
 use super::enroll::preview_remote_control_response_body;
 use super::protocol::normalize_remote_control_base_url;
-use axum::http::HeaderMap;
 use codex_app_server_protocol::RemoteControlClient;
 use codex_app_server_protocol::RemoteControlClientsListOrder;
 use codex_app_server_protocol::RemoteControlClientsListParams;
 use codex_app_server_protocol::RemoteControlClientsListResponse;
 use codex_app_server_protocol::RemoteControlClientsRevokeParams;
 use codex_app_server_protocol::RemoteControlClientsRevokeResponse;
-use codex_login::default_client::create_client_without_request_logging;
+use codex_http_client::CodexHeaderMap;
 use serde::Deserialize;
 use std::io;
 use std::io::ErrorKind;
@@ -61,7 +59,7 @@ enum ClientManagementRequest<'a> {
 
 struct ClientManagementResponse {
     status: axum::http::StatusCode,
-    headers: HeaderMap,
+    headers: CodexHeaderMap,
     body: Vec<u8>,
 }
 
@@ -104,9 +102,9 @@ pub(super) async fn list_remote_control_clients(
     ensure_success_response(status, &headers, &url, &body_preview, "client list")?;
     let response = serde_json::from_slice::<ListRemoteControlClientsResponse>(&body).map_err(
         |err| {
+            let ids = headers.request_id_summary();
             io::Error::other(format!(
-                "failed to parse remote control client list response from `{url}`: HTTP {status}, {}, body: {body_preview}, decode error: {err}",
-                format_headers(&headers)
+                "failed to parse remote control client list response from `{url}`: HTTP {status}, request IDs: {ids}, body: {body_preview}, decode error: {err}"
             ))
         },
     )?;
@@ -185,8 +183,12 @@ async fn send_client_management_request_once(
     request: &ClientManagementRequest<'_>,
     action: &str,
 ) -> io::Result<ClientManagementResponse> {
-    let client = create_client_without_request_logging();
-    let auth_headers = auth.request_headers()?;
+    let endpoint = match request {
+        ClientManagementRequest::List { url, .. } | ClientManagementRequest::Revoke { url } => {
+            url.as_str()
+        }
+    };
+    let (client, auth_headers) = auth.request_context(endpoint).await?;
     let request = match request {
         ClientManagementRequest::List { url, params } => {
             let mut query = Vec::new();
@@ -206,7 +208,9 @@ async fn send_client_management_request_once(
                     .to_string(),
                 ));
             }
-            client.get((*url).clone()).query(&query)
+            let mut url = (*url).clone();
+            url.query_pairs_mut().extend_pairs(query);
+            client.get(url)
         }
         ClientManagementRequest::Revoke { url } => client.delete((*url).clone()),
     };
@@ -215,13 +219,16 @@ async fn send_client_management_request_once(
         .headers(auth_headers)
         .send()
         .await
-        .map_err(|err| io::Error::other(format!("failed to {action}: {err}")))?;
-    let headers = response.headers().clone();
+        .map_err(|error| match error {
+            codex_http_client::HttpError::Policy(_) => super::auth::request_error(error),
+            error => io::Error::other(format!("failed to {action}: {error}")),
+        })?;
+    let headers = response.codex_headers().copy_request_id_headers();
     let status = response.status();
     let body = response
         .bytes()
         .await
-        .map_err(|err| io::Error::other(format!("failed to read {action} response: {err}")))?
+        .map_err(super::auth::request_error)?
         .to_vec();
     Ok(ClientManagementResponse {
         status,
@@ -232,7 +239,7 @@ async fn send_client_management_request_once(
 
 fn ensure_success_response(
     status: axum::http::StatusCode,
-    headers: &HeaderMap,
+    headers: &CodexHeaderMap,
     url: &Url,
     body_preview: &str,
     response_kind: &str,
@@ -246,11 +253,11 @@ fn ensure_success_response(
         404 => ErrorKind::NotFound,
         _ => ErrorKind::Other,
     };
+    let ids = headers.request_id_summary();
     Err(io::Error::new(
         error_kind,
         format!(
-            "remote control {response_kind} failed at `{url}`: HTTP {status}, {}, body: {body_preview}",
-            format_headers(headers)
+            "remote control {response_kind} failed at `{url}`: HTTP {status}, request IDs: {ids}, body: {body_preview}"
         ),
     ))
 }

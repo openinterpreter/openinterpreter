@@ -8,10 +8,12 @@ use codex_core::context::ContextualUserFragment;
 use codex_core::context::GuardianContextMode;
 use codex_core::context::InternalContextSource;
 use codex_core::context::InternalModelContextFragment;
+use codex_core::context::UserGoalUpdate;
 use codex_features::Feature;
 use codex_history::RolloutItem;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::ImageReference;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GuardianAssessmentStatus;
@@ -21,13 +23,14 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
+use codex_protocol_test_support::ContentItemTestExt;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_sandbox;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
@@ -46,10 +49,10 @@ enum PendingReviewChange {
     Compaction,
 }
 
-#[test_case(PendingReviewChange::UserInstruction, GuardianContextMode::ThreadOwned, GuardianAssessmentStatus::Aborted; "new user instruction")]
-#[test_case(PendingReviewChange::VerifiedAnswer, GuardianContextMode::ThreadOwned, GuardianAssessmentStatus::Aborted; "verified answer")]
-#[test_case(PendingReviewChange::UserInstruction, GuardianContextMode::Legacy, GuardianAssessmentStatus::Aborted; "migration user instruction")]
-#[test_case(PendingReviewChange::VerifiedAnswer, GuardianContextMode::Legacy, GuardianAssessmentStatus::Aborted; "migration verified answer")]
+#[test_case(PendingReviewChange::UserInstruction, GuardianContextMode::ThreadOwned, GuardianAssessmentStatus::Denied; "new user instruction")]
+#[test_case(PendingReviewChange::VerifiedAnswer, GuardianContextMode::ThreadOwned, GuardianAssessmentStatus::Denied; "verified answer")]
+#[test_case(PendingReviewChange::UserInstruction, GuardianContextMode::Legacy, GuardianAssessmentStatus::Denied; "migration user instruction")]
+#[test_case(PendingReviewChange::VerifiedAnswer, GuardianContextMode::Legacy, GuardianAssessmentStatus::Denied; "migration verified answer")]
 #[test_case(PendingReviewChange::Compaction, GuardianContextMode::Legacy, GuardianAssessmentStatus::Aborted; "compaction promotes policy")]
 #[test_case(PendingReviewChange::Compaction, GuardianContextMode::ThreadOwned, GuardianAssessmentStatus::Approved; "ordinary compaction preserves review")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -133,6 +136,16 @@ async fn guardian_revalidates_owning_session_before_allow(
                 }
             },
         }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_assistant_message(
+                    "refreshed-review",
+                    r#"{"risk_level":"low","user_authorization":"low","outcome":"deny","rationale":"The user now says not to run the command."}"#,
+                ),
+                responses::ev_completed("refreshed-review"),
+            ]),
+        }],
     ]).await;
     let base_url = format!("{}/v1", streaming_server.uri());
     let server = responses::start_mock_server().await;
@@ -145,11 +158,24 @@ async fn guardian_revalidates_owning_session_before_allow(
             config.model_provider.base_url = Some(base_url);
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.workspace_roots_explicit = false;
+            let permission_profile = PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+                &SandboxPolicy::new_workspace_write_policy(),
+                config.cwd.as_path(),
+            );
             config
-                .set_legacy_sandbox_policy(SandboxPolicy::new_workspace_write_policy())
-                .expect("set sandbox policy");
+                .permissions
+                .can_set_permission_profile(&permission_profile)
+                .expect("set permission profile");
+            config
+                .permissions
+                .set_workspace_roots(vec![config.cwd.clone()]);
+            config
+                .permissions
+                .set_permission_profile(permission_profile)
+                .expect("set permission profile");
+            config.workspace_roots = config.permissions.workspace_roots().to_vec();
             for feature in [
-                Feature::GuardianThreadContext,
                 Feature::CodeMode,
                 Feature::CodeModeInterrupt,
                 Feature::DefaultModeRequestUserInput,
@@ -168,12 +194,14 @@ async fn guardian_revalidates_owning_session_before_allow(
         test.codex = super::guardian_checkpoint_migration::resume(
             &test,
             &test.codex,
-            vec![RolloutItem::Compacted(serde_json::from_value(json!({
-                "message": "old checkpoint",
-                "replacement_history": [{
-                    "type": "compaction", "id": "old", "encrypted_content": "unknown producer"
-                }]
-            }))?)],
+            vec![RolloutItem::Compacted(Box::new(serde_json::from_value(
+                json!({
+                    "message": "old checkpoint",
+                    "replacement_history": [{
+                        "type": "compaction", "id": "old", "encrypted_content": "unknown producer"
+                    }]
+                }),
+            )?))],
         )
         .await?;
     }
@@ -190,7 +218,7 @@ async fn guardian_revalidates_owning_session_before_allow(
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(test.config.cwd.clone())),
+                environments: Some(local_requests(test.config.cwd.clone())),
                 ..Default::default()
             }),
         )
@@ -274,6 +302,16 @@ async fn guardian_revalidates_owning_session_before_allow(
         }
     };
     assert_eq!(status, expected_status);
+    if expected_status == GuardianAssessmentStatus::Denied {
+        let requests = streaming_server.requests().await;
+        let refreshed: Value =
+            serde_json::from_slice(requests.last().expect("fresh Guardian request"))?;
+        assert_eq!(
+            refreshed.pointer("/client_metadata/x-openai-subagent"),
+            Some(&json!("guardian"))
+        );
+        assert!(refreshed.to_string().contains("Do not run the command."));
+    }
     test.codex.shutdown_and_wait().await?;
     streaming_server.shutdown().await;
     Ok(())
@@ -305,10 +343,20 @@ async fn guardian_authorization_revision_survives_compaction_not_user_input() ->
         InternalContextSource::from_static("goal"),
         "Inspecting the deployment.",
     );
-    let notification_text = internal_context.render();
+    let notification_text = internal_context.render().expect_text();
     test.codex
         .inject_response_items(vec![ContextualUserFragment::into(internal_context)])
         .await?;
+    assert_eq!(test.codex.guardian_authorization_version().await, expected);
+
+    // An explicit user goal edit invalidates cached authorization, unlike its continuation.
+    test.codex
+        .record_user_goal_update(UserGoalUpdate::Set {
+            objective: Some("Do not deploy; inspect only.".to_owned()),
+            status: None,
+        })
+        .await?;
+    expected.user_message_revision += 1;
     assert_eq!(test.codex.guardian_authorization_version().await, expected);
 
     // The same text submitted by the user must invalidate, even if it looks internal.

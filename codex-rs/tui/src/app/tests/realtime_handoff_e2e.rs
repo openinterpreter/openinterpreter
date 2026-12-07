@@ -19,6 +19,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 use wiremock::Mock;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
@@ -50,7 +51,16 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
     ])
     .await;
     Mock::given(method("POST"))
-        .and(path("/v1/live"))
+        .and(path("/backend-api/codex/realtime/calls"))
+        .and(header("authorization", "Bearer local-voice-token"))
+        .and(|request: &wiremock::Request| {
+            request.body_json::<serde_json::Value>().is_ok_and(|body| {
+                let session = &body["session"];
+                session["delegation"]["type"] == "client"
+                    && session.get("model").is_none()
+                    && session.pointer("/audio/output/voice").is_none()
+            })
+        })
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("Location", "/v1/live/rtc_tui_handoff")
@@ -91,11 +101,12 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
     let codex_home = tempfile::tempdir()?;
     MockResponsesConfig::new(&model_server.uri())
         .with_root_config(&format!(
-            "experimental_realtime_ws_base_url = {:?}\nexperimental_realtime_webrtc_call_base_url = {:?}",
+            "experimental_realtime_ws_base_url = {:?}",
             realtime_server.uri(),
-            format!("{}/v1", model_server.uri()),
         ))
-        .with_extra_config("[realtime]\nversion = \"v3\"\ntype = \"conversational\"")
+        .with_extra_config(
+            "[realtime]\nversion = \"v3\"\ntype = \"conversational\"\nvoice = \"cedar\"",
+        )
         .write(codex_home.path())?;
     codex_login::login_with_api_key(
         codex_home.path(),
@@ -107,45 +118,72 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
     app.config.sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.path().abs());
     app.config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
     app.config.model = Some("mock-model".to_string());
-    app.config.model_provider_id = "mock_provider".to_string();
-    app.config.model_provider = ModelProviderInfo {
-        name: "Mock provider for test".to_string(),
-        base_url: Some(format!("{}/v1", model_server.uri())),
-        request_max_retries: Some(0),
-        stream_max_retries: Some(0),
-        ..ModelProviderInfo::default()
-    };
+    app.config.model_provider_id = codex_model_provider_info::OPENAI_PROVIDER_ID.to_string();
+    app.config.model_provider =
+        ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", model_server.uri())));
     app.config.experimental_realtime_ws_base_url = Some(realtime_server.uri().to_string());
-    app.config.experimental_realtime_webrtc_call_base_url =
-        Some(format!("{}/v1", model_server.uri()));
 
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let started = app_server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    while app_events.try_recv().is_ok() {}
+    for event in [
+        AppEvent::OpenRealtimeSettings,
+        AppEvent::VoiceControl {
+            thread_id: Some(thread_id),
+            control: crate::app_event::VoiceControl::Toggle,
+        },
+    ] {
+        Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
+        assert_eq!(
+            next_history_message(&mut app_events),
+            "■ Sign in with ChatGPT to use voice chat."
+        );
+    }
+    assert!(!app.chat_widget.has_active_view());
+    assert!(!app.chat_widget.realtime_conversation_is_running());
+
+    super::realtime_requests::use_local_voice_account(&mut app.config, &model_server.uri());
     crate::chatwidget::activate_voice_for_thread(&mut app.chat_widget, thread_id);
     while ops.try_recv().is_ok() {}
-    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let thread = app_server
+        .thread_read(thread_id, /*include_turns*/ false)
+        .await?;
+    let call = app
+        .realtime_call_client
+        .create(&app.config, &thread, "v=offer\r\n".to_string())
+        .await?;
+    assert_eq!(String::from(call.answer_sdp), "v=answer\r\n");
     app_server
-        .thread_realtime_start(
-            thread_id,
-            "v=offer\r\n".to_string(),
-            /*model*/ None,
-            /*voice*/ None,
-        )
+        .thread_realtime_start(thread_id, call.call_id, call.voice_session_id)
         .await?;
     // The sideband fixture sends its delegation after the first outbound request.
     app_server
         .thread_realtime_append_speech(thread_id, "fixture prompt".to_string())
         .await?;
 
+    // Keep the real Core delegation running while another session is visible.
+    let other = app_server.start_thread(&app.config).await?;
+    let other_id = other.session.thread_id;
+    app.replace_chat_widget_with_app_server_thread(
+        &mut tui,
+        other,
+        super::super::session_lifecycle::ThreadAttachPresentation::Fresh,
+        /*initial_user_message*/ None,
+    )
+    .await?;
+    assert_eq!(app.voice_owner_thread_id(), Some(thread_id));
+    assert_eq!(app.chat_widget.thread_id(), Some(other_id));
+
     let mut rendered = Vec::new();
     let speech = timeout(Duration::from_secs(15), async {
         loop {
             tokio::select! {
                 event = app_server.next_event() => {
-                    app.handle_app_server_event(
+                    app.handle_backend_event(
                         &app_server,
                         event.expect("embedded app-server should stay connected"),
                     ).await;
@@ -158,7 +196,7 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
                     }
                     app.handle_event(&mut tui, &mut app_server, event).await?;
                 }
-                op = ops.recv() => {
+                op = ops.recv(), if !ops.is_closed() => {
                     let op = op.expect("TUI command stream should stay open");
                     if matches!(op, Op::RealtimeConversationSpeech { .. }) {
                         break Ok::<_, color_eyre::Report>(op);
@@ -191,6 +229,11 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
             "channel": "speakable"
         })
     );
+    assert_eq!(app.chat_widget.thread_id(), Some(other_id));
+    assert_eq!(app.voice_owner_thread_id(), Some(thread_id));
+    app.select_agent_thread(&mut tui, &mut app_server, thread_id)
+        .await?;
+    assert!(app.chat_widget.realtime_conversation_is_running());
     let rendered = rendered.join("\n");
     assert!(!rendered.contains("PRIVATE REASONING"), "{rendered}");
     assert!(!rendered.contains("PRIVATE COMMENTARY"), "{rendered}");
@@ -211,6 +254,31 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
         "a final answer must be sent only once"
     );
 
+    // Replaying a still-live answer must not duplicate the caption that arrives later.
+    app.chat_widget.handle_server_notification(
+        ServerNotification::ThreadRealtimeTranscriptDone(
+            codex_app_server_protocol::ThreadRealtimeTranscriptDoneNotification {
+                thread_id: thread_id.to_string(),
+                role: "assistant".into(),
+                text: "[ANALYSIS] is the marker you asked about.".into(),
+            },
+        ),
+        /*replay_kind*/ None,
+    );
+    while let Ok(event) = app_events.try_recv() {
+        app.handle_event(&mut tui, &mut app_server, event).await?;
+    }
+    assert_eq!(
+        app.transcript_cells
+            .iter()
+            .flat_map(|cell| cell.display_lines(/*width*/ 100))
+            .filter(|line| line
+                .to_string()
+                .contains("[ANALYSIS] is the marker you asked about."))
+            .count(),
+        1,
+    );
+
     // A typed request on the same live thread must follow the normal visible path.
     app.chat_widget
         .restore_user_message_to_composer(UserMessage::from("typed follow-up"));
@@ -219,18 +287,15 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         ));
-    let typed_op = next_user_turn_op(&mut ops);
-    app.handle_event(&mut tui, &mut app_server, AppEvent::CodexOp(typed_op))
-        .await?;
     let mut typed_rendered = Vec::new();
     timeout(Duration::from_secs(10), async {
         loop {
             tokio::select! {
                 event = app_server.next_event() => {
                     let event = event.expect("embedded app-server should stay connected");
-                    let completed = matches!(&event, AppServerEvent::ServerNotification(notification)
+                    let completed = matches!(&event.event, AppServerEvent::ServerNotification(notification)
                         if matches!(notification.as_ref(), ServerNotification::TurnCompleted(_)));
-                    app.handle_app_server_event(&app_server, event).await;
+                    app.handle_backend_event(&app_server, event).await;
                     app.drain_active_thread_events(&mut tui).await?;
                     if completed {
                         break Ok::<_, color_eyre::Report>(());
@@ -243,7 +308,7 @@ async fn delegated_core_events_keep_private_output_hidden_and_deliver_final_spee
                     }
                     app.handle_event(&mut tui, &mut app_server, event).await?;
                 }
-                op = ops.recv() => {
+                op = ops.recv(), if !ops.is_closed() => {
                     let op = op.expect("TUI command stream should stay open");
                     assert!(!matches!(op, Op::RealtimeConversationSpeech { .. }), "typed answer must not be spoken");
                     app.handle_event(&mut tui, &mut app_server, AppEvent::CodexOp(op)).await?;

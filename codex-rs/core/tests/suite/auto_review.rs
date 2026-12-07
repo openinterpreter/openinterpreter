@@ -1,4 +1,5 @@
 use codex_core::TurnInputRequest;
+use core_test_support::test_codex::local_requests;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use codex_extension_api::ApprovalReviewContributor;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
+use codex_history::RolloutItem;
 use codex_login::CodexAuth;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -36,6 +38,7 @@ use core_test_support::TempDirExt;
 use core_test_support::responses::ev_apply_patch_custom_tool_call;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_sequence;
@@ -44,7 +47,6 @@ use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_sandbox;
 use core_test_support::skip_if_wine_exec;
 use core_test_support::test_codex::TestCodex;
-use core_test_support::test_codex::local_selections;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
@@ -59,7 +61,10 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
-struct ApprovedReviewContributor;
+struct ApprovedReviewContributor {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
 
 impl ApprovalReviewContributor for ApprovedReviewContributor {
     fn decide<'a>(
@@ -67,6 +72,8 @@ impl ApprovalReviewContributor for ApprovedReviewContributor {
         input: &'a codex_extension_api::ApprovalDecisionInput<'_>,
     ) -> ExtensionFuture<'a, Option<codex_extension_api::ApprovalDecision>> {
         Box::pin(async move {
+            self.entered.notify_one();
+            self.release.acquire().await.expect("review gate").forget();
             assert!(input.metrics.is_some());
             assert_eq!(input.action["tool"], "request_permissions");
             Some(codex_extension_api::ApprovalDecision::Allow)
@@ -125,11 +132,19 @@ async fn approval_review_contributor_skips_existing_guardian_model_call() -> Res
     .await;
 
     let mut extensions = ExtensionRegistryBuilder::new();
-    extensions.approval_review_contributor(Arc::new(ApprovedReviewContributor));
+    let reviewer = Arc::new(ApprovedReviewContributor {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(/* permits */ 0),
+    });
+    extensions.approval_review_contributor(reviewer.clone());
     let mut builder = test_codex()
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config
+                .features
+                .enable(Feature::CriticalPathTiming)
+                .expect("critical-path capture is configurable");
             config
                 .features
                 .enable(Feature::RequestPermissionsTool)
@@ -142,6 +157,16 @@ async fn approval_review_contributor_skips_existing_guardian_model_call() -> Res
             text_elements: Vec::new(),
         }]))
         .await?;
+
+    reviewer.entered.notified().await;
+    let observe = codex_core::test_support::observe_turn_timing(&test.codex)
+        .await
+        .expect("active turn");
+    let review_start = std::time::Instant::now();
+    tokio::task::yield_now().await;
+    let review_end = std::time::Instant::now();
+    assert!(review_end > review_start);
+    reviewer.release.add_permits(/* n */ 1);
 
     loop {
         match wait_for_event(&test.codex, |_| true).await {
@@ -156,6 +181,16 @@ async fn approval_review_contributor_skips_existing_guardian_model_call() -> Res
         }
     }
 
+    assert_eq!(
+        observe(review_start, review_end),
+        Some([
+            Duration::ZERO,
+            review_end.duration_since(review_start),
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+        ])
+    );
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
     assert!(
@@ -332,7 +367,10 @@ async fn required_model_bypasses_extension_approval_when_guardian_v2_is_disabled
     let requirements =
         format!("{reviewer_requirements}[auto_review]\nrequired_on_models = [\"{model}\"]\n");
     let mut extensions = ExtensionRegistryBuilder::new();
-    extensions.approval_review_contributor(Arc::new(ApprovedReviewContributor));
+    extensions.approval_review_contributor(Arc::new(ApprovedReviewContributor {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(/* permits */ 1),
+    }));
     let mut builder = test_codex()
         .with_model(model)
         .with_extensions(Arc::new(extensions.build()))
@@ -441,12 +479,12 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
                     "request_permissions",
                     &serde_json::to_string(&permissions_args)?,
                 ),
-                ev_completed("resp-parent-1"),
+                ev_completed_with_tokens("resp-parent-1", /*total_tokens*/ 10),
             ]),
             sse(vec![
                 ev_response_created("resp-parent-2"),
                 ev_apply_patch_custom_tool_call(patch_call_id, patch),
-                ev_completed("resp-parent-2"),
+                ev_completed_with_tokens("resp-parent-2", /*total_tokens*/ 20),
             ]),
             sse(vec![
                 ev_response_created("resp-guardian"),
@@ -460,12 +498,12 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
                     })
                     .to_string(),
                 ),
-                ev_completed("resp-guardian"),
+                ev_completed_with_tokens("resp-guardian", /*total_tokens*/ 7),
             ]),
             sse(vec![
                 ev_response_created("resp-parent-3"),
                 ev_assistant_message("msg-parent", "done"),
-                ev_completed("resp-parent-3"),
+                ev_completed_with_tokens("resp-parent-3", /*total_tokens*/ 30),
             ]),
         ],
     )
@@ -538,7 +576,7 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(cwd_path)),
+                environments: Some(local_requests(cwd_path)),
                 approval_policy: Some(AskForApproval::OnRequest),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -581,9 +619,7 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
         .into_iter()
         .find(|request| {
             request.body_contains_text("auto-review-model-override.txt")
-                && request
-                    .instructions_text()
-                    .starts_with("You are judging one planned coding-agent action.")
+                && request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
         })
         .expect("expected Guardian request for apply_patch");
     assert_eq!(
@@ -591,6 +627,40 @@ async fn remote_model_override_uses_catalog_model_for_strict_auto_review() -> Re
         Some(review_model)
     );
     assert_eq!(guardian_request.path(), "/v1/responses");
+    codex.flush_rollout().await?;
+    let history = codex.load_history(/*include_archived*/ false).await?;
+    let mut agent_totals = Vec::new();
+    let mut reviews = Vec::new();
+    for item in history.items {
+        match item {
+            RolloutItem::TokenUsageRecord(record) => {
+                agent_totals.push(record.thread_token_usage.total_tokens);
+            }
+            RolloutItem::EventMsg {
+                event: EventMsg::RawResponseCompleted(event),
+                ..
+            } => reviews.push(event),
+            _ => {}
+        }
+    }
+    assert_eq!(agent_totals, [10, 30, 60]);
+    assert_eq!(reviews.len(), 1);
+    let attribution = reviews[0].guardian.as_ref().expect("review attribution");
+    assert_eq!(attribution.model, review_model);
+    assert!(!attribution.incomplete_error);
+    assert_eq!(
+        guardian_request.body_json()["client_metadata"]["parent_turn_id"],
+        attribution.parent_turn_id
+    );
+    assert_eq!(reviews[0].response_id, "resp-guardian");
+    assert_eq!(
+        reviews[0].token_usage,
+        Some(codex_protocol::protocol::TokenUsage {
+            input_tokens: 7,
+            total_tokens: 7,
+            ..Default::default()
+        })
+    );
 
     timeout(Duration::from_secs(10), codex.shutdown_and_wait()).await??;
 
@@ -607,14 +677,12 @@ fn remote_model_with_auto_review_override(slug: &str, review_model: &str) -> Mod
             effort: ReasoningEffort::Medium,
             description: ReasoningEffort::Medium.to_string(),
         }],
-        reasoning_control: Default::default(),
-        supports_reasoning_summaries: false,
-        shell_type: ConfigShellToolType::ShellCommand,
+        shell_type: ConfigShellToolType::UnifiedExec,
         visibility: ModelVisibility::List,
         supported_in_api: true,
         input_modalities: default_input_modalities(),
-        used_fallback_model_metadata: false,
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -625,6 +693,8 @@ fn remote_model_with_auto_review_override(slug: &str, review_model: &str) -> Mod
         tool_mode: None,
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
+        multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
         priority: 1,
         additional_speed_tiers: Vec::new(),
         service_tiers: Vec::new(),

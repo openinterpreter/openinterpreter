@@ -1,12 +1,10 @@
 ---
 source: tui/src/history_cell/tests.rs
+assertion_line: 778
 expression: rendered
 ---
-╭───────────────────────────────────────────────────╮
-│ >_ OpenAI Codex (v0.0.40)                         │
-│                                                   │
-│ model:     test-provider gpt-5   /model to change │
-│ directory: /tmp/project                           │
-╰───────────────────────────────────────────────────╯
+
+  >_ OpenAI Codex (v0.0.0)
+     /tmp/project
 
   Tip: Model just became available

@@ -5,6 +5,7 @@ pub(super) const WORKSPACE_NUDGE_VIEW_ID: &str = "workspace-usage-nudge";
 use crate::bottom_pane::ActionableBanner;
 use crate::model_catalog::LUNA_RESERVE_MODEL;
 use codex_app_server_protocol::CodexErrorInfo as AppServerCodexErrorInfo;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use uuid::Uuid;
 
 pub(super) struct PendingCreditsNudge {
@@ -13,7 +14,7 @@ pub(super) struct PendingCreditsNudge {
 }
 
 pub(super) const NUDGE_MODEL_SLUG: &str = crate::model_catalog::LUNA_MODEL;
-pub(super) const RATE_LIMIT_SWITCH_PROMPT_THRESHOLD: f64 = 90.0;
+pub(super) const RATE_LIMIT_SWITCH_PROMPT_THRESHOLD: i32 = 90;
 pub(super) const RATE_LIMIT_SWITCH_PROMPT_VIEW_ID: &str = "rate-limit-switch-prompt";
 
 const RATE_LIMIT_WARNING_THRESHOLDS: [f64; 4] = [50.0, 75.0, 90.0, 95.0];
@@ -65,7 +66,7 @@ impl RateLimitWarningState {
                     limit_label_for_window(secondary_window_minutes, /*is_secondary*/ true);
                 let remaining_percent = 100.0 - threshold;
                 warnings.push(format!(
-                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left. Run /status for a breakdown."
+                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left."
                 ));
             }
         }
@@ -91,7 +92,7 @@ impl RateLimitWarningState {
                     limit_label_for_window(primary_window_minutes, /*is_secondary*/ false);
                 let remaining_percent = 100.0 - threshold;
                 warnings.push(format!(
-                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left. Run /status for a breakdown."
+                    "Heads up, you have less than {remaining_percent:.0}% of your {limit_label} limit left."
                 ));
             }
         }
@@ -151,6 +152,10 @@ pub(super) enum RateLimitSwitchPromptState {
     Idle,
     Pending,
     Shown,
+    Recovering {
+        deadline: Instant,
+        seconds_shown: u64,
+    },
 }
 
 #[derive(Debug)]
@@ -164,8 +169,16 @@ pub(super) fn app_server_rate_limit_error_kind(
     info: &AppServerCodexErrorInfo,
 ) -> Option<RateLimitErrorKind> {
     match info {
-        AppServerCodexErrorInfo::ServerOverloaded => Some(RateLimitErrorKind::ServerOverloaded),
-        AppServerCodexErrorInfo::UsageLimitExceeded => Some(RateLimitErrorKind::UsageLimit),
+        AppServerCodexErrorInfo::ServerOverloaded
+        | AppServerCodexErrorInfo::PolicyCapacityUnavailable => {
+            Some(RateLimitErrorKind::ServerOverloaded)
+        }
+        AppServerCodexErrorInfo::UsageLimitExceeded
+        | AppServerCodexErrorInfo::ApiKeySpendLimitExceeded
+        | AppServerCodexErrorInfo::ProjectSpendLimitExceeded
+        | AppServerCodexErrorInfo::OrganizationSpendLimitExceeded => {
+            Some(RateLimitErrorKind::UsageLimit)
+        }
         AppServerCodexErrorInfo::ResponseTooManyFailedAttempts {
             http_status_code: Some(429),
         } => Some(RateLimitErrorKind::Generic),
@@ -181,6 +194,7 @@ pub(super) fn is_app_server_cyber_policy_error(info: &AppServerCodexErrorInfo) -
 pub(super) enum RateLimitSnapshotSource {
     AccountUsage,
     RollingUpdate,
+    ProviderTurn,
 }
 
 fn has_usable_workspace_credits(credits: &CreditsSnapshot) -> bool {
@@ -188,6 +202,19 @@ fn has_usable_workspace_credits(credits: &CreditsSnapshot) -> bool {
 }
 
 impl ChatWidget {
+    pub(crate) fn quota_provider_id(&self) -> &str {
+        if self.thread_id().is_none()
+            && let Some(provider) = &self.inherited_quota_provider
+        {
+            return provider;
+        }
+        &self.config.model_provider_id
+    }
+
+    pub(crate) fn forget_inherited_quota_provider(&mut self) {
+        self.inherited_quota_provider = None;
+    }
+
     /// Poll more often near exhaustion for every ChatGPT account, independently of experiments.
     pub(crate) fn rate_limit_refresh_interval(&self) -> Option<std::time::Duration> {
         if !self.should_prefetch_rate_limits() {
@@ -232,7 +259,25 @@ impl ChatWidget {
     }
 
     pub(crate) fn on_rate_limit_snapshot(&mut self, snapshot: Option<RateLimitSnapshot>) {
+        if let Some(snapshot) = &snapshot {
+            self.observe_quota_plan(snapshot);
+        }
         self.on_rate_limit_snapshot_from(snapshot, RateLimitSnapshotSource::AccountUsage);
+    }
+
+    pub(crate) fn observe_quota_plan(&mut self, snapshot: &RateLimitSnapshot) {
+        if snapshot
+            .limit_id
+            .as_deref()
+            .is_none_or(|id| id.eq_ignore_ascii_case("codex"))
+            && let Some(plan) = snapshot.plan_type.filter(|plan| *plan != PlanType::Unknown)
+        {
+            self.quota_plan = Some(plan);
+            if self.plan_type != Some(plan) {
+                self.refresh_billing_plan();
+                self.refresh_status_surfaces();
+            }
+        }
     }
 
     pub(crate) fn on_rolling_rate_limit_snapshot(&mut self, snapshot: RateLimitSnapshot) {
@@ -246,7 +291,12 @@ impl ChatWidget {
             self.clear_backend_banner();
         }
         // Rolling app-server notifications are sparse. Preserve metadata learned from the full read.
-        self.on_rate_limit_snapshot_from(Some(snapshot), RateLimitSnapshotSource::RollingUpdate);
+        let source = if self.uses_account_quota() {
+            RateLimitSnapshotSource::RollingUpdate
+        } else {
+            RateLimitSnapshotSource::ProviderTurn
+        };
+        self.on_rate_limit_snapshot_from(Some(snapshot), source);
     }
 
     fn on_rate_limit_snapshot_from(
@@ -282,8 +332,6 @@ impl ChatWidget {
                         balance: credits.balance.clone(),
                     });
             }
-            self.plan_type = snapshot.plan_type.or(self.plan_type);
-
             if is_codex_limit
                 && (matches!(source, RateLimitSnapshotSource::AccountUsage)
                     || snapshot.spend_control_reached.is_some())
@@ -310,16 +358,34 @@ impl ChatWidget {
                     .credits
                     .as_ref()
                     .is_some_and(has_usable_workspace_credits);
-            if is_codex_limit && has_workspace_credits {
+            let used_percent = snapshot
+                .primary
+                .iter()
+                .chain(&snapshot.secondary)
+                .map(|window| window.used_percent)
+                .max();
+            let replenished = matches!(source, RateLimitSnapshotSource::AccountUsage)
+                && !self.usage_notice_state.applying_stale_read
+                && used_percent.is_some_and(|used| used < RATE_LIMIT_SWITCH_PROMPT_THRESHOLD);
+            if is_codex_limit && (has_workspace_credits || replenished) {
                 match self.rate_limit_switch_prompt {
                     RateLimitSwitchPromptState::Pending => {
                         self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Idle;
+                    }
+                    RateLimitSwitchPromptState::Shown if replenished => {
+                        let now = Instant::now();
+                        self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Recovering {
+                            deadline: now + Duration::from_secs(/*secs*/ 5),
+                            seconds_shown: 0,
+                        };
+                        self.tick_rate_limit_recovery_prompt(now);
                     }
                     RateLimitSwitchPromptState::Shown => {
                         self.bottom_pane
                             .dismiss_view_by_id(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID);
                     }
-                    RateLimitSwitchPromptState::Idle => {}
+                    RateLimitSwitchPromptState::Idle
+                    | RateLimitSwitchPromptState::Recovering { .. } => {}
                 }
             }
             let should_warn_about_rate_limit_usage = is_codex_limit && !has_workspace_credits;
@@ -347,51 +413,89 @@ impl ChatWidget {
                 vec![]
             };
 
-            let high_usage = is_codex_limit
-                && (snapshot
-                    .secondary
-                    .as_ref()
-                    .map(|w| f64::from(w.used_percent) >= RATE_LIMIT_SWITCH_PROMPT_THRESHOLD)
-                    .unwrap_or(false)
-                    || snapshot
-                        .primary
-                        .as_ref()
-                        .map(|w| f64::from(w.used_percent) >= RATE_LIMIT_SWITCH_PROMPT_THRESHOLD)
-                        .unwrap_or(false));
-
-            if high_usage
-                && !has_workspace_credits
+            if used_percent.is_some_and(|used| used >= RATE_LIMIT_SWITCH_PROMPT_THRESHOLD)
+                && should_warn_about_rate_limit_usage
+                && self.quota_provider_id() == OPENAI_PROVIDER_ID
                 && !self.rate_limit_switch_prompt_hidden()
                 && self.current_model() != NUDGE_MODEL_SLUG
-                && !matches!(
+                && matches!(
                     self.rate_limit_switch_prompt,
-                    RateLimitSwitchPromptState::Shown
+                    RateLimitSwitchPromptState::Idle
                 )
             {
                 self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Pending;
             }
 
-            // /wham/usage identifies ordinary and additional model limits separately. Streamed
-            // updates still drive warnings/recovery above, but must not overwrite status data.
-            if matches!(source, RateLimitSnapshotSource::AccountUsage) {
+            // Custom providers can also use a saved API key through the OpenAI auth
+            // path. They have no ChatGPT account read to populate /status.
+            let provider_turn = match source {
+                RateLimitSnapshotSource::ProviderTurn => true,
+                RateLimitSnapshotSource::RollingUpdate => {
+                    self.quota_provider_id() != OPENAI_PROVIDER_ID
+                        && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
+                }
+                RateLimitSnapshotSource::AccountUsage => false,
+            };
+            if matches!(source, RateLimitSnapshotSource::AccountUsage) || provider_turn {
                 let limit_label = snapshot
                     .limit_name
                     .clone()
                     .unwrap_or_else(|| limit_id.clone());
-                let display =
-                    rate_limit_snapshot_display_for_limit(&snapshot, limit_label, Local::now());
+                let mut display = rate_limit_snapshot_display_for_limit(
+                    &snapshot,
+                    limit_label,
+                    Local::now(),
+                    self.clock_format,
+                );
+                if provider_turn
+                    && let Some(previous) = self.rate_limit_snapshots_by_limit_id.remove(&limit_id)
+                {
+                    for (current, prior) in [
+                        (&mut display.primary, previous.primary),
+                        (&mut display.secondary, previous.secondary),
+                    ] {
+                        let Some(prior) = prior else { continue };
+                        let Some(window) = current else {
+                            // Only the omitted window retains its original age.
+                            display.captured_at = display.captured_at.min(prior.captured_at);
+                            *current = Some(prior);
+                            continue;
+                        };
+                        window.window_minutes = window.window_minutes.or(prior.window_minutes);
+                        if window.window_minutes == prior.window_minutes
+                            && window.resets_at_unix.is_none()
+                            && prior
+                                .resets_at_unix
+                                .is_some_and(|reset| reset > window.captured_at.timestamp())
+                        {
+                            window.resets_at_unix = prior.resets_at_unix;
+                            window.resets_at = prior.resets_at;
+                        }
+                    }
+                    display.credits = display.credits.or(previous.credits);
+                    display.individual_limit =
+                        display.individual_limit.or(previous.individual_limit);
+                    if snapshot.limit_name.is_none() {
+                        display.limit_name = previous.limit_name;
+                    }
+                }
                 self.rate_limit_snapshots_by_limit_id
                     .insert(limit_id, display);
             }
 
             if !warnings.is_empty() {
-                for warning in warnings {
-                    self.add_to_history(history_cell::new_usage_warning_event(warning));
+                for mut warning in warnings {
+                    if !matches!(source, RateLimitSnapshotSource::ProviderTurn) {
+                        warning.push_str(" Run /status for a breakdown.");
+                    }
+                    self.add_to_history(history_cell::new_visible_warning_event(warning));
                 }
                 self.request_redraw();
             }
         } else {
             self.rate_limit_snapshots_by_limit_id.clear();
+            self.quota_plan = None;
+            self.refresh_billing_plan();
             self.codex_rate_limit_reached_type = None;
             self.codex_spend_control_reached = None;
         }
@@ -404,16 +508,20 @@ impl ChatWidget {
         self.refresh_status_line();
     }
 
-    pub(super) fn stop_rate_limit_poller(&mut self) {}
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn prefetch_rate_limits(&mut self) {
-        self.stop_rate_limit_poller();
+    pub(crate) fn uses_account_quota(&self) -> bool {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            return self.requires_openai_auth;
+        }
+        // The server authenticated the quota read, but its default provider may differ
+        // from the one serving this thread.
+        self.config
+            .model_providers
+            .get(self.quota_provider_id())
+            .is_some_and(codex_model_provider::provider_uses_first_party_auth_path)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn should_prefetch_rate_limits(&self) -> bool {
-        self.requires_openai_auth && self.has_chatgpt_account
+    pub(crate) fn should_prefetch_rate_limits(&self) -> bool {
+        self.requires_openai_auth && self.has_chatgpt_account && self.uses_account_quota()
     }
 
     fn lower_cost_preset(&self) -> Option<ModelPreset> {
@@ -432,7 +540,12 @@ impl ChatWidget {
     }
 
     pub(super) fn maybe_show_pending_rate_limit_prompt(&mut self) {
-        if self.has_applicable_backend_banner() {
+        if self.has_applicable_backend_banner()
+            || matches!(
+                self.rate_limit_switch_prompt,
+                RateLimitSwitchPromptState::Recovering { .. }
+            )
+        {
             return;
         }
         if self.rate_limit_switch_prompt_hidden()
@@ -455,6 +568,48 @@ impl ChatWidget {
         }
     }
 
+    pub(super) fn tick_rate_limit_recovery_prompt(&mut self, now: Instant) {
+        let RateLimitSwitchPromptState::Recovering {
+            deadline,
+            seconds_shown,
+        } = &mut self.rate_limit_switch_prompt
+        else {
+            return;
+        };
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            self.bottom_pane
+                .dismiss_view_by_id(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID);
+            self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Shown;
+            return;
+        }
+        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        if *seconds_shown != seconds {
+            let unit = if seconds == 1 { "second" } else { "seconds" };
+            let params = SelectionViewParams {
+                view_id: Some(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID),
+                title: Some("You’re no longer close to your usage limit.".into()),
+                subtitle: Some(format!("Dismissing in {seconds} {unit}…")),
+                items: vec![SelectionItem {
+                    name: "Dismiss".into(),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                }],
+                ..SelectionViewParams::picker()
+            };
+            if !self
+                .bottom_pane
+                .replace_selection_view_if_present(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID, params)
+            {
+                self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Shown;
+                return;
+            }
+            *seconds_shown = seconds;
+        }
+        self.bottom_pane
+            .request_redraw_in(remaining - Duration::from_secs(seconds - 1));
+    }
+
     fn open_rate_limit_switch_prompt(&mut self, preset: ModelPreset) {
         let switch_model = preset.model;
         let switch_model_for_events = switch_model.clone();
@@ -472,7 +627,6 @@ impl ChatWidget {
                 /*summary*/ None,
                 /*service_tier*/ None,
                 /*collaboration_mode*/ None,
-                /*personality*/ None,
             )));
             tx.send(AppEvent::UpdateModel(switch_model_for_events.clone()));
             tx.send(AppEvent::UpdateReasoningEffort(Some(
@@ -486,7 +640,7 @@ impl ChatWidget {
             tx.send(AppEvent::PersistRateLimitSwitchPromptHidden);
         })];
         let description = if preset.description.is_empty() {
-            Some("Uses fewer credits for upcoming turns.".to_string())
+            Some("Uses fewer credits for upcoming turns".to_string())
         } else {
             Some(preset.description)
         };
@@ -513,7 +667,7 @@ impl ChatWidget {
             SelectionItem {
                 name: "Keep current model (never show again)".to_string(),
                 description: Some(
-                    "Hide future rate limit reminders about switching models.".to_string(),
+                    "Hide future rate limit reminders about switching models".to_string(),
                 ),
                 selected_description: None,
                 is_current: false,
@@ -563,9 +717,8 @@ impl ChatWidget {
                 ..Default::default()
             },
             SelectionItem {
-                name: "No".to_string(),
+                name: "No (default)".to_string(),
                 display_shortcut: Some(key_hint::plain(KeyCode::Char('n')).into()),
-                is_default: true,
                 dismiss_on_select: true,
                 ..Default::default()
             },

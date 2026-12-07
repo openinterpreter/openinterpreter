@@ -14,15 +14,13 @@ workspace = true
 
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
-codex-api = { workspace = true }
-codex-collaboration-mode-templates = { workspace = true }
 codex-http-client = { workspace = true }
 codex-login = { workspace = true }
-codex-model-provider-info = { workspace = true }
 codex-otel = { workspace = true }
 codex-product-info = { workspace = true }
 codex-protocol = { workspace = true }
 codex-prompts = { workspace = true }
+codex-utils-cached-str = { workspace = true }
 codex-utils-output-truncation = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -30,6 +28,7 @@ tokio = { workspace = true, features = ["fs", "sync", "time"] }
 tracing = { workspace = true, features = ["log"] }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true }
 pretty_assertions = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

@@ -5,16 +5,12 @@ usage() {
   cat <<'EOF'
 Usage: build-codex-package-archive.sh \
   --target <rust-target> \
-  --bundle <primary|app-server|open-interpreter> \
+  --bundle <primary|app-server> \
   --entrypoint-dir <dir> \
   --archive-dir <dir> \
   [--bwrap-bin <path>] \
   [--code-mode-host-bin <path>] \
   [--rg-bin <path>] \
-  [--zsh-bin <path>] \
-  [--zsh-manifest <path>] \
-  [--llama-server-bin <path>] \
-  [--llama-server-sha256 <hex>] \
   [--codex-command-runner-bin <path>] \
   [--codex-windows-sandbox-setup-bin <path>] \
   [--voice-release-dir <path> --release-version <release-version>] \
@@ -65,22 +61,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --rg-bin)
       resource_args+=(--rg-bin "${2:?--rg-bin requires a value}")
-      shift 2
-      ;;
-    --zsh-bin)
-      resource_args+=(--zsh-bin "${2:?--zsh-bin requires a value}")
-      shift 2
-      ;;
-    --zsh-manifest)
-      resource_args+=(--zsh-manifest "${2:?--zsh-manifest requires a value}")
-      shift 2
-      ;;
-    --llama-server-bin)
-      resource_args+=(--llama-server-bin "${2:?--llama-server-bin requires a value}")
-      shift 2
-      ;;
-    --llama-server-sha256)
-      resource_args+=(--llama-server-sha256 "${2:?--llama-server-sha256 requires a value}")
       shift 2
       ;;
     --codex-command-runner-bin)
@@ -143,11 +123,6 @@ case "$bundle" in
     entrypoint="codex-app-server"
     archive_stem="codex-app-server-package"
     ;;
-  open-interpreter)
-    variant="open-interpreter"
-    entrypoint="codex"
-    archive_stem="open-interpreter-package"
-    ;;
   *)
     echo "No Codex package variant for bundle: $bundle" >&2
     exit 1
@@ -160,6 +135,8 @@ case "$target" in
     exe_suffix=".exe"
     ;;
 esac
+
+resource_args+=(--exec-server-bin "${entrypoint_dir%/}/codex-exec-server${exe_suffix}")
 
 code_mode_host_bin="${entrypoint_dir%/}/codex-code-mode-host${exe_suffix}"
 if [[ "$code_mode_host_bin_provided" == "false" && -f "$code_mode_host_bin" ]]; then

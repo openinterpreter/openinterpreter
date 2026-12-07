@@ -1,11 +1,27 @@
 use crate::FeatureConfig;
 use crate::FeatureToml;
-use codex_network_proxy::CredentialProviderConfig;
+use codex_network_policy_types::CredentialProviderConfig;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_utils_redacted_string::RedactedString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+use std::num::NonZeroUsize;
+
+/// Connection settings for a remote message board.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteMessageBoardConfigToml {
+    pub url: String,
+    /// Board credential supplied directly by a runtime config override.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token: Option<RedactedString>,
+    /// Read the credential from this environment variable instead of bearer_token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bearer_token_env_var: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +34,29 @@ pub struct ToolRegistryConfigToml {
     pub turn_metadata_includes_tool_info: Option<bool>,
 }
 
+/// Controls which agents can send async user messages and how they call the tool.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SendMessageToUserAsyncConfigToml {
+    /// Sets the root agent's feature flag, just like the plain boolean shorthand.
+    /// The model catalog can still enable the tool for the root when this is false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root_agent: Option<bool>,
+    /// Allow spawned subagents to use the tool independently of `root_agent`
+    /// and the model catalog. Defaults to false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<bool>,
+    /// Keep async user messages top-level only (default). Set to false to follow the session's tool mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct_only: Option<bool>,
+}
+
+impl FeatureConfig for SendMessageToUserAsyncConfigToml {
+    fn enabled(&self) -> Option<bool> {
+        self.root_agent
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CodeModeConfigToml {
@@ -26,7 +65,7 @@ pub struct CodeModeConfigToml {
     /// Default yield timeout for code-mode exec calls, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_exec_yield_time_ms: Option<u64>,
-    /// Maximum yield timeout for code-mode cells, in milliseconds.
+    /// Maximum yield timeout for code-mode exec calls, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_exec_yield_time_ms: Option<u64>,
     /// Show handler duration, code-mode host duration, and harness overhead
@@ -34,6 +73,10 @@ pub struct CodeModeConfigToml {
     /// Experimental: this option and the response format may change or be removed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub experimental_show_cell_overhead: Option<bool>,
+    /// Maximum UTF-8 bytes per rendered tool input type, with a 16,000-byte minimum and default.
+    /// For ordinary MCP tools, this is also at least their server's explicitly configured input limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_input_schema_max_bytes: Option<NonZeroUsize>,
     /// Exact tool namespaces to omit from the code-mode nested tool surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_tool_namespaces: Option<Vec<String>>,
@@ -129,17 +172,55 @@ pub struct GuardianV2ReviewScopeConfigToml {
     pub sandboxed_exec_commands: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianElasticSectionConfigToml {
+    /// Exact Code Mode tool names for the transcript_selected_exec_results section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_tool_names: Vec<String>,
+    pub min_total_section_tokens: usize,
+    pub max_section_entry_tokens: usize,
+    /// Upper bound for the section's allocation.
+    /// Omit to use the global request budget as the upper bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_total_section_tokens: Option<usize>,
+}
+
 /// User-configurable prompt, approval, and context settings for Guardian v2.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GuardianV2ConfigToml {
+    /// Enable elastic allocation for asynchronous Guardian requests. Defaults to false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_elastic_budgeting: Option<bool>,
+    /// Section limits validated when asynchronous elastic budgeting is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_elastic_sections: Option<BTreeMap<String, GuardianElasticSectionConfigToml>>,
+    /// Enable elastic allocation for synchronous Guardian requests. Defaults to false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_elastic_budgeting: Option<bool>,
+    /// Named section limits, decoded and validated by Guardian when the switch is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_elastic_sections: Option<BTreeMap<String, GuardianElasticSectionConfigToml>>,
+    /// Transcript encoding for synchronous Guardian review and asynchronous scoring. Defaults to line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_mode: Option<codex_protocol::TranscriptFormat>,
+    /// Deprecated and ignored; asynchronous classification always uses conversations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub async_classifier_mode: Option<codex_protocol::openai_models::AsyncClassifierMode>,
+    /// Soft reset limit for retained async history. Defaults to 100,000 tokens.
+    /// If a fresh review reaches this limit, projected input may grow up to 20,000
+    /// tokens beyond that review's reported usage. Even a limit of 1 can allow reuse.
+    /// The model's input limit still applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    pub async_classifier_conversation_token_limit: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     /// Legacy setting retained for config compatibility; the backend now controls Guardian billing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub free_guardian: Option<bool>,
-    /// Use thread-owned context for sync and async Guardian. Defaults to false.
-    /// Independent of the Guardian v2 `enabled` toggle.
+    /// Deprecated and ignored; thread-owned Guardian context is always enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_context: Option<bool>,
     /// Persist reviewed actions and risk scores to rollout files for debugging.
@@ -200,6 +281,11 @@ where
     }
 
     let transcript = config.transcript.as_ref();
+    if config.async_classifier_conversation_token_limit == Some(0) {
+        return Err(serde::de::Error::custom(
+            "Guardian v2 async_classifier_conversation_token_limit must be positive",
+        ));
+    }
     let message_entry = transcript.and_then(|value| value.max_message_entry_tokens);
     let tool_entry = transcript.and_then(|value| value.max_tool_entry_tokens);
     let message_total = transcript.and_then(|value| value.max_message_transcript_tokens);
@@ -253,6 +339,72 @@ where
     Ok(feature)
 }
 
+/// User-configurable settings for Guardian V3.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianV3ConfigToml {
+    /// Maximum evidence per root shadow board in MiB. Defaults to 32. Ignored in project config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_board_limit_mib: Option<NonZeroU32>,
+    /// Defaults to true for shadow boards and false for live boards. False disables shadow reviews.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_board_in_memory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Run shadow reviews alongside Guardian V2 without changing approval decisions. Ignored in project config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub housekeeper: Option<GuardianV3HousekeeperConfigToml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<GuardianV3ReviewerConfigToml>,
+    /// Maximum estimated tokens per custom routing or retrieval prompt. Unset means uncapped. Ignored in project config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_instruction_tokens: Option<usize>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianV3HousekeeperConfigToml {
+    /// Guidance for grouping originals into channels and describing their topics. Ignored in project config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_instructions: Option<String>,
+    /// Size limit for one routing batch. Defaults to 100,000 estimated tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_limit: Option<GuardianV3HousekeeperBatchLimit>,
+    /// Time budget for routing one batch, in milliseconds. Defaults to 90,000.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_timeout_ms: Option<NonZeroU32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[serde(
+    tag = "mode",
+    content = "limit",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum GuardianV3HousekeeperBatchLimit {
+    /// Estimated tokens in the serialized channel catalog and new evidence.
+    Tokens(NonZeroU32),
+    /// Number of new evidence records, counting each tool call and result separately.
+    Messages(NonZeroU32),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GuardianV3ReviewerConfigToml {
+    /// Guidance for searching the Guardian board and managing channel subscriptions. Ignored in project config.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retrieval_instructions: Option<String>,
+}
+
+impl FeatureConfig for GuardianV3ConfigToml {
+    fn enabled(&self) -> Option<bool> {
+        self.enabled
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MultiAgentV2ConfigToml {
@@ -282,6 +434,10 @@ pub struct MultiAgentV2ConfigToml {
     /// Overrides inherited developer instructions for subagents without role-specific instructions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_developer_instructions: Option<String>,
+    /// Preserve the parent's model-visible history on full forks and append child instructions.
+    /// Defaults to true. Legacy compaction without a reusable context baseline still rebuilds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preserve_fork_prefix: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_agent_mode_hint_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -293,9 +449,27 @@ pub struct MultiAgentV2ConfigToml {
     /// corresponding guidance to root and subagent usage hints.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expose_spawn_agent_model_overrides: Option<bool>,
+    /// Allow V1 and V2 `spawn_agent` to select a `service_tier` for one child. Defaults to false.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expose_spawn_agent_service_tier: Option<bool>,
     /// Expose the multi-agent v2 `wait_agent` tool.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait_agent_enabled: Option<bool>,
+    /// Let a subagent finish its current output item while cancelling tools immediately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupt_at_item_boundary: Option<bool>,
+    /// Hide native multi-agent tools while retaining the V2 runtime for host-provided tools.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_native_tools: Option<bool>,
+    /// Disable direct messages. V2 still delivers child results automatically. V3 workers need `post` to report results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_direct_message: Option<bool>,
+    /// Keep the message board in memory for a training session, including ephemeral sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_board_in_memory: Option<bool>,
+    /// Use a session-scoped remote board instead of local storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_board_remote: Option<RemoteMessageBoardConfigToml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub non_code_mode_only: Option<bool>,
 }
@@ -328,6 +502,9 @@ pub struct TokenBudgetConfigToml {
     /// Whether to expose the built-in history and notes extension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub use_history_notes_extension: Option<bool>,
+    /// Render the context window and its hints as an agent.thread_hint tool output.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window_as_tool_output: Option<bool>,
     /// Number of tokens remaining before auto-compaction when the wrap-up reminder is emitted.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
@@ -360,11 +537,25 @@ impl FeatureConfig for TokenBudgetConfigToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RolloutBudgetConfigToml {
+    /// Stop when the shared budget is exhausted. Defaults to true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enforce_limit: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    // TODO: Remove limit_tokens once clients write limit_budget and persisted thread configs have migrated.
+    /// Positive whole-token allowance. Set either limit_tokens or limit_budget.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub limit_tokens: Option<i64>,
+    /// Positive, finite allowance in budget units. Set either limit_tokens or limit_budget.
+    /// Spending exactly this amount is allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "positive_budget_limit_schema")]
+    pub limit_budget: Option<f64>,
+    /// Restate the balance when a thread starts or its context is compacted.
+    /// Defaults to true. Set false with an empty threshold list for no budget reminders.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder_at_context_start: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// Remaining weighted-token values that trigger reminders when crossed.
     pub reminder_at_remaining_tokens: Option<Vec<i64>>,
@@ -374,6 +565,14 @@ pub struct RolloutBudgetConfigToml {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 0.0))]
     pub prefill_token_weight: Option<f64>,
+}
+
+fn positive_budget_limit_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    let mut schema = f64::json_schema(generator).into_object();
+    schema.number().exclusive_minimum = Some(0.0);
+    schema.into()
 }
 
 impl FeatureConfig for RolloutBudgetConfigToml {
@@ -467,6 +666,9 @@ pub struct NetworkProxyConfigToml {
     pub proxy_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_socks5: Option<bool>,
+    /// Route outbound TCP from managed Linux sandbox commands through the managed SOCKS5 proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transparent_tcp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socks_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -519,4 +721,23 @@ pub enum NetworkProxyDomainPermissionToml {
 pub enum NetworkProxyUnixSocketPermissionToml {
     Allow,
     Deny,
+}
+
+/// Background compaction settings. A threshold alone does not enable the feature.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AsyncCompactionConfigToml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Percentage of the model's full context window that starts background compaction.
+    /// Defaults to 65; valid values are 1–100, including when disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 100))]
+    pub model_async_compact_threshold_percent: Option<u8>,
+}
+
+impl FeatureConfig for AsyncCompactionConfigToml {
+    fn enabled(&self) -> Option<bool> {
+        self.enabled
+    }
 }

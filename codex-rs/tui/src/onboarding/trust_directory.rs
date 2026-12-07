@@ -43,7 +43,9 @@ pub(crate) struct TrustDirectoryWidget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrustCancelAction {
     Quit,
+    StartupOverview,
     AgentsOverview,
+    CurrentTask,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +92,10 @@ impl WidgetRef for &TrustDirectoryWidget {
             (
                 match self.cancel {
                     TrustCancelAction::Quit => "Quit",
-                    TrustCancelAction::AgentsOverview => "Back to Agent Command Center",
+                    TrustCancelAction::StartupOverview | TrustCancelAction::AgentsOverview => {
+                        "Back to Agent Command Center"
+                    }
+                    TrustCancelAction::CurrentTask => "Keep current directory",
                 },
                 TrustDirectorySelection::Quit,
             ),
@@ -116,25 +121,34 @@ impl WidgetRef for &TrustDirectoryWidget {
             children.push((1, RenderableItem::Borrowed(&"")));
         }
 
+        let mut hints = Line::from(vec![
+            keys::CONFIRM[0].into(),
+            if self.show_windows_create_sandbox_hint && !self.restricted {
+                " continue and create sandbox".dim()
+            } else {
+                " continue".dim()
+            },
+            " · ".dim(),
+            keys::CANCEL[0].into(),
+            match self.cancel {
+                TrustCancelAction::Quit => " quit",
+                TrustCancelAction::StartupOverview | TrustCancelAction::AgentsOverview => " back",
+                TrustCancelAction::CurrentTask => " cancel",
+            }
+            .dim(),
+        ]);
+        if self.cancel == TrustCancelAction::StartupOverview {
+            let quit = Line::from(vec![" · ".dim(), keys::QUIT[1].into(), " quit".dim()]);
+            // A wrapped footer can take the last available row from the trust target.
+            if hints.width() + quit.width() <= usize::from(area.width.saturating_sub(4)) {
+                hints.spans.extend(quit.spans);
+            }
+        }
         children.push((
             0,
-            Paragraph::new(Line::from(vec![
-                keys::CONFIRM[0].into(),
-                if self.show_windows_create_sandbox_hint && !self.restricted {
-                    " continue and create sandbox".dim()
-                } else {
-                    " continue".dim()
-                },
-                " · ".dim(),
-                keys::CANCEL[0].into(),
-                match self.cancel {
-                    TrustCancelAction::Quit => " quit",
-                    TrustCancelAction::AgentsOverview => " back",
-                }
-                .dim(),
-            ]))
-            .wrap(Wrap { trim: false })
-            .inset(Insets::vh(/*v*/ 0, /*h*/ 2)),
+            Paragraph::new(hints)
+                .wrap(Wrap { trim: false })
+                .inset(Insets::vh(/*v*/ 0, /*h*/ 2)),
         ));
         children.push((1, RenderableItem::Borrowed(&"")));
 
@@ -270,6 +284,7 @@ mod tests {
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyEventKind;
     use crossterm::event::KeyModifiers;
+    use itertools::Itertools;
     use pretty_assertions::assert_eq;
     use ratatui::Terminal;
     use std::path::PathBuf;
@@ -342,6 +357,8 @@ mod tests {
     #[test]
     fn renders_snapshot_for_git_repo() {
         let mut widget = widget(/*error*/ None);
+        widget.cwd = PathBuf::from(r"C:\Example\Project");
+        widget.trust_target = widget.cwd.clone();
         widget.show_windows_create_sandbox_hint = true;
 
         let mut terminal =
@@ -350,7 +367,41 @@ mod tests {
             .draw(|f| (&widget).render_ref(f.area(), f.buffer_mut()))
             .expect("draw");
 
+        let screen = terminal.backend().to_string();
+        insta::assert_snapshot!(screen.lines().map(str::trim_end).join("\n"));
+    }
+
+    #[test]
+    fn distinct_trust_targets_remain_visible() {
+        for (cwd, target) in [
+            (r"C:\Example\Project\nested", r"c:\example\project"),
+            (r"C:\Example\Project", r"c:\example\project"),
+            ("/workspace/Project", "/workspace/project"),
+        ] {
+            let mut widget = widget(/*error*/ None);
+            widget.cwd = cwd.into();
+            widget.trust_target = target.into();
+            let mut terminal =
+                Terminal::new(VT100Backend::new(/*width*/ 70, /*height*/ 18)).expect("terminal");
+            terminal
+                .draw(|f| (&widget).render_ref(f.area(), f.buffer_mut()))
+                .expect("draw");
+            assert!(terminal.backend().to_string().contains(target));
+        }
+    }
+
+    #[test]
+    fn directory_change_consent_can_keep_current_directory() {
+        let mut widget = widget(/*error*/ None);
+        widget.cancel = TrustCancelAction::CurrentTask;
+        let mut terminal =
+            Terminal::new(VT100Backend::new(/*width*/ 70, /*height*/ 18)).expect("terminal");
+        terminal
+            .draw(|f| (&widget).render_ref(f.area(), f.buffer_mut()))
+            .expect("draw");
         insta::assert_snapshot!(terminal.backend());
+        widget.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(widget.should_quit());
     }
 
     #[test]
@@ -358,7 +409,7 @@ mod tests {
         let widget = TrustDirectoryWidget {
             restricted: false,
             existing_task: false,
-            cancel: TrustCancelAction::AgentsOverview,
+            cancel: TrustCancelAction::StartupOverview,
             cwd: PathBuf::from("/srv/remote/project/nested"),
             trust_target: PathBuf::from("/srv/remote/project"),
             ..widget(/*error*/ None)

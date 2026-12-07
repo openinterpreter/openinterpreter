@@ -2,13 +2,14 @@
 source: tui/src/app/agent_center_tests.rs
 expression: rendered
 ---
-  Agent command center  Group: Projec…
+  Command Center  by Project
    All 1   Needs you 0   Working 0   ›
   ────────────────────────────────────
   Rename › 界 界 界 界 界 界 界 日 本 語  é 👩‍💻
       Tasks
   /tmp/project  1
   › ○ Retained task
+      Ready
 
 
 
@@ -18,5 +19,4 @@ expression: rendered
 
 
 
-
-  esc back  enter rename
+  esc back · enter rename

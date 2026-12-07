@@ -14,7 +14,6 @@ use codex_http_client::ClientRouteClass;
 use codex_http_client::RouteAwareClientPool;
 use codex_install_context::InstallContext;
 use codex_install_context::InstallMethod;
-use codex_product_info::Product;
 use http::Method;
 use serde::Deserialize;
 #[cfg(target_os = "macos")]
@@ -34,6 +33,7 @@ use super::network;
 const MAX_VERSION_RESPONSE_BYTES: usize = 1024 * 1024;
 
 const VERSION_FILE_NAME: &str = "version.json";
+const GITHUB_LATEST_RELEASE_URL: &str = "https://api.github.com/repos/openai/codex/releases/latest";
 const HOMEBREW_CASK_API_URL: &str = "https://formulae.brew.sh/api/cask/codex.json";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 const DESKTOP_UPDATE_URL: &str = "https://persistent.oaistatic.com/codex-app-prod/appcast-x64.xml";
@@ -75,7 +75,7 @@ pub(super) async fn updates_check(config: &Config) -> DoctorCheck {
         ClientRouteClass::Other,
     );
 
-    match fetch_latest_version(&client, &install_context, Product::current()).await {
+    match fetch_latest_version(&client, &install_context).await {
         Ok(latest_version) => {
             details.push(format!("latest version: {latest_version}"));
             if is_newer(&latest_version, env!("CARGO_PKG_VERSION")) == Some(true) {
@@ -399,45 +399,30 @@ fn update_action_label(context: &InstallContext) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LatestVersionSource {
-    GitHub(&'static str),
-    Homebrew,
-}
-
 async fn fetch_latest_version(
     client: &RouteAwareClientPool,
     context: &InstallContext,
-    product: Product,
 ) -> Result<String, String> {
-    match latest_version_source(context, product) {
-        LatestVersionSource::Homebrew => fetch_homebrew_cask_version(client).await,
-        LatestVersionSource::GitHub(url) => fetch_latest_github_release_version(client, url).await,
-    }
-}
-
-fn latest_version_source(context: &InstallContext, product: Product) -> LatestVersionSource {
     match &context.method {
-        InstallMethod::Brew => LatestVersionSource::Homebrew,
+        InstallMethod::Brew => fetch_homebrew_cask_version(client).await,
         InstallMethod::Npm
         | InstallMethod::Bun
         | InstallMethod::VitePlus
         | InstallMethod::Pnpm
         | InstallMethod::Standalone { .. }
-        | InstallMethod::Other => LatestVersionSource::GitHub(product.latest_release_url()),
+        | InstallMethod::Other => fetch_latest_github_release_version(client).await,
     }
 }
 
 async fn fetch_latest_github_release_version(
     client: &RouteAwareClientPool,
-    latest_release_url: &str,
 ) -> Result<String, String> {
     #[derive(Deserialize)]
     struct ReleaseInfo {
         tag_name: String,
     }
 
-    let info = http_get_json::<ReleaseInfo>(client, latest_release_url).await?;
+    let info = http_get_json::<ReleaseInfo>(client, GITHUB_LATEST_RELEASE_URL).await?;
     info.tag_name
         .strip_prefix("rust-v")
         .map(str::to_string)
@@ -721,31 +706,6 @@ mod tests {
                 package_layout: None,
             }),
             "manual or unknown"
-        );
-    }
-}
-
-#[cfg(test)]
-mod product_channel_tests {
-    use super::*;
-
-    #[test]
-    fn update_probe_uses_the_running_product_release_channel() {
-        let context = InstallContext {
-            method: InstallMethod::Other,
-            package_layout: None,
-        };
-        assert_eq!(
-            latest_version_source(&context, Product::Codex),
-            LatestVersionSource::GitHub(
-                "https://api.github.com/repos/openai/codex/releases/latest"
-            )
-        );
-        assert_eq!(
-            latest_version_source(&context, Product::OpenInterpreter),
-            LatestVersionSource::GitHub(
-                "https://api.github.com/repos/openinterpreter/openinterpreter/releases/latest"
-            )
         );
     }
 }

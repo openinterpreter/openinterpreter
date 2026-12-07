@@ -1,5 +1,8 @@
 mod streamable_http_test_support;
 
+#[path = "streamable_http_recovery/telemetry_tests.rs"]
+mod telemetry_tests;
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -200,6 +203,28 @@ async fn streamable_http_tools_list_retries_transient_http_status() -> anyhow::R
 
     assert_eq!(result, expected);
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn failed_tools_list_preserves_http_status_for_startup() -> anyhow::Result<()> {
+    let (_server, base_url) = spawn_streamable_http_server().await?;
+    let client = create_client(&base_url).await?;
+    arm_session_post_failure(
+        &base_url,
+        /*status*/ 403,
+        /*remaining*/ 1,
+        /*www_authenticate_headers*/ &[],
+    )
+    .await?;
+    let error = client
+        .list_tools(
+            /*params*/ None,
+            /*timeout*/ Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("listing tools should fail");
+    assert_eq!(codex_rmcp_client::startup_http_status(&error), Some(403));
     Ok(())
 }
 

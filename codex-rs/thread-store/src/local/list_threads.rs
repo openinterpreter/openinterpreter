@@ -2,12 +2,16 @@ use std::collections::HashMap;
 
 use chrono::DateTime;
 use chrono::Utc;
+use codex_protocol::ThreadId;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::parse_cursor;
 use codex_state::ThreadFilterOptions;
 
 use super::LocalThreadStore;
+use super::helpers::indexed_thread_names;
+use super::helpers::listed_thread_name;
 use super::helpers::resolve_thread_names;
 use super::helpers::resolve_thread_section_metadata;
 use super::helpers::set_thread_name;
@@ -20,6 +24,24 @@ use crate::ThreadRelationFilter;
 use crate::ThreadSortKey;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
+
+/// A local thread listing that preserves full rows from the direct SQLite path.
+pub(super) enum LocalThreadsPage {
+    /// Rows from a direct SQLite listing, with titles and section metadata intact.
+    State(codex_state::ThreadsPage),
+    /// Summaries from the rollout recorder, built from rollout files or SQLite rows.
+    /// The thread store resolves titles and section ordering metadata separately.
+    Rollouts(codex_rollout::ThreadsPage),
+}
+
+impl From<LocalThreadsPage> for codex_rollout::ThreadsPage {
+    fn from(page: LocalThreadsPage) -> Self {
+        match page {
+            LocalThreadsPage::State(page) => page.into(),
+            LocalThreadsPage::Rollouts(page) => page,
+        }
+    }
+}
 
 pub(super) async fn list_threads(
     store: &LocalThreadStore,
@@ -66,11 +88,26 @@ pub(super) async fn list_threads(
     )
     .await?;
 
-    let next_cursor = page
-        .next_cursor
-        .as_ref()
-        .and_then(|cursor| serde_json::to_value(cursor).ok())
-        .and_then(|value| value.as_str().map(str::to_owned));
+    let page = match page {
+        LocalThreadsPage::State(page) => {
+            let legacy_thread_ids = page
+                .items
+                .iter()
+                .filter(|row| row.history_mode == ThreadHistoryMode::Legacy)
+                .map(|row| row.id)
+                .collect();
+            let indexed_names =
+                indexed_thread_names(store, &legacy_thread_ids, params.use_state_db_only).await?;
+            return Ok(thread_page_from_state(
+                page,
+                &indexed_names,
+                params.archived,
+                &store.config.default_model_provider_id,
+            ));
+        }
+        LocalThreadsPage::Rollouts(page) => page,
+    };
+    let next_cursor = encode_cursor(page.next_cursor.as_ref());
     let mut items = page
         .items
         .into_iter()
@@ -87,11 +124,7 @@ pub(super) async fn list_threads(
         .iter()
         .map(|thread| (thread.thread_id, thread.history_mode))
         .collect::<HashMap<_, _>>();
-    let names = if params.include_empty_preview {
-        HashMap::new()
-    } else {
-        resolve_thread_names(store, &thread_history_modes).await
-    };
+    let names = resolve_thread_names(store, &thread_history_modes).await;
     for thread in &mut items {
         if let Some(name) = names.get(&thread.thread_id).cloned() {
             set_thread_name(thread, name);
@@ -115,11 +148,49 @@ pub(super) async fn list_threads(
         }
     }
 
-    if let Some(project_id) = params.project_id.as_ref() {
-        items.retain(|thread| &thread.project_id == project_id);
-    }
-
     Ok(ThreadPage { items, next_cursor })
+}
+
+/// Projects the collected SQLite rows in order, including repeats across a refill.
+fn thread_page_from_state(
+    page: codex_state::ThreadsPage,
+    indexed_names: &HashMap<ThreadId, String>,
+    archived: bool,
+    default_model_provider_id: &str,
+) -> ThreadPage {
+    let items = page
+        .items
+        .into_iter()
+        .filter_map(|row| {
+            let name =
+                listed_thread_name(row.history_mode, &row, indexed_names.get(&row.id).cloned());
+            let position = row.section_position;
+            let entered_at = row.section_entered_at;
+            let parent = page.parent_thread_ids.get(&row.id).copied();
+            let item = codex_rollout::thread_item_from_state_metadata(row, parent);
+            let mut thread =
+                stored_thread_from_rollout_item(item, archived, default_model_provider_id)?;
+            if let Some(name) = name {
+                set_thread_name(&mut thread, name);
+            }
+            if thread.section.is_some() {
+                thread.section_position = position;
+                thread.section_entered_at = entered_at;
+            }
+            Some(thread)
+        })
+        .collect();
+    let cursor = page.next_anchor.map(codex_rollout::Cursor::from);
+    ThreadPage {
+        items,
+        next_cursor: encode_cursor(cursor.as_ref()),
+    }
+}
+
+fn encode_cursor(cursor: Option<&codex_rollout::Cursor>) -> Option<String> {
+    cursor
+        .and_then(|cursor| serde_json::to_value(cursor).ok())
+        .and_then(|value| value.as_str().map(str::to_owned))
 }
 
 async fn list_section_threads(
@@ -184,6 +255,7 @@ async fn list_section_threads(
             .collect::<Vec<_>>()
     });
     let filters = ThreadFilterOptions {
+        included_thread_ids: params.included_thread_ids.as_deref(),
         archived_only: params.archived,
         allowed_sources: allowed_sources.as_slice(),
         model_providers: params.model_providers.as_deref(),
@@ -201,23 +273,10 @@ async fn list_section_threads(
         },
         search_term: params.search_term.as_deref(),
     };
-    let page = match params.relation_filter {
-        Some(ThreadRelationFilter::DirectChildrenOf(thread_id)) => {
+    let page = match params.relation_filter.map(state_relation_filter) {
+        Some(relation_filter) => {
             state_db
-                .list_threads_by_relation(
-                    params.page_size,
-                    codex_state::ThreadRelationFilter::DirectChildrenOf(thread_id),
-                    filters,
-                )
-                .await
-        }
-        Some(ThreadRelationFilter::DescendantsOf(thread_id)) => {
-            state_db
-                .list_threads_by_relation(
-                    params.page_size,
-                    codex_state::ThreadRelationFilter::DescendantsOf(thread_id),
-                    filters,
-                )
+                .list_threads_by_relation(params.page_size, relation_filter, filters)
                 .await
         }
         None => state_db.list_threads(params.page_size, filters).await,
@@ -256,42 +315,15 @@ pub(super) async fn list_rollout_threads(
     cursor: Option<&codex_rollout::Cursor>,
     sort_key: codex_rollout::ThreadSortKey,
     sort_direction: codex_rollout::SortDirection,
-) -> ThreadStoreResult<codex_rollout::ThreadsPage> {
-    if params.include_empty_preview {
-        let page = codex_rollout::state_db::list_threads_db_with_preview(
-            state_db.as_deref(),
-            &config.sqlite,
-            params.page_size,
-            cursor,
-            sort_key,
-            sort_direction,
-            params.allowed_sources.as_slice(),
-            params.model_providers.as_deref(),
-            params.cwd_filters.as_deref(),
-            /*relation_filter*/ None,
-            params.archived,
-            params.section.as_ref().map(Option::as_deref),
-            params.project_id.as_ref().map(Option::as_deref),
-            params.search_term.as_deref(),
-            true,
-        )
-        .await
-        .ok_or_else(|| ThreadStoreError::Internal {
-            message: "complete state DB listing unavailable".to_string(),
-        })?;
-        return Ok(page.into());
-    }
-    if params.relation_filter.is_some() || params.section.is_some() || params.project_id.is_some() {
-        let relation_filter = params
+) -> ThreadStoreResult<LocalThreadsPage> {
+    if params.use_state_db_only
+        || params.included_thread_ids.is_some()
+        || params
             .relation_filter
-            .map(|relation_filter| match relation_filter {
-                ThreadRelationFilter::DirectChildrenOf(parent_thread_id) => {
-                    codex_state::ThreadRelationFilter::DirectChildrenOf(parent_thread_id)
-                }
-                ThreadRelationFilter::DescendantsOf(ancestor_thread_id) => {
-                    codex_state::ThreadRelationFilter::DescendantsOf(ancestor_thread_id)
-                }
-            });
+            .is_some_and(ThreadRelationFilter::is_parent_scoped)
+        || params.section.is_some()
+        || params.project_id.is_some()
+    {
         let page = codex_rollout::state_db::list_threads_db(
             state_db.as_deref(),
             &config.sqlite,
@@ -302,7 +334,8 @@ pub(super) async fn list_rollout_threads(
             params.allowed_sources.as_slice(),
             params.model_providers.as_deref(),
             params.cwd_filters.as_deref(),
-            relation_filter,
+            params.included_thread_ids.as_deref(),
+            params.relation_filter.map(state_relation_filter),
             params.archived,
             params.section.as_ref().map(Option::as_deref),
             params.project_id.as_ref().map(Option::as_deref),
@@ -312,40 +345,12 @@ pub(super) async fn list_rollout_threads(
         .ok_or_else(|| ThreadStoreError::Internal {
             message: "state DB unavailable for filtered thread listing".to_string(),
         })?;
-        return Ok(page.into());
+        return Ok(LocalThreadsPage::State(page));
     }
 
-    let page = if params.use_state_db_only && params.archived {
-        RolloutRecorder::list_archived_threads_from_state_db(
-            state_db,
-            config,
-            params.page_size,
-            cursor,
-            sort_key,
-            sort_direction,
-            params.allowed_sources.as_slice(),
-            params.model_providers.as_deref(),
-            params.cwd_filters.as_deref(),
-            default_model_provider_id,
-            params.search_term.as_deref(),
-        )
-        .await
-    } else if params.use_state_db_only {
-        RolloutRecorder::list_threads_from_state_db(
-            state_db,
-            config,
-            params.page_size,
-            cursor,
-            sort_key,
-            sort_direction,
-            params.allowed_sources.as_slice(),
-            params.model_providers.as_deref(),
-            params.cwd_filters.as_deref(),
-            default_model_provider_id,
-            params.search_term.as_deref(),
-        )
-        .await
-    } else if params.archived {
+    let include_attached_threads =
+        params.relation_filter == Some(ThreadRelationFilter::IncludeAttached);
+    let page = if params.archived {
         RolloutRecorder::list_archived_threads(
             state_db,
             config,
@@ -358,6 +363,7 @@ pub(super) async fn list_rollout_threads(
             params.cwd_filters.as_deref(),
             default_model_provider_id,
             params.search_term.as_deref(),
+            include_attached_threads,
         )
         .await
     } else {
@@ -373,13 +379,34 @@ pub(super) async fn list_rollout_threads(
             params.cwd_filters.as_deref(),
             default_model_provider_id,
             params.search_term.as_deref(),
+            include_attached_threads,
         )
         .await
     };
-    page.map_err(|err| ThreadStoreError::Internal {
-        message: format!("failed to list threads: {err}"),
-    })
+    page.map(LocalThreadsPage::Rollouts)
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to list threads: {err}"),
+        })
 }
+
+fn state_relation_filter(filter: ThreadRelationFilter) -> codex_state::ThreadRelationFilter {
+    match filter {
+        ThreadRelationFilter::IncludeAttached => codex_state::ThreadRelationFilter::IncludeAttached,
+        ThreadRelationFilter::DirectChildrenOf(id) => {
+            codex_state::ThreadRelationFilter::DirectChildrenOf(id)
+        }
+        ThreadRelationFilter::DescendantsOf(id) => {
+            codex_state::ThreadRelationFilter::DescendantsOf(id)
+        }
+        ThreadRelationFilter::AttachedThreadsOf(id) => {
+            codex_state::ThreadRelationFilter::AttachedThreadsOf(id)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "list_threads_tests.rs"]
+mod state_page_tests;
 
 #[cfg(test)]
 mod tests {
@@ -420,6 +447,7 @@ mod tests {
 
         let page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::CreatedAt,
@@ -433,7 +461,6 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
-                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
@@ -463,15 +490,15 @@ mod tests {
             .await
             .expect("backfill should be complete");
         let created_at = Utc::now();
-        let mut builder = codex_state::ThreadMetadataBuilder::new(
+        let builder = codex_state::ThreadMetadataBuilder::new(
             thread_id,
             rollout_path,
             created_at,
             SessionSource::Cli,
-        );
-        builder.model_provider = Some(config.default_model_provider_id.clone());
-        builder.cwd = home.path().to_path_buf();
-        builder.cli_version = Some("test_version".to_string());
+        )
+        .with_model_provider(Some(config.default_model_provider_id.clone()))
+        .with_cwd(home.path().to_path_buf())
+        .with_cli_version("test_version".to_string());
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
         metadata.title = "needle title".to_string();
         metadata.first_user_message = Some("plain preview".to_string());
@@ -483,6 +510,7 @@ mod tests {
 
         let page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::CreatedAt,
@@ -496,20 +524,20 @@ mod tests {
                 search_term: Some("needle".to_string()),
                 relation_filter: None,
                 use_state_db_only: true,
-                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
 
-        let ids = page
-            .items
-            .iter()
-            .map(|item| item.thread_id)
-            .collect::<Vec<_>>();
-        assert_eq!(ids, vec![thread_id]);
+        let [thread] = page.items.as_slice() else {
+            panic!("expected one thread matching the SQLite title");
+        };
         assert_eq!(
-            page.items[0].first_user_message.as_deref(),
-            Some("plain preview")
+            (
+                thread.thread_id,
+                thread.name.as_deref(),
+                thread.first_user_message.as_deref(),
+            ),
+            (thread_id, Some("needle title"), Some("plain preview"))
         );
     }
 
@@ -533,16 +561,16 @@ mod tests {
             .mark_backfill_complete(/*last_watermark*/ None)
             .await
             .expect("backfill should be complete");
-        let mut builder = codex_state::ThreadMetadataBuilder::new(
+        let builder = codex_state::ThreadMetadataBuilder::new(
             thread_id,
             rollout_path,
             Utc::now(),
             SessionSource::Cli,
-        );
-        builder.history_mode = ThreadHistoryMode::Paginated;
-        builder.model_provider = Some(config.default_model_provider_id.clone());
-        builder.cwd = home.path().to_path_buf();
-        builder.cli_version = Some("test_version".to_string());
+        )
+        .with_history_mode(ThreadHistoryMode::Paginated)
+        .with_model_provider(Some(config.default_model_provider_id.clone()))
+        .with_cwd(home.path().to_path_buf())
+        .with_cli_version("test_version".to_string());
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
         metadata.name = Some("canonical paginated name".to_string());
         metadata.title = "stale title name".to_string();
@@ -558,6 +586,7 @@ mod tests {
 
         let page = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::CreatedAt,
@@ -571,7 +600,6 @@ mod tests {
                 search_term: Some("canonical".to_string()),
                 relation_filter: None,
                 use_state_db_only: true,
-                include_empty_preview: false,
             })
             .await
             .expect("thread listing");
@@ -597,6 +625,7 @@ mod tests {
 
         let active = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::CreatedAt,
@@ -610,12 +639,12 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
-                include_empty_preview: false,
             })
             .await
             .expect("active listing");
         let archived = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::CreatedAt,
@@ -629,7 +658,6 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
-                include_empty_preview: false,
             })
             .await
             .expect("archived listing");
@@ -664,28 +692,35 @@ mod tests {
     async fn list_threads_returns_local_rollout_summary() {
         let home = TempDir::new().expect("temp dir");
         let config = test_config(home.path());
-        let store = LocalThreadStore::new(config, /*state_db*/ None);
+        let runtime = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("initialize state DB");
+        let store = LocalThreadStore::new(config, Some(runtime.clone()));
         let uuid = Uuid::from_u128(101);
         let path =
             write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
 
+        let params = ListThreadsParams {
+            included_thread_ids: None,
+            page_size: 10,
+            cursor: None,
+            sort_key: ThreadSortKey::CreatedAt,
+            sort_direction: SortDirection::Desc,
+            allowed_sources: vec![SessionSource::Cli],
+            model_providers: Some(vec!["test-provider".to_string()]),
+            cwd_filters: None,
+            section: None,
+            project_id: None,
+            archived: false,
+            search_term: None,
+            relation_filter: None,
+            use_state_db_only: false,
+        };
         let page = store
-            .list_threads(ListThreadsParams {
-                page_size: 10,
-                cursor: None,
-                sort_key: ThreadSortKey::CreatedAt,
-                sort_direction: SortDirection::Desc,
-                allowed_sources: vec![SessionSource::Cli],
-                model_providers: Some(vec!["test-provider".to_string()]),
-                cwd_filters: None,
-                section: None,
-                project_id: None,
-                archived: false,
-                search_term: None,
-                relation_filter: None,
-                use_state_db_only: false,
-                include_empty_preview: false,
-            })
+            .list_threads(params.clone())
             .await
             .expect("thread listing");
 
@@ -702,6 +737,18 @@ mod tests {
         assert_eq!(page.items[0].model_provider, "test-provider");
         assert_eq!(page.items[0].cli_version, "test_version");
         assert_eq!(page.items[0].source, SessionSource::Cli);
+
+        // Ordinary listing keeps its indexed-name fallback when the state DB is unavailable.
+        codex_rollout::append_thread_name(home.path(), thread_id, "indexed name")
+            .await
+            .expect("write indexed name");
+        runtime.close().await;
+        let fallback = store
+            .list_threads(params)
+            .await
+            .expect("ordinary listing must preserve filesystem fallback");
+        assert_eq!(fallback.items[0].thread_id, thread_id);
+        assert_eq!(fallback.items[0].name.as_deref(), Some("indexed name"));
     }
 
     #[tokio::test]
@@ -751,6 +798,7 @@ mod tests {
             .expect("remove rollout without invalidating SQLite metadata");
 
         let params = ListThreadsParams {
+            included_thread_ids: None,
             page_size: 2,
             cursor: None,
             sort_key: ThreadSortKey::SectionPosition,
@@ -764,7 +812,6 @@ mod tests {
             search_term: None,
             relation_filter: None,
             use_state_db_only: true,
-            include_empty_preview: false,
         };
         let page = store
             .list_threads(params.clone())
@@ -779,6 +826,27 @@ mod tests {
             vec![thread_ids[0], thread_ids[1]]
         );
         assert_eq!(page.next_cursor, Some(format!("2000000|{}", thread_ids[1])));
+
+        let recent_page = store
+            .list_threads(ListThreadsParams {
+                page_size: 3,
+                sort_key: ThreadSortKey::UpdatedAt,
+                sort_direction: SortDirection::Desc,
+                section: None,
+                ..params.clone()
+            })
+            .await
+            .expect("list recent threads with section metadata");
+        let section_member = recent_page
+            .items
+            .iter()
+            .find(|thread| thread.thread_id == thread_ids[1])
+            .expect("listed section member");
+        let entered_at = page.items[1]
+            .section_entered_at
+            .expect("section entry time");
+        assert_eq!(section_member.section_position, Some(2_000_000));
+        assert_eq!(section_member.section_entered_at, Some(entered_at));
 
         let next_page = store
             .list_threads(ListThreadsParams {
@@ -806,6 +874,7 @@ mod tests {
 
         let err = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: Some("not-a-cursor".to_string()),
                 sort_key: ThreadSortKey::CreatedAt,
@@ -819,7 +888,6 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
-                include_empty_preview: false,
             })
             .await
             .expect_err("invalid cursor should fail");

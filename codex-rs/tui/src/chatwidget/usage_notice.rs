@@ -1,11 +1,12 @@
 //! Account quota state and composer notice, independent of one-time warning history.
-//! Rolling updates retain metadata; fresh account reads replace windows and confirm recovery.
-//! Optional details yield to the quota summary when the composer gap is narrow.
+//! Sparse turns retain omitted windows. For independent providers they also confirm recovery.
+//! Details target half the composer gap; the shortest notice may use its full width.
 
 use super::ChatWidget;
 use super::rate_limits::RateLimitSnapshotSource;
 use super::rate_limits::is_approximate_window;
 use super::rate_limits::limit_label_for_window;
+use crate::clock_format::ClockFormat;
 use crate::footer_hint::first_fitting_line;
 use chrono::DateTime;
 use chrono::Local;
@@ -21,13 +22,19 @@ pub(super) struct UsageNoticeState {
     secondary: Option<RateLimitWindow>,
     plan_type: Option<PlanType>,
     credits: Option<CreditsSnapshot>,
+    turn_only: bool,
     latest_read_id: u64,
     stale_through: Option<u64>,
-    applying_stale_read: bool,
+    pub(super) applying_stale_read: bool,
 }
 
 impl UsageNoticeState {
-    fn line(&self, width: u16, now: DateTime<Local>) -> Option<Line<'static>> {
+    fn line(
+        &self,
+        width: u16,
+        now: DateTime<Local>,
+        clock_format: ClockFormat,
+    ) -> Option<Line<'static>> {
         let (window, is_secondary) = self.current()?;
         let label = limit_label_for_window(window.window_duration_mins, is_secondary);
         // Percentages are rounded by the protocol; 100% alone does not prove a hard stop.
@@ -49,7 +56,11 @@ impl UsageNoticeState {
             .map(|reset| {
                 format!(
                     " · resets at {}",
-                    crate::status::format_reset_timestamp(reset.with_timezone(&Local), now)
+                    crate::status::format_reset_timestamp(
+                        reset.with_timezone(&Local),
+                        now,
+                        clock_format
+                    )
                 )
             })
             .unwrap_or_default();
@@ -57,15 +68,20 @@ impl UsageNoticeState {
         if window.used_percent >= 90 {
             style = style.bold();
         }
+        let compact = Line::from(format!("⚠ {label} {remaining} left"));
+        // Prefer half the row, but keep a complete warning on narrow terminals.
+        let notice_width = (usize::from(width) / 2)
+            .max(compact.width())
+            .min(usize::from(width)) as u16;
+        let hint = if self.turn_only { "" } else { " · /status" };
         let line = first_fitting_line(
             [
-                format!("{summary}{reset} · /status"),
-                format!("{summary} · /status"),
-                summary,
-                format!("⚠ {label} {remaining} left"),
-            ]
-            .map(Line::from),
-            width,
+                Line::from(format!("{summary}{reset}{hint}")),
+                Line::from(format!("{summary}{hint}")),
+                Line::from(summary),
+                compact,
+            ],
+            notice_width,
         );
         (!line.spans.is_empty()).then_some(line.style(style))
     }
@@ -80,7 +96,8 @@ impl UsageNoticeState {
             return false;
         }
         let previous = self.current();
-        let rolling = matches!(source, RateLimitSnapshotSource::RollingUpdate);
+        self.turn_only = matches!(source, RateLimitSnapshotSource::ProviderTurn);
+        let rolling = !matches!(source, RateLimitSnapshotSource::AccountUsage);
         if rolling {
             self.stale_through = Some(self.latest_read_id);
         }
@@ -103,7 +120,10 @@ impl UsageNoticeState {
                     .or(previous.window_duration_mins);
                 window.resets_at = window.resets_at.or(previous.resets_at);
                 let threshold = warning_threshold(self.plan_type, window.window_duration_mins);
-                if previous.used_percent >= threshold && window.used_percent < threshold {
+                if !self.turn_only
+                    && previous.used_percent >= threshold
+                    && window.used_percent < threshold
+                {
                     continue;
                 }
             }
@@ -157,7 +177,8 @@ impl ChatWidget {
         {
             return None;
         }
-        self.usage_notice_state.line(width, Local::now())
+        self.usage_notice_state
+            .line(width, Local::now(), self.clock_format)
     }
 
     pub(crate) fn start_usage_notice_read(&mut self, request_id: u64) {

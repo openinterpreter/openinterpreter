@@ -1,7 +1,8 @@
 //! Resolve saved-session state needed before resuming or forking a thread.
 //!
 //! The app-server API owns thread metadata. This module coordinates the TUI-specific
-//! cwd prompt using the cwd reported by the selected thread.
+//! cwd prompt using the cwd reported by the selected thread and checks Guardian
+//! eligibility for interactive CLI resume.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -10,7 +11,7 @@ use crate::app_server_session::AppServerSession;
 use crate::cwd_prompt;
 use crate::cwd_prompt::CwdPromptAction;
 use crate::cwd_prompt::CwdPromptOutcome;
-use crate::legacy_core::config::Config;
+use crate::local_settings::LocalSettings;
 use crate::tui::Tui;
 use codex_config::types::ResumeCwdMode;
 use codex_protocol::ThreadId;
@@ -42,6 +43,28 @@ pub(crate) fn effective_resume_cwd_mode(
     }
 }
 
+pub(crate) async fn validate_resume_target(
+    app_server: &mut AppServerSession,
+    thread_id: ThreadId,
+) -> color_eyre::Result<()> {
+    let Ok(thread) = app_server
+        .thread_read(thread_id, /*include_turns*/ false)
+        .await
+    else {
+        // Preserve existing resume behavior when this metadata check is unavailable.
+        return Ok(());
+    };
+    if codex_state::is_guardian_review_source(&thread.source.into()) {
+        let parent_hint = thread
+            .parent_thread_id
+            .map_or_else(String::new, |parent_id| {
+                format!("\nResume its parent session instead: codex resume {parent_id}")
+            });
+        color_eyre::eyre::bail!("Cannot resume a Guardian review thread.{parent_hint}");
+    }
+    Ok(())
+}
+
 pub(crate) async fn read_session_cwd(
     app_server: &mut AppServerSession,
     thread_id: ThreadId,
@@ -60,7 +83,7 @@ pub(crate) async fn read_session_cwd(
 
 pub(crate) async fn resolve_cwd_for_resume_or_fork(
     tui: &mut Tui,
-    config: &Config,
+    local_settings: &LocalSettings,
     history_cwd: Option<PathBuf>,
     action: CwdPromptAction,
     cwd_context: ResumeCwdContext<'_>,
@@ -87,7 +110,7 @@ pub(crate) async fn resolve_cwd_for_resume_or_fork(
     if cwds_differ(cwd_context.current_cwd, &history_cwd) {
         let selection_outcome = cwd_prompt::run_cwd_selection_prompt(
             tui,
-            config,
+            local_settings,
             action,
             cwd_context.current_cwd,
             &history_cwd,
@@ -138,7 +161,7 @@ mod tests {
         ] {
             let outcome = resolve_cwd_for_resume_or_fork(
                 &mut tui,
-                &config,
+                &crate::test_support::client_settings(&config),
                 Some(session_cwd.clone()),
                 CwdPromptAction::Fork,
                 ResumeCwdContext {
@@ -167,7 +190,7 @@ mod tests {
 
         let outcome = resolve_cwd_for_resume_or_fork(
             &mut tui,
-            &config,
+            &crate::test_support::client_settings(&config),
             Some(current_cwd.clone()),
             CwdPromptAction::Resume,
             ResumeCwdContext {
@@ -195,7 +218,7 @@ mod tests {
 
         let error = resolve_cwd_for_resume_or_fork(
             &mut tui,
-            &config,
+            &crate::test_support::client_settings(&config),
             /*history_cwd*/ None,
             CwdPromptAction::Resume,
             ResumeCwdContext {

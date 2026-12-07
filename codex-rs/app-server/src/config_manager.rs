@@ -1,40 +1,56 @@
+use codex_app_server_protocol::JSONRPCErrorError;
+use codex_app_server_protocol::ModelProviderError;
+use codex_app_server_protocol::SandboxPolicy;
 use codex_arg0::Arg0DispatchPaths;
-use codex_cloud_config::cloud_config_bundle_loader;
+use codex_cloud_config::managed_config_bundle_loader;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
+use codex_config::ConfigRequirementsToml;
+use codex_config::ConfigServerResolution;
 use codex_config::LoaderOverrides;
+use codex_config::SandboxModeRequirement;
 use codex_config::ThreadConfigLoader;
+use codex_config::apply_default_gcp_auth;
+use codex_config::config_toml::ConfigToml;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::load_managed_requirements_state;
+use codex_core::GuardianPolicyLoader;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
+use codex_core::config::McpLaunchCwds;
 use codex_exec_server::LOCAL_FS;
 use codex_features::feature_for_key;
 use codex_login::AuthManager;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
+use codex_model_provider_info::GCP_PROVIDER_ID;
+use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
 use codex_model_provider_info::merge_configured_model_providers;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_json_to_toml::json_to_toml;
+use futures::future::BoxFuture;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 use toml::Value as TomlValue;
 use tracing::instrument;
 use tracing::warn;
 
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Your organization's required model provider settings changed. Restart Codex to apply them; this request was not sent"
-)]
-pub(crate) struct ModelProviderRequirementsChanged;
+#[path = "application_network.rs"]
+pub(crate) mod application_network;
 
 /// Shared app-server entry point for loading effective Codex configuration.
 #[derive(Clone)]
@@ -46,7 +62,45 @@ pub(crate) struct ConfigManager {
     strict_config: bool,
     cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
     arg0_paths: Arg0DispatchPaths,
+    mcp_launch_cwds: Arc<McpLaunchCwds>,
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
+    network_policy: codex_http_client::NetworkPolicyController,
+    local_network_policy: codex_http_client::NetworkPolicyController,
+    network_policy_reload: Arc<tokio::sync::Semaphore>,
+    network_policy_snapshot: Arc<RwLock<Option<Arc<ApplicationPolicySnapshot>>>>,
+    /// Captured before config loading so a reload also revokes pending startups.
+    mcp_ema_cancellation: Arc<Mutex<EmaCancellationRoots>>,
+}
+
+#[derive(Default)]
+struct EmaCancellationRoots {
+    startup: CancellationToken,
+    lifetime: CancellationToken,
+}
+
+/// Startup configuration, including whether loading had to fall back to defaults.
+pub(crate) struct StartupConfig {
+    pub(crate) config: Config,
+    pub(crate) used_defaults: bool,
+}
+
+/// Local auth authority and the cloud-backed configuration loaded with it.
+pub(crate) struct CloudStartupConfig {
+    pub(crate) bootstrap: Config,
+    pub(crate) config: std::io::Result<Config>,
+}
+
+/// Configuration and policy must finish loading against the same account and cloud snapshot.
+pub(crate) struct ApplicationPolicyLoad {
+    cloud_config: CloudConfigBundleLoader,
+    snapshot: Arc<ApplicationPolicySnapshot>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ApplicationPolicySnapshot {
+    revision: codex_http_client::NetworkPolicyRevision,
+    policy: codex_http_client::DestinationPolicy,
+    cloud: Option<codex_config::CloudConfigBundle>,
 }
 
 impl ConfigManager {
@@ -59,6 +113,7 @@ impl ConfigManager {
         arg0_paths: Arg0DispatchPaths,
         thread_config_loader: Arc<dyn ThreadConfigLoader>,
     ) -> Self {
+        let network_policy = codex_http_client::NetworkPolicyController::default();
         Self {
             codex_home,
             cli_overrides: Arc::new(RwLock::new(cli_overrides)),
@@ -67,16 +122,82 @@ impl ConfigManager {
             strict_config,
             cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
             arg0_paths,
+            mcp_launch_cwds: Arc::default(),
             thread_config_loader,
+            network_policy,
+            local_network_policy: Default::default(),
+            network_policy_reload: Arc::new(tokio::sync::Semaphore::new(/*permits*/ 1)),
+            network_policy_snapshot: Arc::default(),
+            mcp_ema_cancellation: Arc::default(),
         }
+    }
+
+    /// Isolate each startup read from the previous loader's cached auth error and network policy.
+    pub(crate) fn startup_probe(&self) -> Self {
+        Self::new(
+            self.codex_home.clone(),
+            self.current_cli_overrides(),
+            self.loader_overrides.clone(),
+            self.strict_config,
+            CloudConfigBundleLoader::default(),
+            self.arg0_paths.clone(),
+            self.thread_config_loader.clone(),
+        )
+    }
+
+    pub(crate) fn with_mcp_launch_cwds(mut self, cwds: McpLaunchCwds) -> Self {
+        self.mcp_launch_cwds = Arc::new(cwds);
+        self
     }
 
     pub(crate) fn codex_home(&self) -> &Path {
         self.codex_home.as_path()
     }
 
+    /// Explicit account, policy-owner, and enterprise-login changes revoke cached access.
+    pub(crate) fn revoke_mcp_ema(&self) {
+        let mut current = self
+            .mcp_ema_cancellation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.startup.cancel();
+        current.lifetime.cancel();
+        *current = EmaCancellationRoots::default();
+    }
+
+    /// Published threads are validated individually by the existing refresh loop.
+    pub(crate) fn revoke_mcp_ema_startups(&self) {
+        let mut current = self
+            .mcp_ema_cancellation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.startup.cancel();
+        current.startup = CancellationToken::new();
+    }
+
+    fn capture_mcp_ema_cancellation(&self) -> codex_config::McpEmaCancellation {
+        let current = self
+            .mcp_ema_cancellation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        codex_config::McpEmaCancellation::pending(current.startup.clone(), current.lifetime.clone())
+    }
+
+    pub(crate) fn with_embedded_network_policy(
+        mut self,
+        policy: crate::in_process::EmbeddedNetworkPolicy,
+    ) -> Self {
+        self.network_policy = policy.effective;
+        self.local_network_policy = policy.local;
+        self
+    }
+
     pub(crate) fn user_config_path(&self) -> std::io::Result<AbsolutePathBuf> {
         self.loader_overrides.user_config_path(self.codex_home())
+    }
+
+    pub(crate) fn loader_overrides(&self) -> &LoaderOverrides {
+        &self.loader_overrides
     }
 
     pub(crate) fn current_cli_overrides(&self) -> Vec<(String, TomlValue)> {
@@ -86,7 +207,7 @@ impl ConfigManager {
             .unwrap_or_default()
     }
 
-    pub(crate) fn current_cloud_config_bundle(&self) -> CloudConfigBundleLoader {
+    pub(crate) fn current_managed_config_loader(&self) -> CloudConfigBundleLoader {
         self.cloud_config_bundle
             .read()
             .map(|guard| guard.clone())
@@ -103,31 +224,65 @@ impl ConfigManager {
         Ok(())
     }
 
-    pub(crate) fn replace_cloud_config_bundle_loader(
+    pub(crate) async fn update_managed_config_loader(
         &self,
         auth_manager: Arc<AuthManager>,
-        chatgpt_base_url: String,
-        http_client_factory: codex_http_client::HttpClientFactory,
+        config: &Config,
     ) {
-        let loader = cloud_config_bundle_loader(
+        self.update_managed_config_loader_with_resolution(
             auth_manager,
-            chatgpt_base_url,
+            config,
+            /*previous*/ None,
+        )
+        .await;
+    }
+
+    async fn update_managed_config_loader_with_resolution(
+        &self,
+        auth_manager: Arc<AuthManager>,
+        config: &Config,
+        previous: Option<&ConfigServerResolution>,
+    ) {
+        // Keep config-server settings and their refresh worker when only
+        // ChatGPT/API-key credentials change.
+        if self
+            .current_managed_config_loader()
+            .config_server()
+            .is_some()
+        {
+            self.revoke_mcp_ema();
+            return;
+        }
+        let loader = managed_config_bundle_loader(
+            auth_manager,
+            config.chatgpt_base_url.clone(),
             self.codex_home.clone(),
-            http_client_factory,
-        );
+            config
+                .http_client_factory()
+                .with_network_policy(self.local_network_policy.policy()),
+            config.config_layer_stack.requirements_toml(),
+            previous,
+        )
+        .await;
         if let Ok(mut guard) = self.cloud_config_bundle.write() {
+            guard.retire_ema_policy();
             *guard = loader;
         } else {
             warn!("failed to update cloud config bundle loader");
         }
+        self.revoke_mcp_ema();
     }
 
-    pub(crate) fn clear_cloud_config_bundle_loader(&self) {
+    pub(crate) fn clear_chatgpt_config_loader(&self) {
         if let Ok(mut guard) = self.cloud_config_bundle.write() {
-            *guard = CloudConfigBundleLoader::default();
+            if guard.config_server().is_none() {
+                guard.retire_ema_policy();
+                *guard = CloudConfigBundleLoader::default();
+            }
         } else {
             warn!("failed to clear cloud config bundle loader");
         }
+        self.revoke_mcp_ema();
     }
 
     pub(crate) async fn sync_default_client_residency_requirement(&self) {
@@ -146,11 +301,14 @@ impl ConfigManager {
         &self,
         fallback_cwd: Option<PathBuf>,
     ) -> std::io::Result<Config> {
+        let Some(fallback_cwd) = fallback_cwd else {
+            return self.load_non_project_config().await;
+        };
         self.load_with_cli_overrides(
             &self.current_cli_overrides(),
             /*request_overrides*/ None,
             ConfigOverrides::default(),
-            fallback_cwd,
+            Some(fallback_cwd),
         )
         .await
     }
@@ -158,9 +316,45 @@ impl ConfigManager {
     /// Loads system, user, and runtime settings without discovering a project
     /// from the app-server process's working directory.
     pub(crate) async fn load_non_project_config(&self) -> std::io::Result<Config> {
-        let mut manager = self.clone();
-        manager.loader_overrides.ignore_project_config = true;
-        manager.load_latest_config(/*fallback_cwd*/ None).await
+        self.load_non_project_config_with_provider(/*provider_id*/ None)
+            .await
+    }
+
+    /// Resolves an explicit provider before validating the selected configuration.
+    pub(crate) async fn load_non_project_config_with_provider(
+        &self,
+        provider_id: Option<&str>,
+    ) -> std::io::Result<Config> {
+        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
+        let policy_load = self.refresh_application_network_policy().await?;
+        let mut config = ConfigBuilder::default()
+            .codex_home(self.codex_home.clone())
+            .cli_overrides(self.current_cli_overrides())
+            .loader_overrides(self.loader_overrides.clone())
+            .strict_config(self.strict_config)
+            .fallback_cwd(Some(self.codex_home.clone()))
+            .cloud_config_bundle(policy_load.cloud_config.clone())
+            .thread_config_loader(Arc::clone(&self.thread_config_loader))
+            .without_project_context()
+            .harness_overrides(ConfigOverrides {
+                model_provider: provider_id.map(str::to_owned),
+                ..Default::default()
+            })
+            .build_with_validation(|config, _, layers| {
+                if let Some(id) = provider_id {
+                    validate_provider_selection(config, layers, id)?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.check_application_policy_load(&policy_load)?;
+        self.apply_network_policy(&mut config);
+        self.apply_runtime_feature_enablement(&mut config);
+        self.apply_process_settings(&mut config);
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(mcp_ema_cancellation);
+        Ok(config)
     }
 
     pub(crate) async fn load_latest_config_with_session_layers(
@@ -168,21 +362,24 @@ impl ConfigManager {
         session_layers: &ConfigLayerStack,
         cwd: &Path,
     ) -> std::io::Result<Config> {
-        let refreshed_config = self.load_latest_config(Some(cwd.to_path_buf())).await?;
+        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
+        let codex_home = AbsolutePathBuf::from_absolute_path(&self.codex_home)?;
+        let layers = self
+            .load_config_layers_for_cwd(AbsolutePathBuf::from_absolute_path(cwd)?)
+            .await?;
         let mut config = Config::rebuild_with_session_layers(
             session_layers,
             cwd.to_path_buf(),
-            &refreshed_config.config_layer_stack,
-            refreshed_config.codex_home.clone(),
-            refreshed_config
-                .zsh_path
-                .clone()
-                .map(AbsolutePathBuf::try_from)
-                .transpose()?,
+            &layers,
+            codex_home,
         )
         .await?;
+        self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_process_settings(&mut config);
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(mcp_ema_cancellation);
         Ok(config)
     }
 
@@ -192,6 +389,7 @@ impl ConfigManager {
         session_layers: &ConfigLayerStack,
         cwd: &Path,
     ) -> std::io::Result<Config> {
+        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let mut manager = self.clone();
         manager.thread_config_loader = Arc::new(codex_config::NoopThreadConfigLoader);
         let refreshed_layers = manager
@@ -203,31 +401,46 @@ impl ConfigManager {
             cwd.to_path_buf(),
             &refreshed_layers,
             AbsolutePathBuf::from_absolute_path(&self.codex_home)?,
-            /*default_zsh_path*/ None,
         )
         .await?;
+        self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_process_settings(&mut config);
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(mcp_ema_cancellation);
         Ok(config)
     }
 
-    /// Checks the retained session route against current managed provider requirements.
-    pub(crate) async fn check_thread_model_provider(
+    pub(crate) async fn load_managed_requirements(
         &self,
-        current: &Config,
-    ) -> std::io::Result<()> {
-        // Existing threads retain their session route; only managed
-        // requirements can invalidate it.
+    ) -> std::io::Result<ConfigRequirementsToml> {
+        let policy_load = self.refresh_application_network_policy().await?;
         let requirements = load_managed_requirements_state(
             LOCAL_FS.as_ref(),
             &self.codex_home,
             codex_config::ConfigLoadOptions {
                 loader_overrides: self.loader_overrides.clone(),
                 strict_config: self.strict_config,
-                cloud_config_bundle: self.current_cloud_config_bundle(),
+                cloud_config_bundle: policy_load.cloud_config.clone(),
             },
         )
         .await?;
+        self.check_application_policy_load(&policy_load)?;
+        Ok(requirements)
+    }
+
+    /// Checks the retained session route against current managed provider requirements.
+    pub(crate) async fn check_thread_model_provider(
+        &self,
+        current: &Config,
+    ) -> std::io::Result<ConfigRequirementsToml> {
+        // Existing threads retain their session route; only managed
+        // requirements can invalidate it.
+        let requirements = self.load_managed_requirements().await?;
+        requirements.check_model_provider(&current.model_provider_id)?;
+        let managed_openai = requirements.allowed_model_providers.is_some()
+            && current.model_provider_id == OPENAI_PROVIDER_ID;
         let selection_changed = requirements
             .model_provider
             .as_ref()
@@ -241,35 +454,115 @@ impl ConfigManager {
             Some(provider)
                 if matches!(
                     current.model_provider_id.as_str(),
-                    AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
+                    AMAZON_BEDROCK_PROVIDER_ID
+                        | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
+                        | GCP_PROVIDER_ID
+                        | OPENAI_PROVIDER_ID
                 ) =>
             {
-                // Bedrock requirements contain overrides of the built-in provider.
-                merge_configured_model_providers(
-                    built_in_model_providers(/*openai_base_url*/ None),
+                // Managed overrides must receive the same built-in defaults as startup config.
+                let openai_base_url = if managed_openai {
+                    None
+                } else {
+                    current.model_provider.base_url.clone()
+                };
+                let mut provider = merge_configured_model_providers(
+                    built_in_model_providers(openai_base_url),
                     HashMap::from([(current.model_provider_id.clone(), provider)]),
                 )
                 .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidData, message))?
-                .remove(&current.model_provider_id)
+                .remove(&current.model_provider_id);
+                if current.model_provider_id == GCP_PROVIDER_ID
+                    && let Some(provider) = provider.as_mut()
+                {
+                    apply_default_gcp_auth(provider, &current.cwd);
+                }
+                provider
             }
             Some(provider) => Some(provider),
+            None if managed_openai => {
+                Some(ModelProviderInfo::create_openai_provider(
+                    /*base_url*/ None,
+                ))
+            }
             None => None,
         };
         let definition_changed = required_provider
             .as_ref()
             .is_some_and(|provider| provider != &current.model_provider);
-        if selection_changed || definition_changed {
+        let routing_changed = requirements.manages_chatgpt_route()
+            && current.model_provider.supports_codex_backend_routes()
+            && current.chatgpt_base_url
+                != requirements
+                    .chatgpt_base_url
+                    .as_deref()
+                    .unwrap_or(codex_model_provider::DEFAULT_CHATGPT_BASE_URL);
+        if selection_changed || definition_changed || routing_changed {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                ModelProviderRequirementsChanged,
+                ModelProviderError::ModelProviderPolicyConflict {
+                    model_provider: current.model_provider_id.clone(),
+                    required_model_provider: requirements
+                        .model_provider
+                        .unwrap_or_else(|| current.model_provider_id.clone()),
+                },
             ));
         }
-        Ok(())
+        Ok(requirements)
+    }
+
+    /// Load local policy before auth, then fetch the account's cloud configuration.
+    /// Callers choose their error/recovery policy before initializing any runtimes.
+    pub(crate) async fn load_managed_startup_config(
+        &self,
+        cwd: Option<PathBuf>,
+        previous: Option<&ConfigServerResolution>,
+    ) -> std::io::Result<CloudStartupConfig> {
+        let bootstrap = self.load_startup_config(cwd.clone()).await?.config;
+        let auth =
+            AuthManager::shared_from_config(&bootstrap, /*enable_codex_api_key_env*/ false)
+                .await
+                .map_err(std::io::Error::other)?;
+        self.update_managed_config_loader_with_resolution(auth, &bootstrap, previous)
+            .await;
+        let config = self.load_latest_config(cwd).await;
+        Ok(CloudStartupConfig { bootstrap, config })
+    }
+
+    /// Installs local policy before cloud access; failed policy loads block traffic while
+    /// non-strict startup remains available for configuration repair.
+    pub(crate) async fn load_startup_config(
+        &self,
+        fallback_cwd: Option<PathBuf>,
+    ) -> std::io::Result<StartupConfig> {
+        match self.load_latest_config(fallback_cwd).await {
+            Ok(config) => Ok(StartupConfig {
+                config,
+                used_defaults: false,
+            }),
+            Err(error)
+                if self.strict_config
+                    || crate::is_unsupported_untrusted_approval_policy_error(&error) =>
+            {
+                Err(error)
+            }
+            Err(error) => {
+                warn!(%error, "configuration is unavailable; using default settings");
+                Ok(StartupConfig {
+                    config: self.load_default_config().await?,
+                    used_defaults: true,
+                })
+            }
+        }
     }
 
     pub(crate) async fn load_default_config(&self) -> std::io::Result<Config> {
+        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let mut loader_overrides = self.loader_overrides.clone();
         loader_overrides.ignore_user_config = true;
+        loader_overrides.ignore_project_config = true;
+        loader_overrides.ignore_managed_requirements |=
+            self.refresh_local_network_policy().await.is_err();
         let mut config = ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
             .cli_overrides(self.current_cli_overrides())
@@ -278,8 +571,12 @@ impl ConfigManager {
             .cloud_config_bundle(CloudConfigBundleLoader::default())
             .build()
             .await?;
+        self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_process_settings(&mut config);
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(mcp_ema_cancellation);
         Ok(config)
     }
 
@@ -310,6 +607,119 @@ impl ConfigManager {
             cwd,
         )
         .await
+        .and_then(|config| {
+            config.validate_windows_mxc_requirement()?;
+            Ok(config)
+        })
+    }
+
+    /// Validates saved and requested providers before resume overrides or policy can replace them.
+    pub(crate) async fn load_for_resume(
+        &self,
+        saved_provider: Option<&str>,
+        request_overrides: Option<HashMap<String, serde_json::Value>>,
+        mut typesafe_overrides: ConfigOverrides,
+        cwd: Option<PathBuf>,
+    ) -> std::io::Result<Config> {
+        let requested_provider = typesafe_overrides.model_provider.clone().or_else(|| {
+            request_overrides
+                .as_ref()
+                .and_then(|values| values.get("model_provider"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+        if let Some(saved) = saved_provider {
+            typesafe_overrides.model_provider = Some(saved.to_owned());
+        }
+        self.load_with_validation(
+            &self.current_cli_overrides(),
+            request_overrides,
+            typesafe_overrides,
+            cwd,
+            |config, _overrides, layers| {
+                let requested_provider = requested_provider
+                    .as_deref()
+                    .or(saved_provider)
+                    .or(config.model_provider.as_deref())
+                    .unwrap_or("openai");
+                // Validate the saved route even when a client sends a provider override.
+                for provider in [
+                    saved_provider.unwrap_or(requested_provider),
+                    requested_provider,
+                ] {
+                    validate_provider_selection(config, layers, provider)?;
+                }
+                if let Some(saved) = saved_provider
+                    && saved != requested_provider
+                {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("Cannot change this thread's model provider from `{saved}` to `{requested_provider}` on resume."),
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
+        .and_then(|config| {
+            config.validate_windows_mxc_requirement()?;
+            Ok(config)
+        })
+    }
+
+    /// Match a legacy selector against the same requirements used to admit the request.
+    /// The caller validates writable roots against its selected workspace.
+    pub(crate) fn legacy_profile_id(
+        requirements: &ConfigRequirementsToml,
+        policy: &SandboxPolicy,
+    ) -> Result<Option<&'static str>, JSONRPCErrorError> {
+        let Some(allowed) = &requirements.allowed_permission_profiles else {
+            return Ok(None);
+        };
+        let (id, mode) = match policy {
+            SandboxPolicy::ReadOnly {
+                network_access: false,
+            } => (
+                BUILT_IN_PERMISSION_PROFILE_READ_ONLY,
+                SandboxModeRequirement::ReadOnly,
+            ),
+            SandboxPolicy::WorkspaceWrite {
+                network_access: false,
+                ..
+            } => (
+                BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+                SandboxModeRequirement::WorkspaceWrite,
+            ),
+            SandboxPolicy::DangerFullAccess => (
+                BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
+                SandboxModeRequirement::DangerFullAccess,
+            ),
+            SandboxPolicy::ReadOnly { .. }
+            | SandboxPolicy::WorkspaceWrite { .. }
+            | SandboxPolicy::ExternalSandbox { .. } => {
+                return Err(crate::error_code::invalid_request(
+                    "sandboxPolicy exceeds the built-in permissions. Select an allowed permission profile.",
+                ));
+            }
+        };
+        if allowed.get(id) != Some(&true)
+            || requirements
+                .allowed_sandbox_modes
+                .as_ref()
+                .is_some_and(|modes| !modes.contains(&mode))
+            || (mode == SandboxModeRequirement::DangerFullAccess
+                && requirements
+                    .permissions
+                    .as_ref()
+                    .and_then(|permissions| permissions.filesystem.as_ref())
+                    .and_then(|filesystem| filesystem.deny_read.as_ref())
+                    .is_some_and(|denials| !denials.is_empty()))
+        {
+            return Err(crate::error_code::invalid_request(format!(
+                "managed requirements do not allow `{id}`"
+            )));
+        }
+        Ok(Some(id))
     }
 
     /// Reload sources using the task's session flags before materializing config.
@@ -343,12 +753,15 @@ impl ConfigManager {
                 cwd: Some(cwd.to_path_buf()),
                 default_permissions: Some(permission_profile),
                 codex_linux_sandbox_exe: self.arg0_paths.codex_linux_sandbox_exe.clone(),
-                main_execve_wrapper_exe: self.arg0_paths.main_execve_wrapper_exe.clone(),
                 ..Default::default()
             },
             Some(cwd.to_path_buf()),
         )
         .await
+        .and_then(|config| {
+            config.validate_windows_mxc_requirement()?;
+            Ok(config)
+        })
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -356,9 +769,33 @@ impl ConfigManager {
         &self,
         cli_overrides: &[(String, TomlValue)],
         request_overrides: Option<HashMap<String, serde_json::Value>>,
-        mut typesafe_overrides: ConfigOverrides,
+        typesafe_overrides: ConfigOverrides,
         fallback_cwd: Option<PathBuf>,
     ) -> std::io::Result<Config> {
+        self.load_with_validation(
+            cli_overrides,
+            request_overrides,
+            typesafe_overrides,
+            fallback_cwd,
+            |_, _, _| Ok(()),
+        )
+        .await
+    }
+
+    async fn load_with_validation(
+        &self,
+        cli_overrides: &[(String, TomlValue)],
+        request_overrides: Option<HashMap<String, serde_json::Value>>,
+        mut typesafe_overrides: ConfigOverrides,
+        fallback_cwd: Option<PathBuf>,
+        validate: impl FnOnce(
+            &codex_config::config_toml::ConfigToml,
+            &ConfigOverrides,
+            &ConfigLayerStack,
+        ) -> std::io::Result<()>,
+    ) -> std::io::Result<Config> {
+        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
+        let policy_load = self.refresh_application_network_policy().await?;
         let mut request_overrides = request_overrides.unwrap_or_default();
         if let Some(value) = request_overrides.remove("bypass_hook_trust") {
             typesafe_overrides.bypass_hook_trust = Some(value.as_bool().ok_or_else(|| {
@@ -377,19 +814,25 @@ impl ConfigManager {
                     .map(|(key, value)| (key, json_to_toml(value))),
             )
             .collect::<Vec<_>>();
-        let mut config = codex_core::config::ConfigBuilder::default()
+        let result = codex_core::config::ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
             .cli_overrides(merged_cli_overrides)
             .loader_overrides(self.loader_overrides.clone())
             .strict_config(self.strict_config)
             .harness_overrides(typesafe_overrides)
             .fallback_cwd(fallback_cwd)
-            .cloud_config_bundle(self.current_cloud_config_bundle())
+            .cloud_config_bundle(policy_load.cloud_config.clone())
             .thread_config_loader(Arc::clone(&self.thread_config_loader))
-            .build()
-            .await?;
+            .build_with_validation(validate)
+            .await;
+        let mut config = result?;
+        self.check_application_policy_load(&policy_load)?;
+        self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
+        self.apply_process_settings(&mut config);
+        config.config_layer_stack = config
+            .config_layer_stack
+            .with_mcp_ema_cancellation(mcp_ema_cancellation);
         Ok(config)
     }
 
@@ -404,19 +847,23 @@ impl ConfigManager {
         &self,
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<ConfigLayerStack> {
-        load_config_layers_state(
+        let policy_load = self.refresh_application_network_policy().await?;
+        let result = load_config_layers_state(
             LOCAL_FS.as_ref(),
             &self.codex_home,
             cwd,
             &self.current_cli_overrides(),
             codex_config::ConfigLoadOptions {
-                loader_overrides: self.loader_overrides.clone(),
+                loader_overrides: self.loader_overrides().clone(),
                 strict_config: self.strict_config,
-                cloud_config_bundle: self.current_cloud_config_bundle(),
+                cloud_config_bundle: policy_load.cloud_config.clone(),
             },
             self.thread_config_loader.as_ref(),
         )
-        .await
+        .await;
+        let layers = result?;
+        self.check_application_policy_load(&policy_load)?;
+        Ok(layers)
     }
 
     fn apply_runtime_feature_enablement(&self, config: &mut Config) {
@@ -430,10 +877,26 @@ impl ConfigManager {
             .unwrap_or_default()
     }
 
-    fn apply_arg0_paths(&self, config: &mut Config) {
+    fn apply_network_policy(&self, config: &mut Config) {
+        config.application_network_policy = self.network_policy.policy();
+        config.application_auth_route_config = Some(
+            codex_login::AuthRouteConfig::from_http_client_factory(
+                config
+                    .http_client_factory()
+                    .with_network_policy(self.network_policy.policy()),
+            )
+            .with_local_bootstrap_factory(
+                config
+                    .http_client_factory()
+                    .with_network_policy(self.local_network_policy.policy()),
+            ),
+        );
+    }
+
+    fn apply_process_settings(&self, config: &mut Config) {
         config.codex_self_exe = self.arg0_paths.codex_self_exe.clone();
         config.codex_linux_sandbox_exe = self.arg0_paths.codex_linux_sandbox_exe.clone();
-        config.main_execve_wrapper_exe = self.arg0_paths.main_execve_wrapper_exe.clone();
+        config.mcp_launch_cwds = Arc::clone(&self.mcp_launch_cwds);
     }
 
     #[cfg(test)]
@@ -465,6 +928,61 @@ impl ConfigManager {
     }
 }
 
+impl GuardianPolicyLoader for ConfigManager {
+    fn load_guardian_policy_snapshot(
+        &self,
+        revision: u64,
+    ) -> BoxFuture<'_, std::io::Result<codex_config::GuardianPolicySnapshot>> {
+        Box::pin(async move {
+            let policy_load = self.refresh_application_network_policy().await?;
+            let snapshot = codex_config::loader::load_guardian_policy_snapshot(
+                LOCAL_FS.as_ref(),
+                &self.codex_home,
+                &self.loader_overrides,
+                &policy_load.cloud_config,
+                revision,
+            )
+            .await?;
+            self.check_application_policy_load(&policy_load)?;
+            Ok(snapshot)
+        })
+    }
+}
+
+fn validate_provider_selection(
+    config: &ConfigToml,
+    layers: &ConfigLayerStack,
+    provider: &str,
+) -> std::io::Result<()> {
+    if let Some(required) = layers.required_model_provider()
+        && required != provider
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            ModelProviderError::ModelProviderPolicyConflict {
+                model_provider: provider.to_owned(),
+                required_model_provider: required.to_owned(),
+            },
+        ));
+    }
+    layers.requirements_toml().check_model_provider(provider)?;
+    if !config.model_providers.contains_key(provider)
+        && !built_in_model_providers(config.openai_base_url.clone()).contains_key(provider)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            ModelProviderError::ModelProviderNotConfigured {
+                model_provider: provider.to_owned(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "application_network_tests.rs"]
+mod application_network_tests;
+
 #[cfg(test)]
 #[path = "config_manager_provider_tests.rs"]
 mod provider_tests;
@@ -492,6 +1010,10 @@ pub(crate) fn apply_runtime_feature_enablement(
     config: &mut Config,
     runtime_feature_enablement: &BTreeMap<String, bool>,
 ) {
+    config.runtime_feature_defaults = runtime_feature_enablement
+        .iter()
+        .filter_map(|(name, enabled)| feature_for_key(name).map(|feature| (feature, *enabled)))
+        .collect();
     let protected_features = protected_feature_keys(&config.config_layer_stack);
     for (name, enabled) in runtime_feature_enablement {
         if protected_features.contains(name) {

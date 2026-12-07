@@ -1,21 +1,19 @@
-#[cfg(feature = "v8-runtime")]
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-#[cfg(feature = "v8-runtime")]
 use std::task::Context;
 use std::task::Poll;
-#[cfg(feature = "v8-runtime")]
 use std::task::Waker;
 use std::time::Duration;
 
+use codex_code_mode_protocol::CodeModeOutputTruncation;
 use pretty_assertions::assert_eq;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-#[cfg(feature = "v8-runtime")]
 use crate::cell_actor::CompletionCommit;
+use crate::output::OutputCollector;
 
 struct RecordingDelegate;
 
@@ -26,8 +24,8 @@ impl SessionRuntimeDelegate for RecordingDelegate {
         &self,
         _invocation: NestedToolCall,
         _cancellation_token: CancellationToken,
-    ) -> Result<JsonValue, String> {
-        Ok(JsonValue::Null)
+    ) -> Result<CodeModeToolResult, String> {
+        Ok(CodeModeToolResult::from(JsonValue::Null))
     }
 
     async fn notify(
@@ -48,8 +46,8 @@ impl SessionRuntimeDelegate for PanickingClosedDelegate {
         &self,
         _invocation: NestedToolCall,
         _cancellation_token: CancellationToken,
-    ) -> Result<JsonValue, String> {
-        Ok(JsonValue::Null)
+    ) -> Result<CodeModeToolResult, String> {
+        Ok(CodeModeToolResult::from(JsonValue::Null))
     }
 
     async fn notify(
@@ -67,7 +65,6 @@ impl SessionRuntimeDelegate for PanickingClosedDelegate {
     }
 }
 
-#[cfg(feature = "v8-runtime")]
 #[tokio::test]
 async fn reports_cell_actor_panics_to_the_owner() {
     let (failure_tx, mut failure_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -85,9 +82,10 @@ async fn reports_cell_actor_panics_to_the_owner() {
     assert_eq!(
         started.initial_event().await,
         Ok(CellEvent::Completed {
-            content_items: vec![OutputItem::Text {
+            content_items: OutputCollector::Client(vec![OutputItem::InputText {
                 text: "done".to_string(),
-            }],
+            }]),
+            result_buffered_for: Duration::ZERO,
             error_text: None,
         })
     );
@@ -98,7 +96,6 @@ async fn reports_cell_actor_panics_to_the_owner() {
     assert!(failure.contains("code-mode cell 1 task failed"));
 }
 
-#[cfg(feature = "v8-runtime")]
 #[tokio::test]
 async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_load_it() {
     let runtime = SessionRuntime::new();
@@ -109,21 +106,13 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
         inner: Arc::clone(&runtime.inner),
         execution_context: opentelemetry::Context::new(),
     };
-    let completion = CellEvent::Completed {
-        content_items: vec![OutputItem::Text {
-            text: "uncommitted output".to_string(),
-        }],
-        error_text: None,
-    };
-
     let stored_values = runtime.inner.stored_values.lock().await;
     let commit = host.commit_completion(
         HashMap::from([(
             "candidate".to_string(),
             Arc::new(JsonValue::String("lost".to_string())),
         )]),
-        completion.clone(),
-        /*pending_initial_yield_items*/ None,
+        || panic!("terminated cell must not construct completion output"),
         Arc::clone(&cell_state),
     );
     tokio::pin!(commit);
@@ -133,9 +122,9 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
 
     let termination = cell_state.request_termination();
     drop(stored_values);
-    assert_eq!(commit.await, CompletionCommit::Rejected(completion));
+    assert_eq!(commit.await, CompletionCommit::Rejected);
     let terminated = CellEvent::Terminated {
-        content_items: Vec::new(),
+        content_items: OutputCollector::Client(Vec::new()),
     };
     assert_eq!(
         cell_state.finish_termination(terminated.clone()),
@@ -154,8 +143,10 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
     let reader = runtime
         .execute(
             CreateCellRequest {
+                output_truncation: CodeModeOutputTruncation::Client,
                 tool_call_id: "reader".to_string(),
-                enabled_tools: Vec::new(),
+                enabled_tools: Default::default(),
+                tool_preloads: &[],
                 source: r#"text(String(load("candidate")));"#.to_string(),
             },
             ObserveMode::YieldAfter(Duration::from_secs(1)),
@@ -166,9 +157,10 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
     assert_eq!(
         reader.initial_event().await,
         Ok(CellEvent::Completed {
-            content_items: vec![OutputItem::Text {
+            content_items: OutputCollector::Client(vec![OutputItem::InputText {
                 text: "undefined".to_string(),
-            }],
+            }]),
+            result_buffered_for: Duration::ZERO,
             error_text: None,
         })
     );
@@ -177,8 +169,10 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
 
 fn execute_request(source: &str) -> CreateCellRequest {
     CreateCellRequest {
+        output_truncation: CodeModeOutputTruncation::Client,
         tool_call_id: "call-1".to_string(),
-        enabled_tools: Vec::new(),
+        enabled_tools: Default::default(),
+        tool_preloads: &[],
         source: source.to_string(),
     }
 }
@@ -244,7 +238,6 @@ async fn shutdown_rejects_cell_admission_queued_before_the_registry_lock() {
     assert_eq!(shutdown.await, Ok(()));
 }
 
-#[cfg(feature = "v8-runtime")]
 #[tokio::test]
 async fn drop_terminates_cells_when_the_registry_is_locked() {
     let runtime = SessionRuntime::new();
@@ -260,7 +253,7 @@ async fn drop_terminates_cells_when_the_registry_is_locked() {
     assert_eq!(
         started.initial_event().await,
         Ok(CellEvent::Yielded {
-            content_items: Vec::new(),
+            content_items: OutputCollector::Client(Vec::new()),
         })
     );
 

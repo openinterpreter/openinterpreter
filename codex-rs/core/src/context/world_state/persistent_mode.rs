@@ -2,11 +2,14 @@
 //! Mode changes retire prior instructions; callers provide the resolved instruction template.
 
 use super::PreviousSectionState;
+use super::SectionTransition;
 use super::WorldStateHash;
 use super::WorldStateSection;
+use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
-use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::models::input_text;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -36,8 +39,8 @@ impl ContextualUserFragment for PersistentModeState {
         ("<persistent_mode>", "</persistent_mode>")
     }
 
-    fn body(&self) -> String {
-        format!("\n{}\n", self.instructions)
+    fn body(&self) -> ContentItem {
+        input_text(format!("\n{}\n", self.instructions))
     }
 }
 
@@ -49,19 +52,19 @@ pub(crate) struct PersistentModeSnapshot {
 
 impl PersistentModeState {
     pub(crate) fn new(
-        reasoning_effort: Option<&ReasoningEffort>,
+        enabled: bool,
         instructions_template: &str,
-        send_user_message_async_available: bool,
+        approval_request_tool: Option<&str>,
+        async_message_tool: &str,
     ) -> Self {
-        let instructions = if reasoning_effort == Some(&ReasoningEffort::Persistent) {
-            instructions_template.trim().replace(
-                "{{ approval_request_channel }}",
-                if send_user_message_async_available {
-                    " via functions.send_user_message_async"
-                } else {
-                    ""
-                },
-            )
+        let instructions = if enabled {
+            let channel = approval_request_tool
+                .map(|tool| format!(" via {tool}"))
+                .unwrap_or_default();
+            instructions_template
+                .trim()
+                .replace("{{ approval_request_channel }}", &channel)
+                .replace("{{ async_message_tool }}", async_message_tool)
         } else {
             String::new()
         };
@@ -72,13 +75,6 @@ impl PersistentModeState {
 impl WorldStateSection for PersistentModeState {
     const ID: &'static str = "persistent_mode";
     type Snapshot = PersistentModeSnapshot;
-
-    fn snapshot(&self) -> Self::Snapshot {
-        PersistentModeSnapshot {
-            instructions: (!self.instructions.is_empty())
-                .then(|| WorldStateHash::from_fragment(self)),
-        }
-    }
 
     fn matches_legacy_fragment(role: &str, text: &str) -> bool {
         role == "developer" && Self::matches_text(text)
@@ -95,10 +91,13 @@ impl WorldStateSection for PersistentModeState {
     fn render_diff(
         &self,
         previous: PreviousSectionState<'_, Self::Snapshot>,
-    ) -> Option<Box<dyn ContextualUserFragment>> {
-        if matches!(previous, PreviousSectionState::Known(previous) if previous == &self.snapshot())
-        {
-            return None;
+    ) -> SectionTransition<Self::Snapshot> {
+        let current = PersistentModeSnapshot {
+            instructions: (!self.instructions.is_empty())
+                .then(|| WorldStateHash::from_fragment(self)),
+        };
+        if matches!(previous, PreviousSectionState::Known(previous) if previous == &current) {
+            return (None, Vec::new());
         }
         let previous_had_instructions = match previous {
             PreviousSectionState::Absent => false,
@@ -106,12 +105,15 @@ impl WorldStateSection for PersistentModeState {
             PreviousSectionState::Known(previous) => previous.instructions.is_some(),
         };
         let instructions = match (self.instructions.as_str(), previous_had_instructions) {
-            ("", false) => return None,
+            ("", false) => return (Some(current), Vec::new()),
             ("", true) => REMOVAL_NOTICE.to_string(),
             (instructions, true) => format!("{REPLACEMENT_NOTICE}\n\n{instructions}"),
             (instructions, false) => instructions.to_string(),
         };
-        Some(Box::new(Self { instructions }))
+        (
+            Some(current),
+            vec![WorldStateUpdate::fragment(Self { instructions })],
+        )
     }
 }
 

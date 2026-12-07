@@ -29,10 +29,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
 use std::path::PathBuf;
+use windows_sys::Win32::Foundation::ERROR_LOGON_FAILURE;
+use windows_sys::Win32::Foundation::ERROR_PASSWORD_EXPIRED;
+use windows_sys::Win32::Foundation::ERROR_PASSWORD_MUST_CHANGE;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_ACCOUNTDISABLE;
 use windows_sys::Win32::NetworkManagement::NetManagement::UF_PASSWORD_EXPIRED;
 use windows_sys::Win32::Security::LOGON32_LOGON_INTERACTIVE;
@@ -54,6 +58,18 @@ pub struct SandboxCreds {
     pub username: String,
     pub password: String,
 }
+
+/// Windows rejected the stored sandbox password; credential-file and policy errors are distinct.
+#[derive(Debug)]
+pub struct SandboxAccountCredentialMismatch;
+
+impl std::fmt::Display for SandboxAccountCredentialMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Windows rejected the stored sandbox account password")
+    }
+}
+
+impl std::error::Error for SandboxAccountCredentialMismatch {}
 
 /// Returns true when the on-disk setup artifacts exist and match the current
 /// setup version.
@@ -194,7 +210,7 @@ pub fn logon_existing_sandbox_account(
         "sandbox account record does not match the managed account"
     );
     let password = crate::to_wide(decode_password(&record)?);
-    let mut token = 0;
+    let mut token = std::ptr::null_mut();
     if unsafe {
         LogonUserW(
             crate::to_wide(account.username()).as_ptr(),
@@ -206,9 +222,22 @@ pub fn logon_existing_sandbox_account(
         )
     } == 0
     {
-        return Err(std::io::Error::last_os_error()).context("log on existing sandbox account");
+        return Err(account_logon_error(io::Error::last_os_error()));
     }
     Ok(unsafe { OwnedHandle::from_raw_handle(token as _) })
+}
+
+fn account_logon_error(error: io::Error) -> anyhow::Error {
+    let bad_password = matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_LOGON_FAILURE | ERROR_PASSWORD_EXPIRED | ERROR_PASSWORD_MUST_CHANGE)
+    );
+    let error = anyhow::Error::new(error);
+    if bad_password {
+        error.context(SandboxAccountCredentialMismatch)
+    } else {
+        error.context("log on existing sandbox account")
+    }
 }
 
 fn select_identity(
@@ -291,6 +320,10 @@ pub(crate) fn require_sandbox_account(
         proxy_settings_mode,
         run_automatic_setup,
         local_user_flags,
+        |home| {
+            crate::registered_core_requested()
+                && !crate::app_package::registered_setup_is_ready(home).unwrap_or(false)
+        },
     )
 }
 
@@ -299,6 +332,7 @@ fn require_sandbox_account_with_setup(
     proxy_settings_mode: crate::WindowsSandboxProxySettingsMode,
     run_full_setup: impl FnOnce(SandboxSetupRequest<'_>, &OfflineProxySettings) -> Result<()>,
     read_local_user_flags: impl Fn(&str) -> Result<Option<u32>>,
+    registration_required: impl Fn(&Path) -> bool,
 ) -> Result<(SandboxCreds, OfflineProxySettings)> {
     let &SandboxSetupRequest {
         permissions,
@@ -362,6 +396,11 @@ fn require_sandbox_account_with_setup(
         }
     }
 
+    if identity.is_some() && registration_required(codex_home) {
+        setup_reason = Some("protected Core registration is missing or out of date".to_string());
+        identity = None;
+    }
+
     if identity.is_none() {
         if let Some(reason) = &setup_reason {
             crate::logging::log_note(
@@ -381,6 +420,10 @@ fn require_sandbox_account_with_setup(
             },
             &desired_offline_proxy_settings,
         )?;
+        ensure!(
+            !registration_required(codex_home),
+            "protected Core setup did not publish ready runtime ownership"
+        );
         for username in [OFFLINE_USERNAME, ONLINE_USERNAME] {
             if let Ok(Some(flags)) = read_local_user_flags(username) {
                 anyhow::ensure!(

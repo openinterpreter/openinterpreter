@@ -5,7 +5,15 @@ package codex.code_mode.v1;
 // Hosts stateful JavaScript execution and delegates nested tool calls to the
 // session owner. Large tool inputs and outputs stay off the session event
 // stream so independent HTTP/2 streams can make progress concurrently.
+//
+// Execute (including its stream), Wait, and Terminate reserve NOT_FOUND for an
+// unknown session_id. Clients may retire the session binding on this status.
+// Missing cells use WaitResponse.missing_cell instead.
 service CodeModeHost {
+  // Optional host-level observation. UNIMPLEMENTED means no collector. Sampling
+  // never opens/closes a session and failures affect only this RPC stream.
+  rpc GetProcessMetrics(GetProcessMetricsRequest) returns (GetProcessMetricsResponse);
+
   // Opens a session lease. The first event is always SessionOpened; dropping
   // this stream closes the session and terminates its active cells.
   rpc OpenSession(OpenSessionRequest) returns (stream SessionEvent);
@@ -19,6 +27,7 @@ service CodeModeHost {
 
   // Each result receives its own HTTP/2 stream, preventing a large response
   // from blocking unrelated tool completions or session control events.
+  // NOT_FOUND may identify a missing invocation rather than a missing session.
   rpc CompleteToolCall(CompleteToolCallRequest)
       returns (CompleteToolCallResponse);
   rpc AcknowledgeNotification(AcknowledgeNotificationRequest)
@@ -29,13 +38,41 @@ service CodeModeHost {
   rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
   rpc Wait(WaitRequest) returns (WaitResponse);
 
+  // Ends the current observation early without stopping its cell. The
+  // corresponding Execute or Wait still returns its ordinary outcome.
+  rpc YieldObservation(YieldObservationRequest) returns (YieldObservationResponse);
+
   // Acknowledges that a canceled wait has retired before another wait starts.
   rpc CancelWait(CancelWaitRequest) returns (CancelWaitResponse);
   rpc Terminate(TerminateRequest) returns (WaitResponse);
 }
 
+message GetProcessMetricsRequest {}
+
+message GetProcessMetricsResponse {
+  uint32 process_id = 1;
+  double process_start_time_seconds = 2;
+  double cpu_seconds_total = 3;
+  uint64 resident_memory_bytes = 4;
+}
+
 message OpenSessionRequest {
   optional SessionCellExecutionLimits cell_execution_limits = 1;
+  // Absent preserves the legacy client-side truncation behavior.
+  optional OutputTruncation output_truncation = 2;
+  // Maximum pending tool callbacks the client can accept.
+  // Absent preserves the legacy 1,024 callback budget. Hosts may impose a lower
+  // shared limit, and older hosts ignore this field and retain their own limit.
+  optional uint32 max_pending_delegate_calls = 3;
+  reserved 4; // Boolean heartbeat opt-in used by earlier preview builds.
+  // Seconds of stream inactivity before a heartbeat. Zero disables heartbeats.
+  uint32 heartbeat_interval_s = 5;
+}
+
+enum OutputTruncation {
+  OUTPUT_TRUNCATION_UNSPECIFIED = 0;
+  OUTPUT_TRUNCATION_CLIENT = 1;
+  OUTPUT_TRUNCATION_SERVER = 2;
 }
 
 message SessionCellExecutionLimits {
@@ -50,11 +87,18 @@ message SessionEvent {
     Notification notification = 3;
     NotificationCancelled notification_cancelled = 4;
     CellClosed cell_closed = 5;
+    StreamHeartbeat heartbeat = 6;
   }
 }
 
 message SessionOpened {
   string session_id = 1;
+  // Absent (including from an older host) means the client owns truncation.
+  optional OutputTruncation output_truncation = 2;
+  // Clients may send ExecuteRequest.catalog_revision when advertised.
+  bool supports_catalog_revision = 3;
+  // Whether the host exposes a separate signature on ALL_TOOLS entries.
+  bool supports_tool_catalog_signature = 4;
 }
 
 message CloseSessionRequest {
@@ -66,7 +110,12 @@ message CloseSessionResponse {}
 message SubscribeToToolCallsRequest {
   string session_id = 1;
   repeated ToolName tool_names = 2;
+  reserved 3; // Boolean heartbeat opt-in used by earlier preview builds.
+  // Seconds of stream inactivity before a heartbeat. Zero disables heartbeats.
+  uint32 heartbeat_interval_s = 4;
 }
+
+message StreamHeartbeat {}
 
 message ToolCall {
   string session_id = 1;
@@ -87,6 +136,9 @@ message ToolCall {
   // gRPC metadata is fixed when the subscription stream opens, so each call
   // carries its own context in the message.
   optional string traceparent = 10;
+
+  // A heartbeat carries only the session ID and must not be handled as a tool call.
+  optional StreamHeartbeat heartbeat = 11;
 }
 
 message CompleteToolCallRequest {
@@ -101,6 +153,13 @@ message CompleteToolCallRequest {
 
 message ToolCallSucceeded {
   bytes output_json = 1;
+  ToolResultFormat result_format = 2;
+}
+
+enum ToolResultFormat {
+  // The default preserves the full JSON value when the format is omitted or unknown.
+  TOOL_RESULT_FORMAT_JSON_OR_UNSPECIFIED = 0;
+  TOOL_RESULT_FORMAT_MCP_CALL_TOOL_RESULT = 1;
 }
 
 message ToolCallFailed {
@@ -154,6 +213,8 @@ message ExecuteRequest {
   repeated ToolDefinition enabled_tools = 5;
   optional uint64 yield_time_ms = 6;
   optional uint64 max_output_tokens = 7;
+  // Nonempty enabled_tools installs a session-local revision. Empty references it.
+  optional uint64 catalog_revision = 8;
 }
 
 message ExecuteEvent {
@@ -173,6 +234,8 @@ message WaitRequest {
   string cell_id = 2;
   string wait_id = 3;
   uint64 yield_time_ms = 4;
+  // Only set for a session that selected server-side output truncation.
+  optional uint64 max_output_tokens = 5;
 }
 
 message WaitResponse {
@@ -189,9 +252,21 @@ message CancelWaitRequest {
 
 message CancelWaitResponse {}
 
+message YieldObservationRequest {
+  string session_id = 1;
+  oneof observation {
+    string execution_id = 2;
+    string wait_id = 3;
+  }
+}
+
+message YieldObservationResponse {}
+
 message TerminateRequest {
   string session_id = 1;
   string cell_id = 2;
+  // The terminating observation has its own output budget.
+  optional uint64 max_output_tokens = 3;
 }
 
 message ExecutionOutcome {
@@ -226,6 +301,8 @@ message ToolDefinition {
   ToolKind kind = 4;
   optional bytes input_schema_json = 5;
   optional bytes output_schema_json = 6;
+  reserved 7;
+  optional string signature = 8;
 }
 
 message ToolName {

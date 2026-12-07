@@ -22,15 +22,16 @@ use crate::bottom_pane::SelectionItem;
 use crate::bottom_pane::SelectionViewParams;
 use crate::config_update::format_config_error;
 use crate::hooks_rpc::HookTrustUpdate;
+use crate::hooks_rpc::HooksListTarget;
 use crate::hooks_rpc::fetch_hooks_list;
 use crate::hooks_rpc::hook_needs_review;
-use crate::hooks_rpc::hooks_list_entry_for_cwd;
 use crate::hooks_rpc::write_hook_trusts;
 use crate::keymap::ListAction;
 use crate::keymap::RuntimeKeymap;
-use crate::legacy_core::config::Config;
+use crate::local_settings::LocalSettings;
 use crate::render::renderable::ColumnRenderable;
 use crate::render::renderable::Renderable;
+use crate::terminal_program_status::StartupDialog;
 use crate::tui::Tui;
 use crate::tui::TuiEvent;
 use codex_app_server_client::AppServerRequestHandle;
@@ -53,25 +54,24 @@ pub(crate) async fn load_startup_hooks_review_entry(
     request_handle: AppServerRequestHandle,
     cwd: PathBuf,
 ) -> HooksListEntry {
-    let response = match fetch_hooks_list(request_handle, cwd.clone()).await {
-        Ok(response) => response,
+    match fetch_hooks_list(request_handle, &HooksListTarget::Cwd(cwd.clone())).await {
+        Ok(entry) => entry,
         Err(err) => {
             tracing::warn!("failed to load startup hook review state: {err:#}");
-            return HooksListEntry {
+            HooksListEntry {
                 cwd,
                 hooks: Vec::new(),
                 warnings: Vec::new(),
                 errors: Vec::new(),
-            };
+            }
         }
-    };
-    hooks_list_entry_for_cwd(response, &cwd)
+    }
 }
 
 pub(crate) async fn maybe_run_startup_hooks_review(
     app_server: &mut AppServerSession,
     tui: &mut Tui,
-    config: &Config,
+    local_settings: &LocalSettings,
     bypass_hook_trust: bool,
     entry: HooksListEntry,
 ) -> Result<StartupHooksReviewOutcome> {
@@ -79,16 +79,15 @@ pub(crate) async fn maybe_run_startup_hooks_review(
         return Ok(StartupHooksReviewOutcome::Continue);
     }
 
-    run_startup_hooks_review_app(app_server, tui, config, entry).await
+    run_startup_hooks_review_app(app_server, tui, local_settings, entry).await
 }
 
 async fn run_startup_hooks_review_app(
     app_server: &mut AppServerSession,
     tui: &mut Tui,
-    config: &Config,
+    local_settings: &LocalSettings,
     entry: HooksListEntry,
 ) -> Result<StartupHooksReviewOutcome> {
-    let local_settings = crate::local_settings::LocalSettings::from(config);
     let keymap = RuntimeKeymap::from_config(&local_settings.tui.keymap)
         .map_err(|err| color_eyre::eyre::eyre!(err))?;
     let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
@@ -102,37 +101,28 @@ async fn run_startup_hooks_review_app(
         &keymap,
     );
     let mut chord_matcher = crate::keymap::KeyChordMatcher::default();
-    draw_view(tui, &view)?;
+    draw_view(tui, &view, &chord_matcher, &keymap)?;
 
     tui.discard_pending_input_before_interactive_screen()?;
-    let tui_events = tui.event_stream();
-    tokio::pin!(tui_events);
+    let mut tui_events = tui.input_stream();
 
     loop {
+        tui_events.dialog_status.set(Some(StartupDialog::Hooks));
         let Some(event) = tui_events.next().await else {
             return Ok(StartupHooksReviewOutcome::Continue);
         };
         tui.screen_size_for_event(&event)?;
+        if tui.dismiss_shortcut_on_input(&event, &mut chord_matcher) {
+            continue;
+        }
         match event {
             TuiEvent::Key(key_event) => {
-                let key_event = match chord_matcher.advance(
-                    key_event,
-                    &keymap.chords,
-                    crate::keymap::KeymapContextSet::new(crate::keymap::KeymapContext::List),
-                ) {
-                    crate::keymap::KeyChordMatch::PassThrough => key_event,
-                    crate::keymap::KeyChordMatch::Completed(dispatch_event) => dispatch_event,
-                    crate::keymap::KeyChordMatch::Pending(_)
-                    | crate::keymap::KeyChordMatch::Cancelled
-                    | crate::keymap::KeyChordMatch::Ignored => continue,
-                };
-                if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    view.handle_key_event(key_event);
-                }
+                handle_review_key(&mut view, &mut chord_matcher, &keymap, key_event);
                 let Some(selection) = selected_choice(&mut view) else {
-                    draw_view(tui, &view)?;
+                    draw_view(tui, &view, &chord_matcher, &keymap)?;
                     continue;
                 };
+                tui_events.dialog_status.clear();
                 match selection {
                     StartupHooksReviewSelection::ReviewHooks => {
                         return Ok(StartupHooksReviewOutcome::OpenHooksBrowser(entry));
@@ -148,7 +138,7 @@ async fn run_startup_hooks_review_app(
                             app_event_tx.clone(),
                             &keymap,
                         );
-                        draw_view(tui, &view)?;
+                        draw_view(tui, &view, &chord_matcher, &keymap)?;
                         let result = write_hook_trusts(
                             app_server.request_handle(),
                             entry
@@ -177,7 +167,7 @@ async fn run_startup_hooks_review_app(
                                     app_event_tx.clone(),
                                     &keymap,
                                 );
-                                draw_view(tui, &view)?;
+                                draw_view(tui, &view, &chord_matcher, &keymap)?;
                             }
                         }
                     }
@@ -185,9 +175,39 @@ async fn run_startup_hooks_review_app(
             }
             TuiEvent::Paste(_) | TuiEvent::FocusLost | TuiEvent::Mouse(_) => {}
             TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
-                draw_view(tui, &view)?;
+                draw_view(tui, &view, &chord_matcher, &keymap)?;
             }
         }
+    }
+}
+
+/// Trust confirmation reserves physical Ctrl+C before configurable list bindings.
+fn handle_review_key(
+    view: &mut ListSelectionView,
+    chord_matcher: &mut crate::keymap::KeyChordMatcher,
+    keymap: &RuntimeKeymap,
+    key_event: crossterm::event::KeyEvent,
+) {
+    let physical = crate::key_hint::base_layout_shortcut(key_event).unwrap_or(key_event);
+    if matches!(physical.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        && matches!(physical.code, crossterm::event::KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c'))
+        && physical.modifiers == crossterm::event::KeyModifiers::CONTROL
+    {
+        chord_matcher.cancel();
+        view.on_ctrl_c();
+        return;
+    }
+    let contexts = crate::keymap::KeymapContextSet::new(crate::keymap::KeymapContext::List);
+    let key_event = keymap.resolve_layout(key_event, chord_matcher, || contexts);
+    let key_event = match chord_matcher.advance(key_event, &keymap.chords, contexts) {
+        crate::keymap::KeyChordMatch::PassThrough => key_event,
+        crate::keymap::KeyChordMatch::Completed(dispatch_event) => dispatch_event,
+        crate::keymap::KeyChordMatch::Pending(_)
+        | crate::keymap::KeyChordMatch::Cancelled
+        | crate::keymap::KeyChordMatch::Ignored => return,
+    };
+    if matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        view.handle_key_event(key_event);
     }
 }
 
@@ -296,8 +316,14 @@ fn selection_item(name: &str, is_disabled: bool) -> SelectionItem {
     }
 }
 
-fn draw_view(tui: &mut Tui, view: &ListSelectionView) -> Result<()> {
-    tui.draw(u16::MAX, |frame| {
+fn draw_view(
+    tui: &mut Tui,
+    view: &ListSelectionView,
+    matcher: &crate::keymap::KeyChordMatcher,
+    keymap: &RuntimeKeymap,
+) -> Result<()> {
+    let hud = matcher.guide(&keymap.chords, &tui.frame_requester());
+    tui.draw_with_shortcut_hud(u16::MAX, hud, |frame| {
         let area = frame.area();
         frame.render_widget_ref(&Clear, area);
         let view_area = Rect::new(
@@ -320,6 +346,10 @@ impl WidgetRef for &StandaloneSelectionView<'_> {
         self.view.render(area, buf);
     }
 }
+
+#[cfg(test)]
+#[path = "startup_hooks_review_layout_tests.rs"]
+mod layout_tests;
 
 #[cfg(test)]
 mod tests {
@@ -365,6 +395,7 @@ mod tests {
             source_path: test_path_buf("/tmp/hooks.json").abs(),
             source: HookSource::User,
             plugin_id: None,
+            environment_id: None,
             display_order: 0,
             enabled: false,
             current_hash: format!("sha256:{key}"),
@@ -372,7 +403,7 @@ mod tests {
         }
     }
 
-    fn entry() -> HooksListEntry {
+    pub(super) fn entry() -> HooksListEntry {
         HooksListEntry {
             cwd: test_path_buf("/tmp"),
             hooks: vec![

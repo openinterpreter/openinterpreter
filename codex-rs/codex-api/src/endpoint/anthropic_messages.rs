@@ -4,24 +4,22 @@ use crate::common::ResponseStream;
 use crate::endpoint::session::EndpointSession;
 use crate::error::ApiError;
 use crate::provider::Provider;
-use crate::sse::spawn_anthropic_response_stream;
+use crate::sse::anthropic::spawn_anthropic_response_stream;
 use crate::telemetry::SseTelemetry;
+use codex_client::EncodedJsonBody;
 use codex_client::HttpTransport;
 use codex_client::RequestCompression;
 use codex_client::RequestTelemetry;
 use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
-use serde_json::Value;
 use std::sync::Arc;
-use tracing::instrument;
+use url::Url;
 
 pub struct AnthropicMessagesClient<T: HttpTransport> {
     session: EndpointSession<T>,
     sse_telemetry: Option<Arc<dyn SseTelemetry>>,
 }
-
-const ANTHROPIC_MESSAGES_PATH: &str = "v1/messages";
 
 impl<T: HttpTransport> AnthropicMessagesClient<T> {
     pub fn new(transport: T, provider: Provider, auth: SharedAuthProvider) -> Self {
@@ -42,115 +40,67 @@ impl<T: HttpTransport> AnthropicMessagesClient<T> {
         }
     }
 
-    #[instrument(
-        name = "anthropic_messages.stream_request",
-        level = "info",
-        skip_all,
-        fields(
-            transport = "anthropic_http",
-            http.method = "POST",
-            api.path = "v1/messages"
-        )
-    )]
-    pub async fn stream_request(
+    pub async fn stream_request_with_observer(
         &self,
         request: AnthropicMessageRequest,
-        extra_headers: HeaderMap,
+        on_encoded: impl FnOnce(&bytes::Bytes),
     ) -> Result<ResponseStream, ApiError> {
-        self.stream(request, extra_headers).await
-    }
-
-    #[instrument(
-        name = "anthropic_messages.request_value",
-        level = "info",
-        skip_all,
-        fields(
-            transport = "anthropic_http",
-            http.method = "POST",
-            api.path = "v1/messages"
-        )
-    )]
-    pub async fn request_value(
-        &self,
-        request: Value,
-        extra_headers: HeaderMap,
-    ) -> Result<Value, ApiError> {
-        let response = self
+        let path = messages_request_path(&self.session.provider().base_url)?;
+        let body = EncodedJsonBody::encode(&request)
+            .map_err(|err| ApiError::Stream(format!("failed to encode Messages request: {err}")))?;
+        on_encoded(body.shared_bytes());
+        let stream = self
             .session
-            .execute_with(
-                Method::POST,
-                Self::path(),
-                extra_headers,
-                Some(request),
-                |req| {
-                    req.headers.remove("originator");
-                    req.headers.insert(
-                        http::header::ACCEPT,
-                        HeaderValue::from_static("application/json"),
-                    );
-                    req.compression = RequestCompression::None;
-                },
-            )
+            .stream_encoded_json_with(Method::POST, path, HeaderMap::new(), Some(body), |req| {
+                req.headers.remove("originator");
+                req.headers.insert(
+                    http::header::ACCEPT,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                req.headers
+                    .entry("anthropic-version")
+                    .or_insert(HeaderValue::from_static("2023-06-01"));
+                req.compression = RequestCompression::None;
+            })
             .await?;
-        serde_json::from_slice(&response.body)
-            .map_err(|err| ApiError::Stream(format!("failed to decode anthropic response: {err}")))
-    }
-
-    fn path() -> &'static str {
-        ANTHROPIC_MESSAGES_PATH
-    }
-
-    #[instrument(
-        name = "anthropic_messages.stream",
-        level = "info",
-        skip_all,
-        fields(
-            transport = "anthropic_http",
-            http.method = "POST",
-            api.path = "v1/messages"
-        )
-    )]
-    async fn stream(
-        &self,
-        request: AnthropicMessageRequest,
-        extra_headers: HeaderMap,
-    ) -> Result<ResponseStream, ApiError> {
-        let body = serde_json::to_value(&request).map_err(|err| {
-            ApiError::Stream(format!("failed to encode anthropic request: {err}"))
-        })?;
-        let stream_response = self
-            .session
-            .stream_with(
-                Method::POST,
-                Self::path(),
-                extra_headers,
-                Some(body),
-                |req| {
-                    req.headers.remove("originator");
-                    req.headers.insert(
-                        http::header::ACCEPT,
-                        HeaderValue::from_static("application/json"),
-                    );
-                    req.compression = RequestCompression::None;
-                },
-            )
-            .await?;
-
         Ok(spawn_anthropic_response_stream(
-            stream_response,
+            stream,
             self.session.provider().stream_idle_timeout,
             self.sse_telemetry.clone(),
         ))
     }
 }
 
+pub fn messages_request_path(base_url: &str) -> Result<&'static str, ApiError> {
+    let url = Url::parse(base_url)
+        .map_err(|_| ApiError::Stream("invalid Messages base URL".to_string()))?;
+    let path = url.path().trim_end_matches('/');
+    if path.ends_with("/v1/messages") {
+        return Ok("");
+    }
+    if path.ends_with("/v1") {
+        return Ok("messages");
+    }
+    Ok("v1/messages")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pretty_assertions::assert_eq;
 
     #[test]
-    fn anthropic_messages_path_matches_anthropic_v1_endpoint() {
-        assert_eq!(ANTHROPIC_MESSAGES_PATH, "v1/messages");
+    fn messages_endpoint_respects_existing_version_and_gateway_prefix() {
+        for (url, expected_path) in [
+            ("https://api.example.test", "v1/messages"),
+            ("https://api.example.test/anthropic", "v1/messages"),
+            ("https://api.example.test/anthropic/v1/", "messages"),
+            ("https://api.example.test/anthropic/v1/messages", ""),
+        ] {
+            assert_eq!(
+                messages_request_path(url).expect("valid base URL"),
+                expected_path
+            );
+        }
+        assert!(messages_request_path("invalid").is_err());
     }
 }

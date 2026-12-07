@@ -29,22 +29,45 @@ fn notice_time() -> DateTime<Local> {
 #[test]
 fn notice_details_fit_without_truncating_the_warning() {
     let now = notice_time();
-    let mut state = UsageNoticeState {
-        primary: snapshot(/*used_percent*/ 92).primary,
-        ..Default::default()
-    };
-    state.primary.as_mut().unwrap().resets_at =
-        Some((now + chrono::Duration::hours(/*hours*/ 1)).timestamp());
-    let mut lines = Vec::new();
-    for width in [47, 46, 28, 18, 12, 11] {
-        let line = state.line(width, now);
-        assert!(
-            line.as_ref()
-                .is_none_or(|line| line.width() <= usize::from(width))
-        );
-        lines.push(format!("{width} columns: {}", line.unwrap_or_default()));
+    let mut primary = snapshot(/*used_percent*/ 92).primary.unwrap();
+    primary.resets_at = Some((now + chrono::Duration::hours(/*hours*/ 1)).timestamp());
+    for (name, state, widths) in [
+        (
+            "usage_notice_widths",
+            UsageNoticeState {
+                primary: Some(primary),
+                ..Default::default()
+            },
+            &[98, 97, 58, 57, 38, 37, 12, 11, 0][..],
+        ),
+        (
+            "weekly_usage_notice_widths",
+            UsageNoticeState {
+                secondary: Some(RateLimitWindow {
+                    used_percent: 98,
+                    window_duration_mins: Some(10080),
+                    resets_at: Some((now + chrono::Duration::days(/*days*/ 1)).timestamp()),
+                }),
+                ..Default::default()
+            },
+            &[138, 137, 76, 75, 56, 55, 16, 15][..],
+        ),
+    ] {
+        let mut lines = Vec::new();
+        for &width in widths {
+            let line = state.line(width, now, ClockFormat::TwelveHour);
+            assert!(
+                line.as_ref()
+                    .is_none_or(|line| line.width() <= usize::from(width))
+            );
+            lines.push(
+                format!("{width} columns: {}", line.unwrap_or_default())
+                    .trim_end()
+                    .to_owned(),
+            );
+        }
+        insta::assert_snapshot!(name, lines.join("\n"));
     }
-    insta::assert_snapshot!("usage_notice_widths", lines.join("\n"));
 }
 
 #[test]
@@ -66,7 +89,7 @@ fn notice_shows_only_valid_future_reset_times() {
     ] {
         state.primary.as_mut().unwrap().resets_at = reset;
         assert_eq!(
-            state.line(/*width*/ 80, now),
+            state.line(/*width*/ 160, now, ClockFormat::TwentyFourHour),
             Some(
                 Line::from(format!("⚠ 5h limit: 8% left{expected} · /status"))
                     .style(crate::style::warning_notice_style().bold())
@@ -91,7 +114,11 @@ fn notice_emphasis_tracks_utilization_without_claiming_a_hard_stop() {
         };
         let style = crate::style::warning_notice_style();
         assert_eq!(
-            state.line(/*width*/ 80, notice_time()),
+            state.line(
+                /*width*/ 80,
+                notice_time(),
+                ClockFormat::TwentyFourHour
+            ),
             Some(
                 Line::from(format!("⚠ 5h limit: {remaining} left · /status")).style(if bold {
                     style.bold()
@@ -308,13 +335,13 @@ async fn overlapping_reads_keep_older_success_when_newer_read_fails() -> color_e
         ),
         (5, None, healthy, None),
     ] {
-        for request_id in first_id..=first_id + 1 {
+        let origin = |id: u64| RateLimitRefreshOrigin::StatusCommand {
+            request_id: uuid::Uuid::from_u128(id.into()),
+        };
+        for id in first_id..=first_id + 1 {
             app.chat_widget
-                .add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
-            app.refresh_rate_limits(
-                &session,
-                RateLimitRefreshOrigin::StatusCommand { request_id },
-            );
+                .show_status(Some(uuid::Uuid::from_u128(id.into())));
+            app.refresh_rate_limits(&session, origin(id));
         }
         if let Some(rolling) = rolling {
             app.chat_widget.on_rolling_rate_limit_snapshot(rolling);
@@ -329,7 +356,7 @@ async fn overlapping_reads_keep_older_success_when_newer_read_fails() -> color_e
                 &mut session,
                 AppEvent::RateLimitsLoaded {
                     request_id,
-                    origin: RateLimitRefreshOrigin::StatusCommand { request_id },
+                    origin: origin(request_id),
                     hard_stop_generation: 0,
                     result: result.map(|update| {
                         serde_json::from_value(serde_json::json!({"rateLimits": update})).unwrap()

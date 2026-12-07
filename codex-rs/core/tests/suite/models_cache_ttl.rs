@@ -1,5 +1,6 @@
+use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ use chrono::Utc;
 use codex_core::config::Constrained;
 use codex_login::CodexAuth;
 use codex_models_manager::client_version_to_whole;
+use codex_models_manager::manager::ModelCatalogSettings;
 use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
@@ -28,6 +30,8 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::openai_models::default_input_modalities;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::InternalSessionSource;
+use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses;
@@ -46,27 +50,38 @@ use pretty_assertions::assert_eq;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
+use wiremock::Mock;
 use wiremock::MockServer;
+use wiremock::ResponseTemplate;
+use wiremock::matchers::method;
+use wiremock::matchers::path_regex;
 
 const ETAG: &str = "\"models-etag-ttl\"";
 const CACHE_FILE: &str = "models_cache.json";
-const PROVIDER_ID: &str = "openai";
 const REMOTE_MODEL: &str = "codex-test-ttl";
 const VERSIONED_MODEL: &str = "codex-test-versioned";
 const MISSING_VERSION_MODEL: &str = "codex-test-missing-version";
 const DIFFERENT_VERSION_MODEL: &str = "codex-test-different-version";
 
+#[test_case::test_case(true; "expired_cache")]
+#[test_case::test_case(false; "disabled_cache")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn guardian_reused_reviewer_avoids_stale_catalog_lookup() -> Result<()> {
+async fn guardian_reused_reviewer_avoids_stale_catalog_lookup(with_cache: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = MockServer::start().await;
+    let websocket_fallback = Mock::given(method("GET"))
+        .and(path_regex(".*/responses$"))
+        .respond_with(ResponseTemplate::new(426))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
     let bundled = codex_models_manager::bundled_models_response()?;
     let catalog = ModelsResponse {
         models: bundled
             .models
             .into_iter()
-            .filter(|model| ["gpt-5.4", "codex-auto-review"].contains(&model.slug.as_str()))
+            .filter(|model| ["gpt-5.5", "codex-auto-review"].contains(&model.slug.as_str()))
             .collect(),
     };
     assert_eq!(catalog.models.len(), 2);
@@ -75,26 +90,33 @@ async fn guardian_reused_reviewer_avoids_stale_catalog_lookup() -> Result<()> {
 
     let mut builder = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
-        .with_model("gpt-5.4");
+        .with_model("gpt-5.5");
     builder = builder.with_config(|config| {
         config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-        config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+        config.approvals_reviewer = ApprovalsReviewer::User;
         config.model_provider.request_max_retries = Some(0);
+        config.model_provider.supports_websockets = true;
     });
+    if !with_cache {
+        builder = builder.with_model_catalog_settings(ModelCatalogSettings::default());
+    }
     let test = builder.build_with_auto_env(&server).await?;
-    test.thread_manager
-        .get_models_manager()
-        .list_models(
-            RefreshStrategy::OnlineIfUncached,
-            codex_core::test_support::default_http_client_factory(),
-        )
-        .await;
     assert_eq!(initial_models.requests().len(), 1);
-    rewrite_cache_timestamp(
-        &test.config.codex_home.join(CACHE_FILE),
-        Utc::now() - chrono::Duration::hours(1),
+    // Complete the parent's fallback before Guardian can prewarm its own session.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        websocket_fallback.wait_until_satisfied(),
     )
     .await?;
+    if with_cache {
+        rewrite_cache_timestamp(
+            &test.config.codex_home.join(CACHE_FILE),
+            Utc::now() - chrono::Duration::hours(1),
+        )
+        .await?;
+    } else {
+        assert!(!test.config.codex_home.join(CACHE_FILE).exists());
+    }
     let repeat_models = responses::mount_models_once_with_etag(&server, catalog, ETAG).await;
     let deny = r#"{"risk_level":"high","user_authorization":"low","outcome":"deny"}"#;
     let mut sequence = Vec::new();
@@ -122,7 +144,22 @@ async fn guardian_reused_reviewer_avoids_stale_catalog_lookup() -> Result<()> {
         ev_completed("parent-done"),
     ]));
     let response_mock = mount_sse_sequence(&server, sequence).await;
-    test.submit_text_turn("Review both shell requests.").await?;
+    test.codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "Review both shell requests.".into(),
+                text_elements: Vec::new(),
+            }])
+            .with_thread_settings(ThreadSettingsOverrides {
+                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
 
     let requests = response_mock.requests();
     assert_eq!(
@@ -152,6 +189,26 @@ async fn guardian_reused_reviewer_avoids_stale_catalog_lookup() -> Result<()> {
         Some(guardian_thread.as_str()),
         "the second approval must reuse the Guardian reviewer"
     );
+
+    // Parallel reviewers inherit HTTP fallback as well as Guardian's retry overrides.
+    let fork_reviewer = || async {
+        let mut config = test.config.clone();
+        config.model_provider.request_max_retries = Some(1);
+        config.model_provider.stream_max_retries = Some(1);
+        config.model_provider.supports_websockets = false;
+        test.thread_manager
+            .fork_internal_session(
+                test.session_configured.session_id.into(),
+                StartThreadOptions {
+                    session_source: Some(SessionSource::Internal(InternalSessionSource::Guardian)),
+                    ..StartThreadOptions::new(config)
+                },
+                Vec::new(),
+            )
+            .await
+    };
+    let (first, second) = tokio::try_join!(fork_reviewer(), fork_reviewer())?;
+    assert_ne!(first.thread_id, second.thread_id);
     assert_eq!(repeat_models.requests().len(), 0);
     Ok(())
 }
@@ -215,7 +272,7 @@ async fn renews_cache_ttl_on_matching_models_etag() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(test.config.cwd.clone())),
+                environments: Some(local_requests(test.config.cwd.clone())),
                 approval_policy: Some(codex_protocol::protocol::AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -411,7 +468,6 @@ async fn uses_cache_when_version_matches() -> Result<()> {
                 identity,
                 fetched_at: Utc::now(),
                 etag: None,
-                provider_id: Some(PROVIDER_ID.to_string()),
                 client_version: Some(client_version_to_whole()),
                 models: vec![cached_model],
             })
@@ -487,7 +543,6 @@ async fn refreshes_when_cache_version_missing() -> Result<()> {
                 identity,
                 fetched_at: Utc::now(),
                 etag: None,
-                provider_id: Some(PROVIDER_ID.to_string()),
                 client_version: None,
                 models: vec![cached_model],
             };
@@ -549,7 +604,6 @@ async fn refreshes_when_cache_version_differs() -> Result<()> {
                 identity,
                 fetched_at: Utc::now(),
                 etag: None,
-                provider_id: Some(PROVIDER_ID.to_string()),
                 client_version: Some(format!("{client_version}-diff")),
                 models: vec![cached_model],
             };
@@ -579,127 +633,6 @@ async fn refreshes_when_cache_version_differs() -> Result<()> {
     assert!(
         models_request_count >= 1,
         "/models should be called when cache version differs"
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refreshes_when_cache_provider_differs() -> Result<()> {
-    let server = MockServer::start().await;
-    let cached_model = test_remote_model("cached-other-provider", /*priority*/ 1);
-    let models_mock = responses::mount_models_once(
-        &server,
-        ModelsResponse {
-            models: vec![test_remote_model(
-                "remote-current-provider",
-                /*priority*/ 2,
-            )],
-        },
-    )
-    .await;
-
-    let mut builder = test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
-    let identity = codex_model_provider::test_support::models_cache_entry(
-        &codex_model_provider_info::ModelProviderInfo::create_openai_provider(Some(
-            "https://different-provider.example/v1".to_string(),
-        )),
-        Some(&CodexAuth::create_dummy_chatgpt_auth_for_testing()),
-        Vec::new(),
-    )
-    .identity;
-    builder = builder
-        .with_pre_build_hook(move |home| {
-            let cache = ModelsCache {
-                identity,
-                fetched_at: Utc::now(),
-                etag: None,
-                provider_id: Some("different-provider".to_string()),
-                client_version: Some(client_version_to_whole()),
-                models: vec![cached_model],
-            };
-            let cache_path = home.join(CACHE_FILE);
-            write_cache_sync(&cache_path, &cache).expect("write cache");
-        })
-        .with_config(|config| {
-            config.model_provider.request_max_retries = Some(0);
-        });
-
-    let test = builder.build(&server).await?;
-    let models = test
-        .thread_manager
-        .get_models_manager()
-        .list_models(
-            RefreshStrategy::OnlineIfUncached,
-            codex_core::test_support::default_http_client_factory(),
-        )
-        .await;
-
-    assert!(
-        models
-            .iter()
-            .any(|preset| preset.model == "remote-current-provider"),
-        "expected models for the active provider"
-    );
-    assert_eq!(
-        models_mock.requests().len(),
-        1,
-        "/models should be called when the cache provider differs"
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refreshes_when_cache_provider_missing() -> Result<()> {
-    let server = MockServer::start().await;
-    let cached_model = test_remote_model("cached-legacy-provider", /*priority*/ 1);
-    let models_mock = responses::mount_models_once(
-        &server,
-        ModelsResponse {
-            models: vec![test_remote_model("remote-provider", /*priority*/ 2)],
-        },
-    )
-    .await;
-
-    let mut builder = test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
-    builder = builder
-        .with_pre_build_hook(move |home| {
-            let cache = ModelsCache {
-                identity: None,
-                fetched_at: Utc::now(),
-                etag: None,
-                provider_id: None,
-                client_version: Some(client_version_to_whole()),
-                models: vec![cached_model],
-            };
-            let cache_path = home.join(CACHE_FILE);
-            write_cache_sync(&cache_path, &cache).expect("write cache");
-        })
-        .with_config(|config| {
-            config.model_provider.request_max_retries = Some(0);
-        });
-
-    let test = builder.build(&server).await?;
-    let models = test
-        .thread_manager
-        .get_models_manager()
-        .list_models(
-            RefreshStrategy::OnlineIfUncached,
-            codex_core::test_support::default_http_client_factory(),
-        )
-        .await;
-
-    assert!(
-        models
-            .iter()
-            .any(|preset| preset.model == "remote-provider"),
-        "expected refreshed models"
-    );
-    assert_eq!(
-        models_mock.requests().len(),
-        1,
-        "/models should be called when the cache provider is missing"
     );
 
     Ok(())
@@ -738,8 +671,6 @@ struct ModelsCache {
     #[serde(default)]
     etag: Option<String>,
     #[serde(default)]
-    provider_id: Option<String>,
-    #[serde(default)]
     client_version: Option<String>,
     models: Vec<ModelInfo>,
 }
@@ -760,9 +691,7 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
                 description: "medium".to_string(),
             },
         ],
-        reasoning_control: Default::default(),
-        supports_reasoning_summaries: false,
-        shell_type: ConfigShellToolType::ShellCommand,
+        shell_type: ConfigShellToolType::UnifiedExec,
         visibility: ModelVisibility::List,
         supported_in_api: true,
         priority,
@@ -772,10 +701,12 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
         available_access_programs: None,
         upgrade: None,
         model_messages: Some(ModelMessages {
+            apps: None,
+            plugins: None,
+            content_filter_guidance: None,
             persistent_instructions: None,
             tools: None,
-            instructions_template: Some("base instructions".to_string()),
-            instructions_variables: None,
+            instructions_template: Some("base instructions".into()),
             approvals: None,
             collaboration_modes: None,
             auto_review: None,
@@ -804,8 +735,8 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
-        used_fallback_model_metadata: false,
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -817,5 +748,7 @@ fn test_remote_model(slug: &str, priority: i32) -> ModelInfo {
         tool_mode: None,
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
+        multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
     }
 }

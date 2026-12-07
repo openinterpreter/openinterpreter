@@ -1,0 +1,71 @@
+---
+source: core/tests/suite/compact.rs
+expression: "format_history_snapshot(\"Real paginated mid-turn compaction and cold resume from the bounded suffix.\",\n&requests,)"
+---
+Scenario: Real paginated mid-turn compaction and cold resume from the bounded suffix.
+
+## Window 1
+-- request 1 (turn) --
+00:message/developer:
+    <MODEL_INSTRUCTIONS>
+01:message/developer[3]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <COLLABORATION_MODE>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
+    function call limit push
+
+## Window 2 (after request 1: settings changed (parallel_tool_calls, tools))
+-- request 2 (compaction) --
+00:message/developer:
+    <MODEL_INSTRUCTIONS>
+01:message/developer[3]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <COLLABORATION_MODE>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
+    function call limit push
+05:function_call/request_user_input:{"questions":[{"header":"Next","id":"next","options":[{"description":"Continue.","label":"Yes"},{"description":"Stop.","label":"No"}],"question":"Continue?"}]}
+06:function_call_output:{"answers":{"next":{"answers":["Yes"]}}}
+07:message/user:
+    <SUMMARIZATION_PROMPT>
+
+## Window 3 (after request 2: input diverged at item 05, settings changed (parallel_tool_calls, tools))
+-- request 3 (turn) --
+00:message/developer:
+    <MODEL_INSTRUCTIONS>
+01:message/developer[3]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <COLLABORATION_MODE>
+    [03] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
+02:message/developer:
+    <MULTI_AGENT_ROLE>
+03:message/developer:
+    <MULTI_AGENT_MODE>
+04:message/user:
+    function call limit push
+05:message/user:
+    <COMPACTION_SUMMARY>
+    AUTO_SUMMARY
+-- request 4 (turn) --
+06:message/assistant:
+    continued
+07:message/user:
+    continue after cold resume

@@ -1,7 +1,7 @@
-name: 🖥️ Interactive TUI Bug
-description: Report an issue with the Open Interpreter interactive TUI
+name: 🖥️ Codex App Bug
+description: Report an issue with the Codex App
 labels:
-  - App
+  - app
 body:
   - type: markdown
     attributes:
@@ -9,49 +9,16 @@ body:
         Before submitting a new issue, please search for existing issues to see if your issue has already been reported.
         If it has, please add a 👍 reaction (no need to leave a comment) to the existing issue instead of creating a new one.
 
-        This repository tracks the current Rust Open Interpreter built on Codex. For the classic Python product, use the [community-maintained classic fork](https://github.com/endolith/open-interpreter). If the same bug occurs in unmodified Codex, report it to [openai/codex](https://github.com/openai/codex/issues).
-
   - type: input
     id: version
     attributes:
-      label: What version of Open Interpreter are you using?
+      label: What version of the Codex App are you using (From “About Codex” dialog)?
     validations:
       required: true
   - type: input
     id: plan
     attributes:
-      label: What subscription or API-key provider are you using?
-    validations:
-      required: true
-  - type: input
-    id: provider
-    attributes:
-      label: Which provider ID are you using?
-      description: Use the provider shown in `/model`, or write `unknown`.
-    validations:
-      required: true
-  - type: input
-    id: model
-    attributes:
-      label: Which model ID are you using?
-    validations:
-      required: true
-  - type: dropdown
-    id: wire_api
-    attributes:
-      label: Which wire API is configured?
-      options:
-        - Responses
-        - Chat Completions
-        - Anthropic Messages
-        - Not sure
-    validations:
-      required: true
-  - type: input
-    id: harness
-    attributes:
-      label: Which harness is selected?
-      description: Use the value shown by `/harness`; the default is `codex`.
+      label: What subscription do you have?
     validations:
       required: true
   - type: input
@@ -61,8 +28,6 @@ body:
       description: |
         For macOS and Linux: copy the output of `uname -mprs`
         For Windows: copy the output of `"$([Environment]::OSVersion | ForEach-Object VersionString) $(if ([Environment]::Is64BitOperatingSystem) { "x64" } else { "x86" })"` in the PowerShell console
-    validations:
-      required: true
   - type: textarea
     id: actual
     attributes:
@@ -74,7 +39,7 @@ body:
     id: steps
     attributes:
       label: What steps can reproduce the bug?
-      description: Explain the bug and provide a code snippet that can reproduce it. Please include thread id, token limit usage, context window usage if applicable.
+      description: Explain the bug and provide a code snippet that can reproduce it. Please include session id, token limit usage, context window usage if applicable.
     validations:
       required: true
   - type: textarea

@@ -8,22 +8,19 @@
 //! API provider construction applies the process-wide managed residency policy also
 //! used by default HTTP headers.
 
-mod bundled_provider_catalog;
-
-pub use bundled_provider_catalog::BundledProviderCatalogEntry;
-pub use bundled_provider_catalog::BundledProviderModelEntry;
-pub use bundled_provider_catalog::bundled_provider_catalog;
-pub use bundled_provider_catalog::bundled_provider_catalog_entry;
-pub use bundled_provider_catalog::bundled_provider_catalog_entry_for_base_url;
-
-use codex_api::Provider as ApiProvider;
-use codex_api::RetryConfig as ApiRetryConfig;
-use codex_api::is_azure_responses_provider;
+use codex_client::OPENAI_ORGANIZATION_HEADER;
+use codex_client::OPENAI_PROJECT_HEADER;
+use codex_client::Provider as ApiProvider;
+use codex_client::RetryConfig as ApiRetryConfig;
+pub use codex_client::is_azure_provider_name;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::EnvVarError;
 use codex_protocol::error::Result as CodexResult;
+use codex_provider_catalog::BundledProviderCatalogEntry;
+use codex_provider_catalog::CatalogWireApi;
+use codex_provider_catalog::bundled_provider_catalog;
 use codex_utils_redacted_string::RedactedString;
 use http::HeaderMap;
 use http::header::HeaderName;
@@ -36,13 +33,21 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::Component;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::PoisonError;
 use std::sync::RwLock;
 use std::time::Duration;
 
+mod capabilities;
 mod gateway_oauth;
+mod oauth_session;
+pub use capabilities::ModelProviderCapabilities;
+pub use capabilities::RemoteCompactionSupport;
 pub use gateway_oauth::GatewayOAuthConfig;
 pub use gateway_oauth::GatewayOAuthDelivery;
+pub use gateway_oauth::GatewayOAuthSettings;
+pub use oauth_session::OAuthCredentialsStore;
+pub use oauth_session::OAuthSessionConfig;
 
 pub const RESIDENCY_HEADER_NAME: &str = "x-openai-internal-codex-residency";
 
@@ -72,7 +77,7 @@ pub fn read_managed_residency_requirement() -> Option<ResidencyRequirement> {
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
 const DEFAULT_STREAM_MAX_RETRIES: u64 = 5;
 const DEFAULT_REQUEST_MAX_RETRIES: u64 = 4;
-const DEFAULT_AWS_CREDENTIAL_EXPORT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_CREDENTIAL_EXPORT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_AWS_AUTH_REFRESH_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
 /// Hard cap for user-configured `stream_max_retries`.
@@ -80,17 +85,24 @@ const MAX_STREAM_MAX_RETRIES: u64 = 100;
 /// Hard cap for user-configured `request_max_retries`.
 const MAX_REQUEST_MAX_RETRIES: u64 = 100;
 
-const OPENAI_PROVIDER_NAME: &str = "OpenAI";
+pub const OPENAI_PROVIDER_NAME: &str = "OpenAI";
 const OPENAI_ACTOR_AUTHORIZATION_HEADER: &str = "x-openai-actor-authorization";
 pub const OPENAI_PROVIDER_ID: &str = "openai";
 pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
+pub const AMAZON_BEDROCK_PROVIDER_NAME: &str = "Amazon Bedrock";
 pub const AMAZON_BEDROCK_PROVIDER_ID: &str = "amazon-bedrock";
-const AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME: &str = "Amazon Bedrock Runtime";
+pub const AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME: &str = "Amazon Bedrock Runtime";
 pub const AMAZON_BEDROCK_RUNTIME_PROVIDER_ID: &str = "amazon-bedrock-runtime";
+pub const GCP_PROVIDER_NAME: &str = "Google Cloud Vertex AI";
+pub const GCP_PROVIDER_ID: &str = "gcp";
 pub const AMAZON_BEDROCK_GPT_5_5_MODEL_ID: &str = "openai.gpt-5.5";
-pub const AMAZON_BEDROCK_GPT_5_4_MODEL_ID: &str = "openai.gpt-5.4";
 pub const AMAZON_BEDROCK_GPT_5_6_SOL_MODEL_ID: &str = "openai.gpt-5.6-sol";
+pub const AMAZON_BEDROCK_GPT_6_1_SOL_MODEL_ID: &str = "openai.gpt-6.1-sol";
+pub const AMAZON_BEDROCK_GPT_6_1_TERRA_MODEL_ID: &str = "openai.gpt-6.1-terra";
+pub const AMAZON_BEDROCK_GPT_6_2_ASTRA_MODEL_ID: &str = "openai.gpt-6.2-astra";
+pub const AMAZON_BEDROCK_GPT_6_2_SOL_MODEL_ID: &str = "openai.gpt-6.2-sol";
+pub const AMAZON_BEDROCK_GPT_6_SOL_MODEL_ID: &str = "openai.gpt-6-sol";
+pub const AMAZON_BEDROCK_GPT_6_LUNA_MODEL_ID: &str = "openai.gpt-6-luna";
 pub const AMAZON_BEDROCK_GPT_6_ASTRA_MODEL_ID: &str = "openai.gpt-6-astra";
 pub const AMAZON_BEDROCK_GPT_5_6_TERRA_MODEL_ID: &str = "openai.gpt-5.6-terra";
 pub const AMAZON_BEDROCK_GPT_5_6_LUNA_MODEL_ID: &str = "openai.gpt-5.6-luna";
@@ -101,7 +113,6 @@ pub const AMAZON_BEDROCK_DEFAULT_BASE_URL: &str =
     "https://bedrock-mantle.us-east-1.api.aws/openai/v1";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_HEADER: &str = "x-amzn-mantle-client-agent";
 const AMAZON_BEDROCK_MANTLE_CLIENT_AGENT_VALUE: &str = "codex";
-const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 pub const LEGACY_OLLAMA_CHAT_PROVIDER_ID: &str = "ollama-chat";
 pub const OLLAMA_CHAT_PROVIDER_REMOVED_ERROR: &str = "`ollama-chat` is no longer supported.\nHow to fix: replace `ollama-chat` with `ollama` in `model_provider`, `oss_provider`, or `--local-provider`.\nMore info: https://github.com/openai/codex/discussions/7782";
 
@@ -112,9 +123,9 @@ pub enum WireApi {
     /// The Responses API exposed by OpenAI at `/v1/responses`.
     #[default]
     Responses,
-    /// OpenAI-compatible Chat Completions exposed at `/v1/chat/completions`.
+    /// OpenAI-compatible Chat Completions at `/chat/completions`.
     Chat,
-    /// Anthropic Messages exposed at `/v1/messages`.
+    /// Anthropic-compatible Messages at `/v1/messages`.
     Messages,
 }
 
@@ -158,7 +169,21 @@ pub struct ModelProviderInfo {
     pub base_url: Option<String>,
     /// Optional full URL for a Codex-native model catalog. When unset, OpenAI discovery
     /// uses the Codex backend unless `base_url` overrides the inference endpoint.
+    /// The endpoint must serve the Codex catalog format, not the public `/v1/models` API.
+    ///
+    /// For built-in OpenAI, set this under `[model_providers.openai]`; other non-default
+    /// provider overrides are rejected. The URL must use HTTPS and an allowed ChatGPT
+    /// host. Other hosts require a custom provider. Inference still uses `openai_base_url`.
+    ///
+    /// Catalog requests use the provider's credentials, including an API key or ChatGPT
+    /// access token. Only configure an endpoint you trust with those credentials.
+    /// Setting this URL does not grant catalog access or guarantee that the endpoint
+    /// accepts a regional API key. Existing discovery gates and entitlement checks apply.
     pub model_catalog_url: Option<RedactedString>,
+    /// Full URL of the provider's current-user spend endpoint (typically /v1/usage/me).
+    /// Only configure a trusted endpoint. Reads use the provider's credentials.
+    /// When omitted, account/rateLimits/read keeps its existing account backend.
+    pub usage_url: Option<RedactedString>,
     /// Environment variable that stores the user's API key for this provider.
     pub env_key: Option<String>,
 
@@ -171,13 +196,25 @@ pub struct ModelProviderInfo {
     pub experimental_bearer_token: Option<RedactedString>,
     /// Command-backed bearer-token configuration for this provider.
     pub auth: Option<ModelProviderAuthInfo>,
-    /// Secondary OAuth credentials required by the provider's gateway.
+    /// Gateway access token from OAuth or a credential export command.
     pub gateway_oauth: Option<GatewayOAuthConfig>,
     /// AWS SigV4 auth configuration for this provider.
     pub aws: Option<ModelProviderAwsAuthInfo>,
+    /// Google Cloud project ID for the built-in GCP provider. Takes precedence
+    /// over `GOOGLE_CLOUD_PROJECT` when deriving the Vertex AI endpoint.
+    pub project_id: Option<String>,
+    /// Google Cloud location for the built-in GCP provider. Takes precedence
+    /// over `GOOGLE_CLOUD_LOCATION`; defaults to `global` when neither is set.
+    pub location: Option<String>,
+    /// Absolute path to a Google ADC credential file. For GCP, overrides
+    /// GOOGLE_APPLICATION_CREDENTIALS in the auth command's environment only.
+    pub credential_file: Option<PathBuf>,
     /// Which wire protocol this provider expects.
     #[serde(default)]
     pub wire_api: WireApi,
+    /// Optional API capability overrides for a custom Responses-compatible provider.
+    /// Unspecified capabilities retain their existing provider defaults.
+    pub capabilities: Option<ModelProviderCapabilities>,
     /// Optional query parameters to append to the base URL.
     pub query_params: Option<HashMap<String, RedactedString>>,
     /// Additional HTTP headers to include in requests to this provider where
@@ -198,10 +235,11 @@ pub struct ModelProviderInfo {
     /// Maximum time (in milliseconds) to wait for a websocket connection attempt before treating
     /// it as failed.
     pub websocket_connect_timeout_ms: Option<u64>,
-    /// Does this provider require an OpenAI API Key or ChatGPT login token? If true,
-    /// user is presented with login screen on first run, and login preference and token/key
-    /// are stored in auth.json. If false (which is the default), login screen is skipped,
-    /// and API key (if needed) comes from the "env_key" environment variable.
+    /// Does this provider require an OpenAI API key or ChatGPT login token? If true,
+    /// the user is presented with a login screen on first run, and credentials are
+    /// stored using the backend selected by `cli_auth_credentials_store`.
+    /// If false (the default), the login screen is skipped, and the API key
+    /// (if needed) comes from the environment variable specified by `env_key`.
     #[serde(default)]
     pub requires_openai_auth: bool,
     /// Whether this provider supports the Responses API WebSocket transport.
@@ -210,80 +248,11 @@ pub struct ModelProviderInfo {
     /// Whether this provider supports the standalone web-search endpoint.
     #[serde(default)]
     pub supports_standalone_web_search: bool,
-}
-
-/// Returns the native harness that should be used by default for a provider/model selection.
-pub fn default_harness_for_provider_model(
-    provider_id: &str,
-    provider: &ModelProviderInfo,
-    model: Option<&str>,
-) -> Option<&'static str> {
-    let provider_id = provider_id.to_ascii_lowercase();
-    let provider_name = provider.name.to_ascii_lowercase();
-    let base_url = provider
-        .base_url
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let model = model.unwrap_or_default().to_ascii_lowercase();
-
-    if provider_id == LOCAL_OSS_PROVIDER_ID {
-        return Some("local");
-    }
-
-    if provider_id == "zai-zcode"
-        || base_url.trim_end_matches('/') == "https://api.z.ai/api/anthropic"
-    {
-        return Some("zcode");
-    }
-
-    if matches!(provider.wire_api, WireApi::Messages)
-        || model.contains("anthropic/")
-        || model.contains("claude")
-        || provider_id.contains("anthropic")
-        || provider_name.contains("anthropic")
-        || base_url.contains("api.anthropic.com")
-    {
-        return Some("claude-code");
-    }
-
-    if model.contains("kimi")
-        || model.contains("moonshot")
-        || provider_id.contains("kimi")
-        || provider_id.contains("moonshot")
-        || provider_name.contains("kimi")
-        || provider_name.contains("moonshot")
-        || base_url.contains("api.kimi.com")
-        || base_url.contains("api.moonshot.ai")
-        || base_url.contains("api.moonshot.cn")
-    {
-        return Some("kimi-code");
-    }
-
-    if model.contains("qwen")
-        || model.starts_with("qwq")
-        || model.contains("/qwq")
-        || provider_id.contains("qwen")
-        || provider_id.contains("dashscope")
-        || provider_name.contains("qwen")
-        || provider_name.contains("dashscope")
-        || base_url.contains("dashscope.aliyuncs.com/compatible-mode")
-        || base_url.contains("dashscope-intl.aliyuncs.com/compatible-mode")
-    {
-        return Some("qwen-code");
-    }
-
-    if model.contains("deepseek")
-        || provider_id.contains("deepseek")
-        || provider_name.contains("deepseek")
-        || base_url.contains("api.deepseek.com")
-    {
-        // Product decision: claude-code-bare gets the best results out of
-        // DeepSeek models; deepseek-tui remains selectable via /harness.
-        return Some("claude-code-bare");
-    }
-
-    None
+    /// Runtime-only opt-in for internal metadata, independent of the destination check.
+    /// This cannot be loaded from or written to serialized provider configuration.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub include_internal_metadata: bool,
 }
 
 /// AWS SigV4 auth configuration for a model provider.
@@ -300,30 +269,48 @@ pub struct ModelProviderAwsAuthInfo {
     pub auth_refresh: Option<AwsAuthRefreshConfig>,
 }
 
-/// Command used to export AWS signing credentials for a model provider.
+/// Command used to export credentials for a model provider.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct AwsCredentialExportConfig {
+pub struct CredentialExportConfig {
     /// Executable to invoke directly, without a shell.
     pub command: String,
     /// Arguments passed to the credential export command.
     #[serde(default)]
     pub args: Vec<RedactedString>,
     /// Maximum time to wait for the credential export command to complete.
-    #[serde(default = "default_aws_credential_export_timeout_ms")]
+    #[serde(default = "default_credential_export_timeout_ms")]
     pub timeout_ms: NonZeroU64,
 }
 
-impl AwsCredentialExportConfig {
+pub type AwsCredentialExportConfig = CredentialExportConfig;
+
+impl CredentialExportConfig {
+    pub fn validate(&self, field: &str) -> Result<(), String> {
+        if self.command.trim().is_empty() {
+            return Err(format!("provider {field}.command must not be empty"));
+        }
+        let path = Path::new(&self.command);
+        let mut components = path.components();
+        let bare = matches!((components.next(), components.next()),
+            (Some(Component::Normal(name)), None) if name == path.as_os_str());
+        if !path.is_absolute() && !bare {
+            return Err(format!(
+                "provider {field}.command must be an absolute path or a bare executable name"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms.get())
     }
 }
 
-fn default_aws_credential_export_timeout_ms() -> NonZeroU64 {
-    match NonZeroU64::new(DEFAULT_AWS_CREDENTIAL_EXPORT_TIMEOUT_MS) {
+fn default_credential_export_timeout_ms() -> NonZeroU64 {
+    match NonZeroU64::new(DEFAULT_CREDENTIAL_EXPORT_TIMEOUT_MS) {
         Some(timeout_ms) => timeout_ms,
-        None => panic!("AWS credential export timeout must be non-zero"),
+        None => panic!("credential export timeout must be non-zero"),
     }
 }
 
@@ -375,7 +362,92 @@ other non-default provider fields are not supported"
         Ok(())
     }
 
+    /// Checks the credential-file path for a GCP provider or built-in GCP override.
+    /// Match bundled compatibility metadata, not credentials or routing, to an exact endpoint.
+    pub fn bundled_compat_catalog(&self) -> Option<&'static BundledProviderCatalogEntry> {
+        let wire = match self.wire_api {
+            WireApi::Responses => return None,
+            WireApi::Chat => CatalogWireApi::Chat,
+            WireApi::Messages => CatalogWireApi::Messages,
+        };
+        if self.requires_openai_auth {
+            return None;
+        }
+        let endpoint = self.base_url.as_deref()?;
+        let mut matches = bundled_provider_catalog().iter().filter(|entry| {
+            entry.wire_api == wire && entry.name == self.name && entry.base_url == endpoint
+        });
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }
+
+    /// The direct Messages API expects the configured API key in a dedicated header.
+    pub fn uses_direct_anthropic_api(&self) -> bool {
+        self.wire_api == WireApi::Messages
+            && self.base_url.as_deref().is_some_and(|endpoint| {
+                codex_http_client::validate_https_endpoint_url(endpoint, "base_url").is_ok_and(
+                    |url| {
+                        url.host_str() == Some("api.anthropic.com")
+                            && url.port_or_known_default() == Some(443)
+                            && url.query().is_none()
+                    },
+                )
+            })
+    }
+
+    pub fn validate_gcp_credential_file(&self) -> Result<(), String> {
+        if let Some(credential_file) = &self.credential_file
+            && !credential_file.is_absolute()
+        {
+            return Err("provider credential_file must be an absolute path".to_string());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.wire_api != WireApi::Responses {
+            let Some(url) = &self.base_url else {
+                return Err(format!(
+                    "{} requires an explicit provider base_url",
+                    self.wire_api
+                ));
+            };
+            if codex_http_client::validate_endpoint_url(url, "base_url")?
+                .query()
+                .is_some()
+            {
+                return Err(format!(
+                    "{} base_url must not contain a query",
+                    self.wire_api
+                ));
+            }
+            if self.requires_openai_auth
+                || self.supports_websockets
+                || self.aws.is_some()
+                || self.is_amazon_bedrock()
+                || self.is_gcp()
+            {
+                return Err(format!(
+                    "{} requires provider-specific authentication and HTTP",
+                    self.wire_api
+                ));
+            }
+        }
+        if self.is_gcp() {
+            self.validate_gcp_credential_file()?;
+        }
+        if let Some(url) = &self.usage_url {
+            codex_http_client::validate_endpoint_url(url, "usage_url")?;
+            if self.requires_openai_auth
+                || self.aws.is_some()
+                || self.is_amazon_bedrock()
+                || self.is_gcp()
+            {
+                return Err(
+                    "usage_url requires a custom provider with its own authentication".into(),
+                );
+            }
+        }
         if let Some(gateway) = &self.gateway_oauth {
             gateway.validate(self)?;
         }
@@ -415,23 +487,7 @@ other non-default provider fields are not supported"
                             .to_string(),
                     );
                 }
-                if credential_export.command.trim().is_empty() {
-                    return Err(
-                        "provider aws.credential_export.command must not be empty".to_string()
-                    );
-                }
-                let command = Path::new(&credential_export.command);
-                let mut components = command.components();
-                let is_bare_command = matches!(
-                    (components.next(), components.next()),
-                    (Some(Component::Normal(name)), None) if name == command.as_os_str()
-                );
-                if !command.is_absolute() && !is_bare_command {
-                    return Err(
-                        "provider aws.credential_export.command must be an absolute path or a bare executable name"
-                            .to_string(),
-                    );
-                }
+                credential_export.validate("aws.credential_export")?;
             }
 
             if let Some(auth_refresh) = aws.auth_refresh.as_ref() {
@@ -473,7 +529,8 @@ other non-default provider fields are not supported"
         }
     }
 
-    fn build_header_map(&self) -> CodexResult<HeaderMap> {
+    /// Resolve configured request headers before choosing credentials or a runtime.
+    pub fn build_header_map(&self) -> CodexResult<HeaderMap> {
         let capacity = self.http_headers.as_ref().map_or(0, HashMap::len)
             + self.env_http_headers.as_ref().map_or(0, HashMap::len);
         let mut headers = HeaderMap::with_capacity(capacity);
@@ -497,13 +554,6 @@ other non-default provider fields are not supported"
                     headers.insert(name, value);
                 }
             }
-        }
-
-        if self.is_anthropic_provider() {
-            headers.insert(
-                HeaderName::from_static("anthropic-version"),
-                HeaderValue::from_static(ANTHROPIC_API_VERSION),
-            );
         }
 
         Ok(headers)
@@ -614,6 +664,7 @@ other non-default provider fields are not supported"
             name: OPENAI_PROVIDER_NAME.into(),
             base_url,
             model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -623,22 +674,20 @@ other non-default provider fields are not supported"
             wire_api: WireApi::Responses,
             query_params: None,
             http_headers: Some(
-                [(
-                    "version".to_string(),
-                    codex_product_info::Product::current()
-                        .codex_compatibility_version()
-                        .into(),
-                )]
-                .into_iter()
-                .collect(),
+                [("version".to_string(), env!("CARGO_PKG_VERSION").into())]
+                    .into_iter()
+                    .collect(),
             ),
             env_http_headers: Some(
                 [
                     (
-                        "OpenAI-Organization".to_string(),
+                        OPENAI_ORGANIZATION_HEADER.to_string(),
                         "OPENAI_ORGANIZATION".to_string(),
                     ),
-                    ("OpenAI-Project".to_string(), "OPENAI_PROJECT".to_string()),
+                    (
+                        OPENAI_PROJECT_HEADER.to_string(),
+                        "OPENAI_PROJECT".to_string(),
+                    ),
                 ]
                 .into_iter()
                 .collect(),
@@ -651,6 +700,11 @@ other non-default provider fields are not supported"
             requires_openai_auth: true,
             supports_websockets: true,
             supports_standalone_web_search: true,
+            capabilities: None,
+            project_id: None,
+            location: None,
+            credential_file: None,
+            include_internal_metadata: true,
         }
     }
 
@@ -664,6 +718,7 @@ other non-default provider fields are not supported"
             // endpoint override.
             base_url: None,
             model_catalog_url: None,
+            usage_url: None,
             env_key: None,
             env_key_instructions: None,
             experimental_bearer_token: None,
@@ -689,6 +744,11 @@ other non-default provider fields are not supported"
             requires_openai_auth: false,
             supports_websockets: false,
             supports_standalone_web_search: false,
+            capabilities: None,
+            project_id: None,
+            location: None,
+            credential_file: None,
+            include_internal_metadata: false,
         }
     }
 
@@ -697,8 +757,47 @@ other non-default provider fields are not supported"
     ) -> ModelProviderInfo {
         let mut provider = Self::create_amazon_bedrock_provider(aws);
         provider.name = AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME.into();
-        provider.http_headers = None;
         provider
+    }
+
+    pub fn create_gcp_provider() -> ModelProviderInfo {
+        ModelProviderInfo {
+            name: GCP_PROVIDER_NAME.into(),
+            base_url: None,
+            model_catalog_url: None,
+            usage_url: None,
+            env_key: None,
+            env_key_instructions: None,
+            experimental_bearer_token: None,
+            // Config loading supplies default command auth after resolving its working directory.
+            auth: None,
+            gateway_oauth: None,
+            aws: None,
+            capabilities: None,
+            wire_api: WireApi::Responses,
+            query_params: None,
+            http_headers: None,
+            env_http_headers: None,
+            request_max_retries: None,
+            stream_max_retries: None,
+            stream_idle_timeout_ms: None,
+            websocket_connect_timeout_ms: None,
+            requires_openai_auth: false,
+            supports_websockets: false,
+            supports_standalone_web_search: false,
+            project_id: None,
+            location: None,
+            credential_file: None,
+            include_internal_metadata: false,
+        }
+    }
+
+    /// Whether explicit Cyber programs may be selected and forwarded to this provider.
+    /// Use the configured provider ID, never its user-controlled display name, for defaults.
+    pub fn supports_cyber_access_programs(&self, provider_id: &str) -> bool {
+        self.capabilities
+            .and_then(|capabilities| capabilities.cyber_access_programs)
+            .unwrap_or(provider_id == OPENAI_PROVIDER_ID)
     }
 
     pub fn is_openai(&self) -> bool {
@@ -733,47 +832,52 @@ other non-default provider fields are not supported"
         self.name == AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME
     }
 
-    pub fn is_anthropic_provider(&self) -> bool {
-        self.name.eq_ignore_ascii_case("anthropic")
-            || self
-                .base_url
-                .as_deref()
-                .is_some_and(|base_url| base_url.contains("api.anthropic.com"))
+    pub fn is_gcp(&self) -> bool {
+        self.name == GCP_PROVIDER_NAME
     }
 
-    pub fn supports_remote_compaction(&self) -> bool {
-        self.is_openai() || is_azure_responses_provider(&self.name, self.base_url.as_deref())
-    }
     pub fn has_command_auth(&self) -> bool {
         self.auth.is_some()
     }
 }
 
 pub const DEFAULT_LMSTUDIO_PORT: u16 = 1234;
-pub const DEFAULT_LOCAL_PORT: u16 = 17654;
 pub const DEFAULT_OLLAMA_PORT: u16 = 11434;
 
 pub const LMSTUDIO_OSS_PROVIDER_ID: &str = "lmstudio";
-pub const LOCAL_OSS_PROVIDER_ID: &str = "local";
 pub const OLLAMA_OSS_PROVIDER_ID: &str = "ollama";
+
+/// Whether the provider name selects built-in authentication, even with a custom ID.
+pub fn uses_builtin_auth(name: &str) -> bool {
+    matches!(
+        name,
+        OPENAI_PROVIDER_NAME
+            | AMAZON_BEDROCK_PROVIDER_NAME
+            | AMAZON_BEDROCK_RUNTIME_PROVIDER_NAME
+            | GCP_PROVIDER_NAME
+    )
+}
 
 /// Built-in default provider list.
 pub fn built_in_model_providers(
     openai_base_url: Option<String>,
 ) -> HashMap<String, ModelProviderInfo> {
     use ModelProviderInfo as P;
+    let openai_provider = P::create_openai_provider(openai_base_url);
+    let amazon_bedrock_provider = P::create_amazon_bedrock_provider(/*aws*/ None);
+    let amazon_bedrock_runtime_provider =
+        P::create_amazon_bedrock_runtime_provider(/*aws*/ None);
+    let gcp_provider = P::create_gcp_provider();
+
+    // Bundle OpenAI, supported cloud-hosted OpenAI backends, and local OSS providers.
+    // Other compatible providers can be added through `model_providers` in config.toml.
     let mut providers: HashMap<String, ModelProviderInfo> = [
-        (
-            OPENAI_PROVIDER_ID,
-            P::create_openai_provider(openai_base_url),
-        ),
-        (
-            AMAZON_BEDROCK_PROVIDER_ID,
-            P::create_amazon_bedrock_provider(/*aws*/ None),
-        ),
+        (OPENAI_PROVIDER_ID, openai_provider),
+        (AMAZON_BEDROCK_PROVIDER_ID, amazon_bedrock_provider),
+        (GCP_PROVIDER_ID, gcp_provider),
         (
             AMAZON_BEDROCK_RUNTIME_PROVIDER_ID,
-            P::create_amazon_bedrock_runtime_provider(/*aws*/ None),
+            amazon_bedrock_runtime_provider,
         ),
         (
             OLLAMA_OSS_PROVIDER_ID,
@@ -783,46 +887,66 @@ pub fn built_in_model_providers(
             LMSTUDIO_OSS_PROVIDER_ID,
             create_oss_provider(DEFAULT_LMSTUDIO_PORT, WireApi::Responses),
         ),
-        (LOCAL_OSS_PROVIDER_ID, create_local_provider()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect();
-
     for entry in bundled_provider_catalog() {
+        let wire_api = match entry.wire_api {
+            CatalogWireApi::Chat => WireApi::Chat,
+            CatalogWireApi::Messages => WireApi::Messages,
+            CatalogWireApi::Responses => continue,
+        };
         providers
             .entry(entry.id.clone())
-            .or_insert_with(|| provider_from_bundled_catalog_entry(entry));
+            .or_insert_with(|| ModelProviderInfo {
+                name: entry.name.clone(),
+                base_url: Some(entry.base_url.clone()),
+                env_key: entry.env_key.clone(),
+                env_key_instructions: (entry.id == "kimi-for-coding").then(|| {
+                    "Set KIMI_API_KEY to a Kimi Code API key, not a Moonshot Platform key."
+                        .to_string()
+                }),
+                env_http_headers: entry.env_http_headers.clone(),
+                wire_api,
+                ..ModelProviderInfo::default()
+            });
     }
-
     providers
-}
-
-fn provider_from_bundled_catalog_entry(entry: &BundledProviderCatalogEntry) -> ModelProviderInfo {
-    ModelProviderInfo {
-        name: entry.name.clone(),
-        base_url: Some(entry.base_url.clone()),
-        env_key: entry.env_key.clone(),
-        wire_api: entry.wire_api,
-        env_http_headers: entry.env_http_headers.clone(),
-        ..Default::default()
-    }
 }
 
 /// Merge configured providers into the built-in provider catalog.
 ///
-/// Configured providers extend the built-in set and take precedence over
-/// bundled catalog entries with the same id, so an explicit
-/// `model_providers.<id>` configuration can redirect a catalog provider (for
-/// example to a local proxy). The built-in Amazon Bedrock provider only
-/// allows customizing its endpoint, authentication, headers, and AWS
-/// settings.
+/// Configured providers extend the built-in set. Built-in providers are not
+/// generally overridable. OpenAI allows a catalog URL override, while the
+/// cloud-hosted OpenAI providers allow a limited
+/// set of endpoint, authentication, header, and cloud-specific overrides.
 pub fn merge_configured_model_providers(
     mut model_providers: HashMap<String, ModelProviderInfo>,
     configured_model_providers: HashMap<String, ModelProviderInfo>,
 ) -> Result<HashMap<String, ModelProviderInfo>, String> {
     for (key, mut provider) in configured_model_providers {
-        if matches!(
+        if key == "openai" {
+            // Keep the built-in identity, inference routing, and authentication.
+            // Only catalog routing is configurable through this provider entry.
+            if let Some(catalog_url) = provider.model_catalog_url.take()
+                && let Some(built_in_provider) = model_providers.get_mut(&key)
+            {
+                let allowed = catalog_url.parse::<http::Uri>().ok().is_some_and(|uri| {
+                    uri.scheme_str() == Some("https")
+                        && uri.host().is_some_and(|host| {
+                            codex_http_client::is_allowed_chatgpt_host(&host.to_ascii_lowercase())
+                        })
+                        && uri
+                            .authority()
+                            .is_some_and(|authority| !authority.as_str().contains('@'))
+                });
+                if !allowed {
+                    return Err("model_providers.openai.model_catalog_url must use an allowed ChatGPT host. If you need to use a 3rd party host, configure a custom model_provider".to_string());
+                }
+                built_in_provider.model_catalog_url = Some(catalog_url);
+            }
+        } else if matches!(
             key.as_str(),
             AMAZON_BEDROCK_PROVIDER_ID | AMAZON_BEDROCK_RUNTIME_PROVIDER_ID
         ) {
@@ -846,12 +970,71 @@ pub fn merge_configured_model_providers(
                         .extend(http_headers_override);
                 }
             }
-        } else {
+        } else if key == GCP_PROVIDER_ID {
+            merge_gcp_provider_overrides(model_providers.get_mut(&key), provider)?;
+        } else if model_providers
+            .get(&key)
+            .is_some_and(|bundled| bundled.wire_api != WireApi::Responses)
+        {
+            // Bundled third-party entries are defaults, not reserved identities.
+            // Preserve explicitly configured endpoints and credentials for those IDs.
+            if provider.requires_openai_auth {
+                return Err(format!(
+                    "model_providers.{key} must use its own provider credentials"
+                ));
+            }
+            provider
+                .validate()
+                .map_err(|message| format!("model_providers.{key} {message}"))?;
             model_providers.insert(key, provider);
+        } else {
+            model_providers.entry(key).or_insert(provider);
         }
     }
 
     Ok(model_providers)
+}
+
+/// Validates GCP overrides and applies them when the built-in provider is present.
+pub fn merge_gcp_provider_overrides(
+    built_in: Option<&mut ModelProviderInfo>,
+    mut overrides: ModelProviderInfo,
+) -> Result<(), String> {
+    overrides
+        .validate_gcp_credential_file()
+        .and_then(|()| overrides.validate())
+        .map_err(|message| format!("model_providers.{GCP_PROVIDER_ID} {message}"))?;
+    let base_url = overrides.base_url.take();
+    let auth = overrides.auth.take();
+    let credential_file = overrides.credential_file.take();
+    let http_headers = overrides.http_headers.take();
+    let project_id = overrides.project_id.take();
+    let location = overrides.location.take();
+    if overrides != ModelProviderInfo::default() {
+        return Err(format!(
+            "model_providers.{GCP_PROVIDER_ID} only supports changing \
+`base_url`, `auth`, `http_headers`, `project_id`, `location`, and `credential_file`; other non-default provider fields are not supported"
+        ));
+    }
+
+    if let Some(provider) = built_in {
+        provider.project_id = project_id;
+        provider.location = location;
+        provider.credential_file = credential_file;
+        if let Some(base_url) = base_url {
+            provider.base_url = Some(base_url);
+        }
+        if let Some(auth) = auth {
+            provider.auth = Some(auth);
+        }
+        if let Some(http_headers) = http_headers {
+            provider
+                .http_headers
+                .get_or_insert_default()
+                .extend(http_headers);
+        }
+    }
+    Ok(())
 }
 
 pub fn create_oss_provider(default_provider_port: u16, wire_api: WireApi) -> ModelProviderInfo {
@@ -873,18 +1056,12 @@ pub fn create_oss_provider(default_provider_port: u16, wire_api: WireApi) -> Mod
     create_oss_provider_with_base_url(&codex_oss_base_url, wire_api)
 }
 
-pub fn create_local_provider() -> ModelProviderInfo {
-    let base_url = format!("http://127.0.0.1:{DEFAULT_LOCAL_PORT}/v1");
-    let mut provider = create_oss_provider_with_base_url(&base_url, WireApi::Chat);
-    provider.name = "Local".to_string();
-    provider
-}
-
 pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> ModelProviderInfo {
     ModelProviderInfo {
         name: "gpt-oss".into(),
         base_url: Some(base_url.into()),
         model_catalog_url: None,
+        usage_url: None,
         env_key: None,
         env_key_instructions: None,
         experimental_bearer_token: None,
@@ -902,6 +1079,11 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        capabilities: None,
+        project_id: None,
+        location: None,
+        credential_file: None,
+        include_internal_metadata: false,
     }
 }
 

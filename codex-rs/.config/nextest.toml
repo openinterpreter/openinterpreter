@@ -6,14 +6,21 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 retries = 1
 
 [[profile.default.overrides]]
-# This case validates and copies both the initial and replacement debug package.
-filter = 'package(codex-cli) & binary(app_server_daemon) & test(=packaged_daemon_start_and_explicit_replacement)'
-slow-timeout = { period = "1m", terminate-after = 3 }
+# These cases cold-start a daemon before confirming a second launch with new settings.
+filter = 'package(codex-cli) & binary(daemon_startup) & test(requires_confirmation_to_disable_)'
+slow-timeout = { period = "1m", terminate-after = 2 }
 
 [[profile.default.overrides]]
-# These cases copy a full debug CLI package and launch its new executable.
-filter = 'package(codex-cli) & binary(app_server_daemon) & test(packaged_daemon_)'
+# This case validates and copies both the initial and replacement debug package.
+filter = 'package(codex-cli) & binary(=app_server_daemon_package) & test(=packaged_daemon_start_and_explicit_replacement)'
+slow-timeout = { period = "1m", terminate-after = 3 }
+threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# These copies must not compete with other tests on the same runner.
+filter = 'package(codex-cli) & binary(=app_server_daemon_package)'
 slow-timeout = { period = "1m", terminate-after = 2 }
+threads-required = "num-test-threads"
 
 [profile.default.junit]
 path = "junit.xml"
@@ -38,6 +45,9 @@ max-threads = 1
 [test-groups.windows_sandbox_legacy_sessions]
 max-threads = 1
 
+[test-groups.windows_sandbox_accounts]
+max-threads = 1
+
 [test-groups.windows_process_heavy]
 max-threads = 2
 
@@ -56,26 +66,19 @@ filter = 'test(approval_matrix_covers_all_modes)'
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-# Large image resizing can exceed the generic timeout when a shared CI runner is
-# under CPU contention, even though the same deterministic assertions pass on
-# the other platform lanes.
-filter = 'test(detail_policies_apply_the_expected_budgets)'
-slow-timeout = { period = "1m", terminate-after = 2 }
-
-[[profile.default.overrides]]
 filter = 'package(codex-app-server-protocol) & (test(typescript_schema_fixtures_match_generated) | test(json_schema_fixtures_match_generated) | test(generate_ts_with_experimental_api_retains_experimental_entries) | test(generated_ts_optional_nullable_fields_only_in_params) | test(generate_json_filters_experimental_fields_and_methods))'
 test-group = 'app_server_protocol_codegen'
 
 [[profile.default.overrides]]
 # These integration tests spawn a fresh app-server subprocess per case.
 # Keep the library unit tests parallel.
-filter = 'package(codex-app-server) & kind(test)'
+filter = '(package(codex-app-server) | (package(=codex-plugin-archive-verification) & binary(=app_server))) & kind(test)'
 test-group = 'app_server_integration'
 
 [[profile.local.overrides]]
 # Use up to four app-server subprocesses locally. The global nextest pool still
 # limits this to the machine's logical CPU count.
-filter = 'package(codex-app-server) & kind(test)'
+filter = '(package(codex-app-server) | (package(=codex-plugin-archive-verification) & binary(=app_server))) & kind(test)'
 test-group = 'app_server_integration_local'
 
 [[profile.default.overrides]]
@@ -83,6 +86,17 @@ test-group = 'app_server_integration_local'
 # sensitive to Windows runner process-startup stalls when many cases launch at once.
 filter = 'package(codex-core) & kind(test) & test(apply_patch_cli)'
 test-group = 'core_apply_patch_cli_integration'
+
+[[profile.default.overrides]]
+# These cases share the runner's elevated sandbox accounts. Queue them before
+# starting their timeout; their file lock still coordinates other test processes.
+platform = 'cfg(windows)'
+filter = '''
+    (package(codex-core) & binary(windows_sandbox)) |
+    (package(codex-exec-server) & test(file_system_elevated_relative_read_denial_uses_policy_cwd)) |
+    (package(codex-windows-sandbox) & test(elevated_non_tty_cmd_forwards_env_output_and_exit))
+'''
+test-group = 'windows_sandbox_accounts'
 
 [[profile.default.overrides]]
 # These tests create restricted-token Windows child processes and private desktops.

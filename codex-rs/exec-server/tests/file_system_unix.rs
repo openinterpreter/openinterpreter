@@ -151,6 +151,7 @@ async fn file_system_operations_can_reject_symlinks_in_any_path_component(
     symlink(&real, &directory_link)?;
     let file_link = tmp_path.join("file-link");
     symlink(&existing, &file_link)?;
+    assert!(codex_exec_server::BoundOutput::open(&directory_link.join("existing.txt")).is_err());
 
     let no_follow_read = ReadFileOptions {
         follow_symlinks: false,
@@ -310,7 +311,23 @@ async fn file_system_no_follow_metadata_preserves_linux_birthtime(
         Ok(created) => Some(i64::try_from(
             created.duration_since(UNIX_EPOCH)?.as_millis(),
         )?),
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
+        // On musl, std may lack birth times even when the kernel provides one.
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            use rustix::fs::AtFlags;
+            use rustix::fs::CWD;
+            use rustix::fs::StatxFlags;
+            use rustix::fs::statx;
+            use rustix::io::Errno;
+
+            match statx(CWD, &file, AtFlags::empty(), StatxFlags::BTIME) {
+                Ok(stat) if stat.stx_mask & StatxFlags::BTIME.bits() != 0 => {
+                    let time = stat.stx_btime;
+                    Some(time.tv_sec * 1000 + i64::from(time.tv_nsec / 1_000_000))
+                }
+                Ok(_) | Err(Errno::NOSYS | Errno::PERM) => None,
+                Err(error) => return Err(error.into()),
+            }
+        }
         Err(error) => return Err(error.into()),
     };
 
@@ -525,6 +542,105 @@ async fn file_system_sandboxed_canonicalize_resolves_directory_symlink(
         create_directory_symlink,
     )
     .await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandboxed_file_system_helper_resolves_relative_tmpdir_from_executor_cwd() -> Result<()> {
+    let workspace = TempDir::new()?;
+    let workspace_path = workspace.path().canonicalize()?;
+    let executor_cwd = workspace_path.join("executor");
+    // Both interpretations must exist so an unrelated setup failure cannot hide a bad deny.
+    let root_relative = TempDir::new()?;
+    let relative_tmpdir = root_relative.path().strip_prefix("/")?;
+    let tmpdir = executor_cwd.join(relative_tmpdir);
+    std::fs::create_dir_all(&tmpdir)?;
+    let inside = tmpdir.join("inside");
+    let outside = executor_cwd.join("outside");
+    std::fs::write(&inside, b"inside")?;
+    std::fs::write(&outside, b"outside")?;
+
+    // The test binary normally puts its dispatch alias inside TMPDIR, which we deny below.
+    let helper_paths = crate::common::exec_server::test_codex_helper_paths()?;
+    let linux_sandbox = workspace_path.join(codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0);
+    symlink(&helper_paths.codex_exe, &linux_sandbox)?;
+    let mut command = tokio::process::Command::new(helper_paths.codex_exe);
+    command
+        .args(["exec-server", "--listen", "ws://127.0.0.1:0"])
+        .current_dir(&executor_cwd)
+        .env("CODEX_EXEC_SERVER_TEST_LINUX_SANDBOX_EXE", linux_sandbox)
+        .env("TMPDIR", relative_tmpdir);
+    let server = crate::common::exec_server::ExecServerHarness::start(command).await?;
+    let environment = Environment::create_for_tests(Some(server.websocket_url().to_string()))?;
+    let fs = environment.get_filesystem();
+    let info = environment.info().await?;
+    assert_eq!(
+        info.temporary_directories,
+        Some(vec![PathUri::from_host_native_path(&tmpdir)?])
+    );
+    let cwd = PathUri::from_host_native_path(&workspace_path)?;
+    let sandbox = |entries| {
+        let policy = FileSystemSandboxPolicy::restricted(entries);
+        let mut sandbox = FileSystemSandboxContext::from_permission_profile(
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted),
+            cwd.clone(),
+        );
+        sandbox.temporary_directories = info.temporary_directories.clone();
+        sandbox
+    };
+    let read = async |path: &Path, sandbox: &FileSystemSandboxContext| {
+        fs.read_file(
+            &PathUri::from_host_native_path(path)?,
+            Default::default(),
+            Some(sandbox),
+        )
+        .await
+    };
+    let tmp = FileSystemPath::Special {
+        value: FileSystemSpecialPath::Tmpdir,
+    };
+    let deny = sandbox(vec![
+        FileSystemSandboxEntry::new(cwd.clone().into(), FileSystemAccessMode::Read),
+        FileSystemSandboxEntry::new(tmp.clone(), FileSystemAccessMode::Deny),
+    ]);
+    assert_eq!(read(&outside, &deny).await?, b"outside");
+    assert_sandbox_denied(&read(&inside, &deny).await.expect_err("denied :tmpdir"));
+
+    // Moving the executor cwd changes the advertised path. Never apply a stale rule.
+    let moved = workspace_path.join("moved");
+    std::fs::rename(&executor_cwd, &moved)?;
+    let moved_inside = moved.join(relative_tmpdir).join("inside");
+    let error = read(&moved_inside, &deny).await.expect_err("stale :tmpdir");
+    assert!(
+        error
+            .to_string()
+            .contains("temporary directories do not match the executor"),
+        "{error}"
+    );
+
+    // A write with no :tmpdir rule still uses the helper's original scratch directory.
+    fs.create_directory(
+        &cwd.join("created")?,
+        CreateDirectoryOptions {
+            recursive: false,
+            follow_symlinks: true,
+        },
+        Some(&workspace_write_sandbox(workspace_path.clone())),
+    )
+    .await?;
+
+    let mut grant = sandbox(vec![FileSystemSandboxEntry::new(
+        tmp,
+        FileSystemAccessMode::Read,
+    )]);
+    grant.temporary_directories = environment.force_info().await?.temporary_directories;
+    assert_eq!(read(&moved_inside, &grant).await?, b"inside");
+    assert_sandbox_denied(
+        &read(&moved.join("outside"), &grant)
+            .await
+            .expect_err("outside :tmpdir"),
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

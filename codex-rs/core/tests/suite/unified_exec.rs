@@ -6,7 +6,7 @@ use codex_features::Feature;
 use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -15,6 +15,10 @@ use std::sync::OnceLock;
 use anyhow::Context;
 use anyhow::Result;
 use codex_exec_server::CreateDirectoryOptions;
+use codex_otel::EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_COUNT_METRIC;
+use codex_otel::EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_TOTAL_METRIC;
+use codex_otel::MetricsClient;
+use codex_otel::MetricsConfig;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::EnvironmentVariablePattern;
 use codex_protocol::config_types::ModeKind;
@@ -61,6 +65,9 @@ use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_event_with_timeout;
+use opentelemetry_sdk::metrics::data::AggregatedMetrics;
+use opentelemetry_sdk::metrics::data::MetricData;
+use opentelemetry_sdk::metrics::data::ScopeMetrics;
 use pretty_assertions::assert_eq;
 use regex_lite::Regex;
 use serde_json::Value;
@@ -260,7 +267,7 @@ async fn create_workspace_directory(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exec_command_hides_and_rejects_login_when_disabled() -> Result<()> {
+async fn exec_command_rejects_login_when_disabled() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let builder = test_codex().with_model("gpt-5.4").with_config(|config| {
@@ -272,7 +279,7 @@ async fn exec_command_hides_and_rejects_login_when_disabled() -> Result<()> {
         "cmd": "echo should not run",
         "login": true,
     });
-    let responses = mount_sse_sequence(
+    mount_sse_sequence(
         harness.server(),
         vec![
             sse(vec![
@@ -294,14 +301,6 @@ async fn exec_command_hides_and_rejects_login_when_disabled() -> Result<()> {
         harness.function_call_stdout(call_id).await,
         "login shell is disabled by config; omit `login` or set it to false."
     );
-    let request = responses.requests()[0].body_json();
-    let exec_tool = request["tools"]
-        .as_array()
-        .expect("tools should be an array")
-        .iter()
-        .find(|tool| tool["name"] == "exec_command")
-        .expect("exec_command should be available");
-    assert!(exec_tool["parameters"]["properties"].get("login").is_none());
 
     Ok(())
 }
@@ -451,6 +450,80 @@ async fn exec_command_does_not_expose_configured_noise_auth_token() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exec_command_exports_originating_call_metadata_across_later_input() -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses POSIX shell and TTY fixtures");
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let harness = TestCodexHarness::with_auto_env_builder(test_codex()).await?;
+    let first_call_id = "exec-first-metadata";
+    let second_call_id = "exec-second-metadata";
+    let input_call_id = "exec-later-input";
+    let first_args = json!({
+        "cmd": "printf '%s|%s' \"$CODEX_THREAD_ID\" \"$CODEX_TOOL_CALL_ID\" > first-metadata",
+        "yield_time_ms": 5_000,
+    });
+    let second_args = json!({
+        "cmd": "printf '%s|%s' \"$CODEX_THREAD_ID\" \"$CODEX_TOOL_CALL_ID\" > second-before; IFS= read -r _; printf '%s|%s' \"$CODEX_THREAD_ID\" \"$CODEX_TOOL_CALL_ID\" > second-after",
+        "yield_time_ms": 100,
+        "tty": true,
+    });
+    let input_args = json!({
+        "chars": "continue\n",
+        "session_id": 1001,
+        "yield_time_ms": 5_000,
+    });
+    let mut responses = Vec::new();
+    for (response_id, call_id, tool, args) in [
+        ("resp-1", first_call_id, "exec_command", first_args),
+        ("resp-2", second_call_id, "exec_command", second_args),
+        ("resp-3", input_call_id, "write_stdin", input_args),
+    ] {
+        responses.push(sse(vec![
+            ev_response_created(response_id),
+            ev_function_call(call_id, tool, &args.to_string()),
+            ev_completed(response_id),
+        ]));
+    }
+    responses.push(sse(vec![
+        ev_response_created("resp-4"),
+        ev_assistant_message("msg-1", "done"),
+        ev_completed("resp-4"),
+    ]));
+    let _response_mock = mount_sse_sequence(harness.server(), responses).await;
+
+    harness.submit("record execution metadata").await?;
+
+    let outputs = collect_tool_outputs(&harness.request_bodies().await)?;
+    let second_output = outputs
+        .get(second_call_id)
+        .context("missing second exec_command output")?;
+    assert_eq!(second_output.process_id.as_deref(), Some("1001"));
+    let input_output = outputs
+        .get(input_call_id)
+        .context("missing write_stdin output")?;
+    assert_eq!(input_output.exit_code, Some(0));
+    assert!(
+        input_output.output.contains("continue"),
+        "write_stdin did not echo the later input: {:?}",
+        input_output.output
+    );
+
+    let thread_id = harness.test().session_configured.thread_id;
+    for (file, call_id) in [
+        ("first-metadata", first_call_id),
+        ("second-before", second_call_id),
+        ("second-after", second_call_id),
+    ] {
+        assert_eq!(
+            harness.read_file_text(file).await?,
+            format!("{thread_id}|{call_id}"),
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_command_uses_installed_environment_shell_policy_with_explicit_overrides() -> Result<()>
 {
     skip_if_wine_exec!(
@@ -489,6 +562,7 @@ async fn exec_command_uses_installed_environment_shell_policy_with_explicit_over
         .environment_ready(
             &selection,
             EnvironmentConfig {
+                environment_hooks: Default::default(),
                 allow_login_shell: true,
                 workspace_roots: selection.workspace_roots.clone(),
                 permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
@@ -508,6 +582,7 @@ async fn exec_command_uses_installed_environment_shell_policy_with_explicit_over
                 windows_sandbox_type: harness.test().config.permissions.windows_sandbox_type,
                 use_legacy_landlock: harness.test().config.features.use_legacy_landlock(),
                 exec_policy: None,
+                plugins: Default::default(),
                 mcp_policy: None,
                 network_policy: None,
                 selected_capability_roots: Vec::new(),
@@ -607,7 +682,7 @@ async fn unified_exec_intercepts_apply_patch_exec_command() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(cwd)),
+                environments: Some(local_requests(cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -1113,12 +1188,8 @@ async fn unified_exec_emits_output_delta_for_exec_command() -> Result<()> {
     );
     let end_event = end_event.expect("expected command completion");
     assert_eq!(
-        (
-            end_event.exit_code,
-            end_event.stdout,
-            end_event.aggregated_output
-        ),
-        (0, "HELLO-UEXECé�".to_string(), "HELLO-UEXECé�".to_string())
+        (end_event.exit_code, end_event.aggregated_output),
+        (0, "HELLO-UEXECé�".to_string())
     );
     Ok(())
 }
@@ -1136,9 +1207,9 @@ async fn unified_exec_full_lifecycle_with_background_end_event() -> Result<()> {
     let test = builder.build_with_auto_env(&server).await?;
 
     let call_id = "uexec-full-lifecycle";
-    // This timing force the long-standing PTY
+    // Print before the subscriber attaches, then keep the process alive.
     let args = json!({
-        "cmd": "sleep 0.5; printf 'HELLO-FULL-LIFECYCLE'",
+        "cmd": "printf 'EARLY-OUTPUT'; sleep 0.5; printf 'HELLO-FULL-LIFECYCLE'",
         "yield_time_ms": 1000,
     });
 
@@ -1205,10 +1276,9 @@ async fn unified_exec_full_lifecycle_with_background_end_event() -> Result<()> {
         end_event.process_id.is_some(),
         "end event should include process_id emitted by background watcher"
     );
-    assert!(
-        end_event.aggregated_output.contains("HELLO-FULL-LIFECYCLE"),
-        "aggregated_output should contain the full PTY transcript; got {:?}",
-        end_event.aggregated_output
+    assert_eq!(
+        end_event.aggregated_output,
+        "EARLY-OUTPUTHELLO-FULL-LIFECYCLE"
     );
     Ok(())
 }
@@ -1973,7 +2043,7 @@ async fn exec_command_clamps_model_requested_max_output_tokens_to_policy() -> Re
 
     let server = start_mock_server().await;
 
-    let mut builder = test_codex().with_model("gpt-5.4").with_config(|config| {
+    let mut builder = test_codex().with_model("gpt-5.5").with_config(|config| {
         config.tool_output_token_limit = Some(50);
     });
     let test = builder.build_with_auto_env(&server).await?;
@@ -2032,10 +2102,23 @@ async fn write_stdin_clamps_model_requested_max_output_tokens_to_policy() -> Res
 
     let server = start_mock_server().await;
 
-    let mut builder = test_codex().with_model("gpt-5.4").with_config(|config| {
+    let mut builder = test_codex().with_model("gpt-5.5").with_config(|config| {
         config.tool_output_token_limit = Some(50);
+        config
+            .features
+            .enable(Feature::ShellSnapshotV2)
+            .expect("test config should allow ShellSnapshotV2");
     });
-    let test = builder.build_with_auto_env(&server).await?;
+    let mut test = builder.build_with_auto_env(&server).await?;
+    let metrics = MetricsClient::new(
+        MetricsConfig::in_memory("test", "test", "1", Default::default()).with_runtime_reader(),
+    )?;
+    let mut options = test.start_thread_options().await;
+    options.thread_extension_init.insert(metrics.clone());
+    let thread = test.thread_manager.start_thread(options).await?;
+    test.codex.shutdown_and_wait().await?;
+    test.codex = thread.thread;
+    test.session_configured = thread.session_configured;
 
     let start_call_id = "uexec-stdin-clamp-start";
     let start_args = serde_json::json!({
@@ -2105,6 +2188,44 @@ async fn write_stdin_clamps_model_requested_max_output_tokens_to_policy() -> Res
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+
+    // The initial call waits for the first yield. The later write_stdin must not count again.
+    let snapshot = metrics.snapshot()?;
+    let counter = |name: &str| {
+        let metric = snapshot
+            .scope_metrics()
+            .flat_map(ScopeMetrics::metrics)
+            .find(|metric| metric.name() == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+            panic!("expected counter {name}");
+        };
+        let mut points = sum.data_points();
+        let point = points.next().expect("one counter series");
+        assert!(
+            points.next().is_none(),
+            "unexpected extra series for {name}"
+        );
+        let tags = point
+            .attributes()
+            .map(|tag| (tag.key.as_str(), tag.value.to_string()))
+            .collect::<HashMap<_, _>>();
+        (tags, point.value())
+    };
+    let (tags, total_ms) = counter(EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_TOTAL_METRIC);
+    assert_eq!(tags["shell_snapshot_mode"], "v2");
+    assert_eq!(
+        counter(EXEC_COMMAND_INITIAL_OUTPUT_COLLECTION_COUNT_METRIC),
+        (tags, 1)
+    );
+    assert!(total_ms > 0);
+    // The counter truncates to whole milliseconds and the response rounds to 0.1 ms.
+    let recorded = Duration::from_millis(total_ms);
+    let reported = Duration::from_secs_f64(start_output.wall_time_seconds);
+    assert!(
+        recorded.abs_diff(reported) <= Duration::from_millis(1),
+        "recorded {recorded:?}, reported {reported:?}"
+    );
 
     Ok(())
 }
@@ -2897,7 +3018,7 @@ async fn unified_exec_keeps_long_running_session_after_turn_end() -> Result<()> 
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(turn_cwd)),
+                environments: Some(local_requests(turn_cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -2991,7 +3112,7 @@ async fn unified_exec_interrupt_preserves_long_running_session() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(turn_cwd)),
+                environments: Some(local_requests(turn_cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -3013,6 +3134,12 @@ async fn unified_exec_interrupt_preserves_long_running_session() -> Result<()> {
         _ => None,
     })
     .await;
+    tokio::time::timeout(core_test_support::startup::STARTUP_TIMEOUT, async {
+        while codex.list_background_terminals().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
 
     let pid = wait_for_pid_file(&pid_path).await?;
     assert!(
@@ -3035,7 +3162,7 @@ async fn unified_exec_interrupt_preserves_long_running_session() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unified_exec_reuses_session_via_stdin() -> Result<()> {
+async fn unified_exec_reuses_session_via_stdin_without_world_state_updates() -> Result<()> {
     // TODO(anp): Remove after unified-exec interactive fixtures support Windows/ConPTY.
     skip_if_target_windows!(Ok(()), "uses POSIX interactive-process and EOF semantics");
     skip_if_no_network!(Ok(()));
@@ -3043,7 +3170,12 @@ async fn unified_exec_reuses_session_via_stdin() -> Result<()> {
 
     let server = start_mock_server().await;
 
-    let mut builder = test_codex();
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .disable(Feature::CommandSessionsWorldState)
+            .expect("disable command session updates");
+    });
     let test = builder.build_with_auto_env(&server).await?;
 
     let first_call_id = "uexec-start";
@@ -3094,7 +3226,12 @@ async fn unified_exec_reuses_session_via_stdin() -> Result<()> {
     .await;
 
     let requests = request_log.requests();
-    assert!(!requests.is_empty(), "expected at least one POST request");
+    assert!(requests.iter().all(|request| {
+        request
+            .message_input_texts("developer")
+            .iter()
+            .all(|text| !text.contains("<command_sessions>"))
+    }));
     let bodies = requests
         .into_iter()
         .map(|request| request.body_json())
@@ -3592,7 +3729,7 @@ async fn unified_exec_runs_under_sandbox() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(turn_cwd)),
+                environments: Some(local_requests(turn_cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -3708,7 +3845,7 @@ async fn unified_exec_enforces_glob_deny_read_policy() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(turn_cwd)),
+                environments: Some(local_requests(turn_cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -3837,7 +3974,7 @@ async fn unified_exec_python_prompt_under_seatbelt() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(turn_cwd)),
+                environments: Some(local_requests(turn_cwd)),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,

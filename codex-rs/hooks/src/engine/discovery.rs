@@ -17,9 +17,14 @@ use codex_config::RequirementSource;
 use codex_config::TomlValue;
 use codex_config::version_for_toml;
 use codex_plugin::PluginHookSource;
+use codex_plugin::bundled_hook_app_connector_id;
 use codex_plugin::is_allowlisted_bundled_cleanup_hook;
+use codex_protocol::hooks::MAX_MCP_HOOK_CONTEXT_TOKENS;
 use codex_protocol::protocol::HookEventName;
+use codex_protocol::protocol::HookHandlerType;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -28,9 +33,10 @@ use super::ConfiguredHandlerKind;
 use super::HookListEntry;
 use super::HookListEntryHandler;
 use super::dispatcher::hook_event_name_label;
+use super::plugin_trust::PluginHookTrust;
 use crate::config_rules::hook_states_from_stack;
+use crate::engine::HookMatcher;
 use crate::events::common::matcher_pattern_for_event;
-use crate::events::common::validate_matcher_pattern;
 use crate::events::session_end::SESSION_END_DEFAULT_TIMEOUT_SEC;
 use crate::events::session_end::SESSION_END_MAX_TIMEOUT_SEC;
 use crate::output_spill::AdditionalContextLimit;
@@ -38,11 +44,21 @@ use crate::output_spill::DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT;
 use codex_protocol::protocol::HookSource;
 use codex_protocol::protocol::HookTrustStatus;
 
+#[derive(Default)]
 pub(crate) struct DiscoveryResult {
     pub handlers: Vec<ConfiguredHandler>,
     pub hook_entries: Vec<HookListEntry>,
     pub warnings: Vec<String>,
     pub required_load_errors: Vec<String>,
+}
+
+pub(crate) fn ensure_required_hooks_loaded(errors: &[String]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        errors.is_empty(),
+        "failed to load required managed hooks: {}",
+        errors.join("; ")
+    );
+    Ok(())
 }
 
 struct HookHandlerSource<'a> {
@@ -55,6 +71,9 @@ struct HookHandlerSource<'a> {
     hook_states: &'a HashMap<String, HookStateToml>,
     env: HashMap<String, String>,
     plugin_id: Option<String>,
+    plugin_content_hash: Option<&'a std::io::Result<String>>,
+    config_layer_stack: Option<&'a ConfigLayerStack>,
+    plugin_root: Option<&'a AbsolutePathBuf>,
 }
 
 enum HookRequirement<'a> {
@@ -79,13 +98,21 @@ struct NormalizedHandler {
     additional_context_limit: Option<usize>,
 }
 
-#[derive(Clone, Copy)]
-struct HookDiscoveryPolicy {
-    allow_managed_hooks_only: bool,
-    bypass_hook_trust: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DiscoveryMode {
+    Runtime,
+    Listing,
 }
 
-impl HookDiscoveryPolicy {
+#[derive(Clone, Copy)]
+struct HookDiscoveryPolicy<'a> {
+    config_layer_stack: Option<&'a ConfigLayerStack>,
+    allow_managed_hooks_only: bool,
+    bypass_hook_trust: bool,
+    mode: DiscoveryMode,
+}
+
+impl HookDiscoveryPolicy<'_> {
     fn allows(self, source: &HookHandlerSource<'_>) -> bool {
         !self.allow_managed_hooks_only || source.is_managed
     }
@@ -96,6 +123,7 @@ pub(crate) fn discover_handlers(
     plugin_hook_sources: Vec<PluginHookSource>,
     plugin_hook_load_warnings: Vec<String>,
     bypass_hook_trust: bool,
+    mode: DiscoveryMode,
 ) -> DiscoveryResult {
     let mut handlers = Vec::new();
     let mut hook_entries = Vec::new();
@@ -105,6 +133,7 @@ pub(crate) fn discover_handlers(
     let mut visited_json_hook_folders = HashSet::new();
     let hook_states = hook_states_from_stack(config_layer_stack);
     let policy = HookDiscoveryPolicy {
+        config_layer_stack,
         allow_managed_hooks_only: config_layer_stack.is_some_and(|config_layer_stack| {
             config_layer_stack
                 .requirements()
@@ -113,6 +142,7 @@ pub(crate) fn discover_handlers(
                 .is_some_and(|requirement| requirement.value)
         }),
         bypass_hook_trust,
+        mode,
     };
 
     if let Some(config_layer_stack) = config_layer_stack {
@@ -139,6 +169,9 @@ pub(crate) fn discover_handlers(
                 hook_states: &hook_states,
                 env: HashMap::new(),
                 plugin_id: None,
+                plugin_content_hash: None,
+                config_layer_stack: None,
+                plugin_root: None,
             };
             if !policy.allows(&policy_source) {
                 continue;
@@ -179,6 +212,9 @@ pub(crate) fn discover_handlers(
                         hook_states: &hook_states,
                         env: HashMap::new(),
                         plugin_id: None,
+                        plugin_content_hash: None,
+                        config_layer_stack: None,
+                        plugin_root: None,
                     },
                     hook_events,
                     policy,
@@ -212,7 +248,7 @@ fn append_managed_requirement_handlers(
     display_order: &mut i64,
     config_layer_stack: &ConfigLayerStack,
     hook_states: &HashMap<String, HookStateToml>,
-    policy: HookDiscoveryPolicy,
+    policy: HookDiscoveryPolicy<'_>,
 ) -> Vec<String> {
     let Some(managed_hooks) = config_layer_stack.requirements().managed_hooks.as_ref() else {
         return Vec::new();
@@ -234,8 +270,11 @@ fn append_managed_requirement_handlers(
             hook_states,
             env: HashMap::new(),
             plugin_id: None,
+            plugin_content_hash: None,
+            config_layer_stack: None,
+            plugin_root: None,
         },
-        managed_hooks.get().hooks.clone(),
+        managed_hooks.get().hooks.as_ref().clone(),
         policy,
     );
     required_load_errors
@@ -248,8 +287,13 @@ fn append_plugin_hook_sources(
     display_order: &mut i64,
     plugin_hook_sources: Vec<PluginHookSource>,
     hook_states: &HashMap<String, HookStateToml>,
-    policy: HookDiscoveryPolicy,
+    policy: HookDiscoveryPolicy<'_>,
 ) {
+    if policy.allow_managed_hooks_only {
+        return;
+    }
+    // Listing inspects current contents; runtime discovery defers hashing until execution.
+    let mut content_hashes = HashMap::new();
     for source in plugin_hook_sources {
         let PluginHookSource {
             plugin_root,
@@ -259,6 +303,14 @@ fn append_plugin_hook_sources(
             source_relative_path,
             hooks,
         } = source;
+        let plugin_id = plugin_id.as_key();
+        let content_hash = (policy.mode == DiscoveryMode::Listing).then(|| {
+            content_hashes
+                .entry(plugin_root.clone())
+                .or_insert_with(|| {
+                    super::plugin_fingerprint::plugin_content_hash(&plugin_root, &|| false)
+                })
+        });
         let mut env = HashMap::new();
         let plugin_root_value = plugin_root.display().to_string();
         let plugin_data_root_value = plugin_data_root.display().to_string();
@@ -268,7 +320,6 @@ fn append_plugin_hook_sources(
         env.insert("PLUGIN_DATA".to_string(), plugin_data_root_value.clone());
         // For OOTB compat with existing plugins that use this env var.
         env.insert("CLAUDE_PLUGIN_DATA".to_string(), plugin_data_root_value);
-        let plugin_id = plugin_id.as_key();
         append_hook_events(
             handlers,
             hook_entries,
@@ -287,6 +338,9 @@ fn append_plugin_hook_sources(
                 hook_states,
                 env,
                 plugin_id: Some(plugin_id),
+                plugin_content_hash: content_hash.as_deref(),
+                config_layer_stack: policy.config_layer_stack,
+                plugin_root: Some(&plugin_root),
             },
             hooks,
             policy,
@@ -449,6 +503,102 @@ fn escape_xml_text(value: &str) -> String {
     escaped
 }
 
+pub(crate) fn discover_environment_hooks(
+    sources: Vec<crate::EnvironmentHookSource>,
+    mut display_order: i64,
+) -> DiscoveryResult {
+    let mut discovered = DiscoveryResult::default();
+    for source in sources {
+        append_environment_hooks(&mut discovered, source, &mut display_order);
+    }
+    discovered
+}
+
+/// Reject unloadable requirements before accepting an environment's configuration.
+pub fn validate_environment_hooks(
+    environment_id: &str,
+    cwd: &PathUri,
+    hooks: &HookEventsToml,
+) -> anyhow::Result<()> {
+    if hooks.is_empty() {
+        return Ok(());
+    }
+    let source = crate::EnvironmentHookSource {
+        environment_id: environment_id.to_owned(),
+        cwd: cwd.clone(),
+        tool_cwd: None,
+        hooks: hooks.clone(),
+    };
+    let discovered = discover_environment_hooks(vec![source], /*display_order*/ 0);
+    ensure_required_hooks_loaded(&discovered.required_load_errors)
+}
+
+fn append_environment_hooks(
+    discovered: &mut DiscoveryResult,
+    mut source: crate::EnvironmentHookSource,
+    display_order: &mut i64,
+) {
+    let path = synthetic_layer_path(&format!(
+        "<environment:{}>/requirements.toml",
+        source.environment_id
+    ));
+    // Resolve overrides against the executor platform before normal local discovery.
+    for (_, groups) in source.hooks.matcher_groups_mut() {
+        for handler in groups.iter_mut().flat_map(|group| &mut group.hooks) {
+            if let HookHandlerConfig::Command {
+                command,
+                command_windows,
+                ..
+            } = handler
+                && let Some(windows) = command_windows.take()
+                && source.cwd.infer_path_convention() == Some(PathConvention::Windows)
+            {
+                *command = windows;
+            }
+        }
+    }
+    let handler_start = discovered.handlers.len();
+    let entry_start = discovered.hook_entries.len();
+    append_hook_events(
+        &mut discovered.handlers,
+        &mut discovered.hook_entries,
+        &mut discovered.warnings,
+        display_order,
+        HookHandlerSource {
+            path: &path,
+            key_source: path.display().to_string(),
+            source: HookSource::System,
+            is_managed: true,
+            requirement: HookRequirement::Required(&mut discovered.required_load_errors),
+            bypass_hook_trust: false,
+            hook_states: &HashMap::new(),
+            env: HashMap::new(),
+            plugin_id: None,
+            plugin_content_hash: None,
+            config_layer_stack: None,
+            plugin_root: None,
+        },
+        source.hooks,
+        HookDiscoveryPolicy {
+            config_layer_stack: None,
+            mode: DiscoveryMode::Runtime,
+            allow_managed_hooks_only: true,
+            bypass_hook_trust: false,
+        },
+    );
+    for entry in &mut discovered.hook_entries[entry_start..] {
+        entry.environment_id = Some(source.environment_id.clone());
+    }
+    for handler in &mut discovered.handlers[handler_start..] {
+        handler.source_path = super::HandlerSourcePath::Environment {
+            environment_id: source.environment_id.clone(),
+            cwd: source.cwd.clone(),
+            tool_cwd: source.tool_cwd.clone(),
+            source_path: path.clone().into(),
+        };
+    }
+}
+
 fn append_hook_events(
     handlers: &mut Vec<ConfiguredHandler>,
     hook_entries: &mut Vec<HookListEntry>,
@@ -456,7 +606,7 @@ fn append_hook_events(
     display_order: &mut i64,
     mut source: HookHandlerSource<'_>,
     hook_events: HookEventsToml,
-    policy: HookDiscoveryPolicy,
+    policy: HookDiscoveryPolicy<'_>,
 ) {
     if !policy.allows(&source) {
         return;
@@ -486,21 +636,53 @@ fn append_matcher_groups(
 ) {
     for (group_index, group) in groups.into_iter().enumerate() {
         let matcher = matcher_pattern_for_event(event_name, group.matcher.as_deref());
-        if let Some(matcher) = matcher
-            && let Err(err) = validate_matcher_pattern(matcher)
-        {
-            let warning = format!(
-                "invalid matcher {matcher:?} in {}: {err}",
-                source.path.display()
-            );
-            if group.hooks.is_empty() {
-                warnings.push(warning);
-            } else {
-                source.record_load_failure(warning, warnings);
+        let compiled_matcher = match matcher.map(HookMatcher::new).transpose() {
+            Ok(matcher) => matcher,
+            Err(err) => {
+                let matcher = matcher.unwrap_or_default();
+                let warning = format!(
+                    "invalid matcher {matcher:?} in {}: {err}",
+                    source.path.display()
+                );
+                if group.hooks.is_empty() {
+                    warnings.push(warning);
+                } else {
+                    source.record_load_failure(warning, warnings);
+                }
+                continue;
             }
-            continue;
-        }
+        };
         for (handler_index, handler) in group.hooks.iter().cloned().enumerate() {
+            let on_failure = match &handler {
+                HookHandlerConfig::Command { on_failure, .. }
+                | HookHandlerConfig::McpTool { on_failure, .. } => *on_failure,
+                HookHandlerConfig::Prompt {} | HookHandlerConfig::Agent {} => None,
+            };
+            if on_failure == Some(codex_config::HookFailurePolicy::Block)
+                && (matches!(
+                    event_name,
+                    HookEventName::SessionEnd
+                        | HookEventName::PreModelRequest
+                        | HookEventName::PostModelRequest
+                ) || matches!(handler, HookHandlerConfig::Command { r#async: true, .. }))
+            {
+                source.record_load_failure(
+                    format!(
+                        "onFailure:block requires a synchronous hook that supports blocking in {}",
+                        source.path.display()
+                    ),
+                    warnings,
+                );
+                continue;
+            }
+            let expected_app_connector_id = source.plugin_id.as_deref().and_then(|plugin_id| {
+                bundled_hook_app_connector_id(
+                    plugin_id,
+                    event_name,
+                    group.matcher.as_deref(),
+                    &handler,
+                )
+            });
             let normalized = match handler {
                 HookHandlerConfig::Command {
                     command,
@@ -508,6 +690,7 @@ fn append_matcher_groups(
                     timeout_sec,
                     r#async,
                     status_message,
+                    on_failure,
                     additional_context_limit,
                 } => {
                     let command = if cfg!(windows) {
@@ -536,33 +719,22 @@ fn append_matcher_groups(
                             source.path.display()
                         ));
                     }
-                    let additional_context_limit = if matches!(
+                    let additional_context_limit = normalize_additional_context_limit(
                         event_name,
-                        codex_protocol::protocol::HookEventName::PreToolUse
-                            | codex_protocol::protocol::HookEventName::PostToolUse
-                            | codex_protocol::protocol::HookEventName::SessionStart
-                            | codex_protocol::protocol::HookEventName::UserPromptSubmit
-                            | codex_protocol::protocol::HookEventName::SubagentStart
-                    ) {
-                        additional_context_limit
-                    } else {
-                        if additional_context_limit.is_some() {
-                            warnings.push(format!(
-                                "ignoring additionalContextLimit for {event_name:?} hook in {}: this event cannot emit additionalContext",
-                                source.path.display()
-                            ));
-                        }
-                        None
-                    };
-                    let normalized_additional_context_limit = additional_context_limit
-                        .filter(|limit| *limit != DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT);
+                        HookHandlerType::Command,
+                        additional_context_limit,
+                        source.path.as_path(),
+                        warnings,
+                    );
                     let config = HookHandlerConfig::Command {
                         command: command.clone(),
                         command_windows: None,
                         timeout_sec: Some(timeout_sec),
                         r#async,
                         status_message: status_message.clone(),
-                        additional_context_limit: normalized_additional_context_limit,
+                        on_failure,
+                        additional_context_limit: additional_context_limit
+                            .filter(|limit| *limit != DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT),
                     };
                     let command = source.env.iter().fold(command, |command, (key, value)| {
                         command.replace(&format!("${{{key}}}"), value)
@@ -585,6 +757,8 @@ fn append_matcher_groups(
                     input,
                     timeout_sec,
                     status_message,
+                    on_failure,
+                    additional_context_limit,
                 } => {
                     if event_name == HookEventName::SessionEnd {
                         source.record_load_failure(
@@ -613,23 +787,34 @@ fn append_matcher_groups(
                         source.path.as_path(),
                         warnings,
                     );
+                    let additional_context_limit = normalize_additional_context_limit(
+                        event_name,
+                        HookHandlerType::McpTool,
+                        additional_context_limit,
+                        source.path.as_path(),
+                        warnings,
+                    );
                     let config = HookHandlerConfig::McpTool {
                         server: server.clone(),
                         tool: tool.clone(),
                         input: input.clone(),
                         timeout_sec: Some(timeout_sec),
                         status_message: status_message.clone(),
+                        on_failure,
+                        additional_context_limit: additional_context_limit
+                            .filter(|limit| *limit != DEFAULT_HOOK_OUTPUT_TOKEN_LIMIT),
                     };
                     NormalizedHandler {
                         config,
                         kind: ConfiguredHandlerKind::McpTool {
+                            expected_app_connector_id,
                             server,
                             tool,
                             input,
                         },
                         timeout_sec,
                         status_message,
-                        additional_context_limit: None,
+                        additional_context_limit,
                     }
                 }
                 HookHandlerConfig::Prompt {} => {
@@ -661,7 +846,6 @@ fn append_matcher_groups(
                 status_message,
                 additional_context_limit,
             } = normalized;
-            let current_hash = hook_hash(event_name, matcher, &group, &config);
             let key = crate::hook_key(&source.key_source, event_name, group_index, handler_index);
             let state = source.hook_states.get(&key);
             let builtin = source.plugin_id.as_deref().is_some_and(|plugin_id| {
@@ -673,10 +857,68 @@ fn append_matcher_groups(
                     /*app_connector_id*/ None,
                 )
             });
+            let builtin = builtin || expected_app_connector_id.is_some();
+            let plugin_content_hash = match source.plugin_content_hash {
+                Some(Ok(hash)) => Some(hash.as_str()),
+                Some(Err(err)) if !builtin && !source.bypass_hook_trust => {
+                    source.record_load_failure(
+                        format!(
+                            "skipping plugin hook in {}: failed to fingerprint plugin contents: {err}",
+                            source.path.display()
+                        ),
+                        warnings,
+                    );
+                    continue;
+                }
+                Some(Err(_)) | None => None,
+            };
+            let declaration_hash = hook_hash(event_name, matcher, &group, &config);
+            // The config writer persists these two approval hashes separately.
+            let current_hash = plugin_content_hash.map_or_else(
+                || declaration_hash.clone(),
+                |hash| format!("{declaration_hash}/{hash}"),
+            );
             let enabled = hook_enabled(source.is_managed, builtin, state);
             let trusted_hash = hook_trusted_hash(source.is_managed, state);
-            let trust_status =
-                hook_trust_status(source.is_managed, builtin, &current_hash, trusted_hash);
+            let plugin_trust = if !builtin
+                && (!source.bypass_hook_trust || source.plugin_content_hash.is_some())
+                && let Some(root) = source.plugin_root
+                && let Some(plugin_id) = source.plugin_id.as_deref()
+                && let Some(trusted_hash) = trusted_hash
+            {
+                Some(PluginHookTrust {
+                    root: root.clone(),
+                    legacy_path: source
+                        .config_layer_stack
+                        .and_then(|stack| super::plugin_trust::legacy_trust_path(stack, plugin_id)),
+                    declaration_hash,
+                    trusted_hash: trusted_hash.to_owned(),
+                    trusted_content_hash: state
+                        .and_then(|state| state.trusted_content_hash.clone()),
+                })
+            } else {
+                None
+            };
+            let trust_status = if let Some(content_hash) = plugin_content_hash
+                && let Some(trust) = plugin_trust.as_ref()
+            {
+                match trust.matches_hash(content_hash) {
+                    Ok(true) => HookTrustStatus::Trusted,
+                    Ok(false) => HookTrustStatus::Modified,
+                    Err(err) => {
+                        source.record_load_failure(
+                            format!(
+                                "skipping plugin hook in {}: failed to migrate hook trust: {err}",
+                                source.path.display()
+                            ),
+                            warnings,
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                hook_trust_status(source.is_managed, builtin, &current_hash, trusted_hash)
+            };
             let handler = match &kind {
                 ConfiguredHandlerKind::Command {
                     command, r#async, ..
@@ -704,6 +946,7 @@ fn append_matcher_groups(
                 source_path: source.path.clone(),
                 source: source.source,
                 plugin_id: source.plugin_id.clone(),
+                environment_id: None,
                 display_order: *display_order,
                 enabled,
                 is_managed: source.is_managed,
@@ -712,6 +955,7 @@ fn append_matcher_groups(
             });
             if enabled
                 && (source.bypass_hook_trust
+                    || (source.plugin_content_hash.is_none() && plugin_trust.is_some())
                     || matches!(
                         trust_status,
                         HookTrustStatus::Managed | HookTrustStatus::Trusted
@@ -719,10 +963,12 @@ fn append_matcher_groups(
             {
                 handlers.push(ConfiguredHandler {
                     builtin,
+                    plugin_trust,
                     event_name,
-                    matcher: matcher.map(ToOwned::to_owned),
+                    matcher: compiled_matcher.clone(),
                     timeout_sec,
                     status_message,
+                    on_failure: on_failure.unwrap_or_default(),
                     additional_context_limit: AdditionalContextLimit::from_config(
                         additional_context_limit,
                     ),
@@ -735,6 +981,40 @@ fn append_matcher_groups(
             *display_order += 1;
         }
     }
+}
+
+fn normalize_additional_context_limit(
+    event_name: HookEventName,
+    handler_type: HookHandlerType,
+    limit: Option<usize>,
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<usize> {
+    let limit = limit?;
+    if !matches!(
+        event_name,
+        HookEventName::PreToolUse
+            | HookEventName::PostToolUse
+            | HookEventName::SessionStart
+            | HookEventName::UserPromptSubmit
+            | HookEventName::SubagentStart
+    ) {
+        warnings.push(format!(
+            "ignoring additionalContextLimit for {event_name:?} hook in {}: this event cannot emit additionalContext",
+            path.display()
+        ));
+        return None;
+    }
+    if handler_type == HookHandlerType::McpTool
+        && !(1..=MAX_MCP_HOOK_CONTEXT_TOKENS).contains(&limit)
+    {
+        warnings.push(format!(
+            "clamping additionalContextLimit from {limit} to {MAX_MCP_HOOK_CONTEXT_TOKENS} for MCP hook in {}",
+            path.display()
+        ));
+        return Some(MAX_MCP_HOOK_CONTEXT_TOKENS);
+    }
+    Some(limit)
 }
 
 /// Normalizes hook timeouts. SessionEnd and Interrupt default to one second and are capped at three
@@ -862,6 +1142,7 @@ fn hook_source_for_requirement_source(source: Option<&RequirementSource>) -> Hoo
 
 #[cfg(test)]
 mod tests {
+    use super::HookMatcher;
     use codex_config::ConfigLayerEntry;
     use codex_config::ConfigLayerSource;
     use codex_config::HookEventsToml;
@@ -910,6 +1191,9 @@ mod tests {
             hook_states,
             env: std::collections::HashMap::new(),
             plugin_id: None,
+            plugin_content_hash: None,
+            config_layer_stack: None,
+            plugin_root: None,
         }
     }
 
@@ -928,6 +1212,9 @@ mod tests {
             hook_states,
             env: std::collections::HashMap::new(),
             plugin_id: None,
+            plugin_content_hash: None,
+            config_layer_stack: None,
+            plugin_root: None,
         }
     }
 
@@ -975,6 +1262,7 @@ mod tests {
                 timeout_sec: None,
                 r#async: false,
                 status_message: None,
+                on_failure: None,
                 additional_context_limit: None,
             }],
         }
@@ -991,6 +1279,7 @@ mod tests {
                 timeout_sec: None,
                 r#async: false,
                 status_message: None,
+                on_failure: None,
                 additional_context_limit: Some(additional_context_limit),
             }],
         }
@@ -1025,6 +1314,8 @@ mod tests {
                     input,
                     timeout_sec: Some(30),
                     status_message: Some("Scanning file".to_string()),
+                    on_failure: None,
+                    additional_context_limit: None,
                 }],
             }],
         );
@@ -1066,6 +1357,8 @@ mod tests {
                     input: serde_json::Map::new(),
                     timeout_sec: None,
                     status_message: None,
+                    on_failure: None,
+                    additional_context_limit: None,
                 }],
             }],
         );
@@ -1106,6 +1399,8 @@ mod tests {
                         input: serde_json::Map::new(),
                         timeout_sec: None,
                         status_message: None,
+                        on_failure: None,
+                        additional_context_limit: None,
                     },
                     HookHandlerConfig::McpTool {
                         server: "security".to_string(),
@@ -1113,6 +1408,8 @@ mod tests {
                         input: serde_json::Map::new(),
                         timeout_sec: Some(600),
                         status_message: None,
+                        on_failure: None,
+                        additional_context_limit: None,
                     },
                 ],
             }],
@@ -1172,6 +1469,52 @@ mod tests {
     }
 
     #[test]
+    fn failure_policy_is_preserved_in_discovery_and_trust_hashes() {
+        for mut hook in [
+            serde_json::json!({"type": "command", "command": "echo hello"}),
+            serde_json::json!({"type": "mcp_tool", "server": "scanner", "tool": "check"}),
+        ] {
+            let source_path = source_path();
+            let hook_states = std::collections::HashMap::new();
+            let mut handlers = Vec::new();
+            let mut entries = Vec::new();
+            let mut warnings = Vec::new();
+            let mut display_order = 0;
+            for policy in [None, Some("continue"), Some("block")] {
+                if let Some(policy) = policy {
+                    hook["onFailure"] = serde_json::json!(policy);
+                }
+                append_matcher_groups(
+                    &mut handlers,
+                    &mut entries,
+                    &mut warnings,
+                    &mut display_order,
+                    &mut hook_handler_source(&source_path, &hook_states),
+                    HookEventName::PreToolUse,
+                    vec![MatcherGroup {
+                        matcher: None,
+                        hooks: vec![serde_json::from_value(hook.clone()).expect("hook")],
+                    }],
+                );
+            }
+            assert!(warnings.is_empty());
+            assert_eq!(
+                handlers
+                    .iter()
+                    .map(|handler| handler.on_failure)
+                    .collect::<Vec<_>>(),
+                vec![
+                    codex_config::HookFailurePolicy::Continue,
+                    codex_config::HookFailurePolicy::Continue,
+                    codex_config::HookFailurePolicy::Block,
+                ]
+            );
+            assert_ne!(entries[0].current_hash, entries[2].current_hash);
+            assert_ne!(entries[1].current_hash, entries[2].current_hash);
+        }
+    }
+
+    #[test]
     fn supported_events_retain_per_handler_additional_context_limit_and_hash_it() {
         for event_name in [
             HookEventName::PreToolUse,
@@ -1219,6 +1562,53 @@ mod tests {
     }
 
     #[test]
+    fn mcp_context_limits_are_bounded_and_hashed_by_effective_value() {
+        let source_path = source_path();
+        let hook_states = std::collections::HashMap::new();
+        let mut handlers = Vec::new();
+        let mut entries = Vec::new();
+        let mut warnings = Vec::new();
+        let mut display_order = 0;
+        for limit in [None, Some(2_500), Some(0), Some(10_000), Some(10_001)] {
+            let hook = serde_json::from_value(serde_json::json!({
+                "type": "mcp_tool", "server": "scanner", "tool": "check",
+                "additionalContextLimit": limit,
+            }))
+            .expect("MCP hook");
+            append_matcher_groups(
+                &mut handlers,
+                &mut entries,
+                &mut warnings,
+                &mut display_order,
+                &mut hook_handler_source(&source_path, &hook_states),
+                HookEventName::SessionStart,
+                vec![MatcherGroup {
+                    matcher: None,
+                    hooks: vec![hook],
+                }],
+            );
+        }
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.additional_context_limit)
+                .collect::<Vec<_>>(),
+            [None, Some(2_500), Some(10_000), Some(10_000), Some(10_000)]
+        );
+        assert_eq!(
+            handlers[2].additional_context_limit,
+            AdditionalContextLimit::from_config(Some(10_000))
+        );
+        assert_eq!(entries[0].current_hash, entries[1].current_hash);
+        assert_ne!(entries[0].current_hash, entries[2].current_hash);
+        assert_eq!(entries[2].current_hash, entries[3].current_hash);
+        assert_eq!(entries[3].current_hash, entries[4].current_hash);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("clamping additionalContextLimit from 0 to 10000"));
+        assert!(warnings[1].contains("clamping additionalContextLimit from 10001 to 10000"));
+    }
+
+    #[test]
     fn unsupported_event_warns_and_ignores_additional_context_limit() {
         let source_path = source_path();
         let (handler, _, warnings) = discover_command(
@@ -1255,10 +1645,12 @@ mod tests {
             handlers,
             vec![ConfiguredHandler {
                 builtin: false,
+                plugin_trust: None,
                 event_name: HookEventName::UserPromptSubmit,
                 matcher: None,
                 timeout_sec: 600,
                 status_message: None,
+                on_failure: Default::default(),
                 additional_context_limit: Default::default(),
                 source_path: source_path.clone().into(),
                 source: hook_source(),
@@ -1295,10 +1687,12 @@ mod tests {
             handlers,
             vec![ConfiguredHandler {
                 builtin: false,
+                plugin_trust: None,
                 event_name: HookEventName::PreToolUse,
-                matcher: Some("^Bash$".to_string()),
+                matcher: Some(HookMatcher::new("^Bash$").expect("valid matcher")),
                 timeout_sec: 600,
                 status_message: None,
+                on_failure: Default::default(),
                 additional_context_limit: Default::default(),
                 source_path: source_path.clone().into(),
                 source: hook_source(),
@@ -1337,6 +1731,7 @@ mod tests {
                         timeout_sec: None,
                         r#async: false,
                         status_message: None,
+                        on_failure: None,
                         additional_context_limit: None,
                     },
                     HookHandlerConfig::Command {
@@ -1345,6 +1740,7 @@ mod tests {
                         timeout_sec: Some(600),
                         r#async: true,
                         status_message: None,
+                        on_failure: None,
                         additional_context_limit: None,
                     },
                 ],
@@ -1366,7 +1762,7 @@ mod tests {
         assert_eq!(
             handlers
                 .iter()
-                .map(|handler| handler.matcher.as_deref())
+                .map(|handler| handler.matcher.as_ref().map(HookMatcher::as_str))
                 .collect::<Vec<_>>(),
             vec![Some("other"), Some("other")]
         );
@@ -1427,6 +1823,7 @@ mod tests {
                     timeout_sec: Some(600),
                     r#async: true,
                     status_message: None,
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],
@@ -1446,7 +1843,7 @@ mod tests {
                 .iter()
                 .map(|handler| (
                     handler.timeout_sec,
-                    handler.matcher.as_deref(),
+                    handler.matcher.as_ref().map(HookMatcher::as_str),
                     handler.execution_mode()
                 ))
                 .collect::<Vec<_>>(),
@@ -1514,6 +1911,7 @@ mod tests {
             HookStateToml {
                 enabled: Some(false),
                 trusted_hash: None,
+                trusted_content_hash: None,
             },
         )]);
 
@@ -1558,7 +1956,10 @@ mod tests {
 
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(handlers.len(), 1);
-        assert_eq!(handlers[0].matcher.as_deref(), Some("*"));
+        assert_eq!(
+            handlers[0].matcher.as_ref().map(HookMatcher::as_str),
+            Some("*")
+        );
     }
 
     #[test]
@@ -1582,7 +1983,10 @@ mod tests {
         assert_eq!(warnings, Vec::<String>::new());
         assert_eq!(handlers.len(), 1);
         assert_eq!(handlers[0].event_name, HookEventName::PostToolUse);
-        assert_eq!(handlers[0].matcher.as_deref(), Some("Edit|Write"));
+        assert_eq!(
+            handlers[0].matcher.as_ref().map(HookMatcher::as_str),
+            Some("Edit|Write")
+        );
     }
 
     #[test]
@@ -1611,6 +2015,7 @@ mod tests {
                         timeout_sec: None,
                         r#async: false,
                         status_message: None,
+                        on_failure: None,
                         additional_context_limit: None,
                     }],
                 }],
@@ -1642,6 +2047,7 @@ mod tests {
                     timeout_sec: None,
                     r#async: false,
                     status_message: None,
+                    on_failure: None,
                     additional_context_limit: None,
                 }],
             }],

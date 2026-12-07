@@ -3,23 +3,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
+use codex_protocol::protocol::TurnEnvironmentRequests;
 use core_test_support::responses::ev_apply_patch_custom_tool_call;
 use core_test_support::responses::ev_apply_patch_exec_command_call_via_heredoc;
 use core_test_support::responses::ev_exec_command_call;
 use core_test_support::test_codex::ApplyPatchModelOutput;
 use pretty_assertions::assert_eq;
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use codex_exec_server::CreateDirectoryOptions;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::REMOTE_ENVIRONMENT_ID;
-use codex_exec_server::RemoveOptions;
 use codex_features::Feature;
 #[cfg(unix)]
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -43,13 +40,11 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnEnvironmentSelection;
-use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_protocol::user_input::UserInput;
 #[cfg(target_os = "linux")]
-use codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0;
+use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
-use core_test_support::PathBufExt;
 use core_test_support::TestTargetOs;
 use core_test_support::assert_regex_match;
 use core_test_support::is_wine_exec_test_environment;
@@ -347,15 +342,11 @@ fn apply_patch_responses(
     ]
 }
 
-async fn assert_apply_patch_crlf_update(
-    configure: impl FnOnce(TestCodexBuilder) -> TestCodexBuilder,
-    model_output: CrLfApplyPatchModelOutput,
-    expected: &str,
-) -> Result<()> {
+async fn assert_apply_patch_crlf_update(model_output: CrLfApplyPatchModelOutput) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    let harness = apply_patch_harness_with(configure).await?;
-    let call_id = "apply-patch-crlf-rollout";
+    let harness = apply_patch_harness().await?;
+    let call_id = "apply-patch-crlf";
     let file_name = "crlf.txt";
     harness.write_file(file_name, "before\r\n").await?;
     let patch = format!(
@@ -385,7 +376,7 @@ async fn assert_apply_patch_crlf_update(
         )
         .await?;
 
-    assert_eq!(harness.read_file_text(file_name).await?, expected);
+    assert_eq!(harness.read_file_text(file_name).await?, "after\r\n");
     Ok(())
 }
 
@@ -396,61 +387,14 @@ enum CrLfApplyPatchModelOutput {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apply_patch_normalizes_crlf_without_preserve_line_endings_feature() -> Result<()> {
-    assert_apply_patch_crlf_update(
-        |builder| builder,
-        CrLfApplyPatchModelOutput::CustomTool,
-        "after\n",
-    )
-    .await
+async fn apply_patch_preserves_crlf_by_default() -> Result<()> {
+    assert_apply_patch_crlf_update(CrLfApplyPatchModelOutput::CustomTool).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apply_patch_preserves_crlf_with_preserve_line_endings_feature() -> Result<()> {
-    assert_apply_patch_crlf_update(
-        |builder| {
-            builder.with_config(|config| {
-                config
-                    .features
-                    .enable(Feature::ApplyPatchPreserveLineEndings)
-                    .expect("feature should be enabled");
-            })
-        },
-        CrLfApplyPatchModelOutput::CustomTool,
-        "after\r\n",
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apply_patch_shell_heredoc_normalizes_crlf_without_preserve_line_endings_feature()
--> Result<()> {
+async fn apply_patch_shell_heredoc_preserves_crlf_by_default() -> Result<()> {
     skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc");
-    assert_apply_patch_crlf_update(
-        |builder| builder,
-        CrLfApplyPatchModelOutput::ExecCommandViaHeredoc,
-        "after\n",
-    )
-    .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn apply_patch_shell_heredoc_preserves_crlf_with_preserve_line_endings_feature() -> Result<()>
-{
-    skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc");
-    assert_apply_patch_crlf_update(
-        |builder| {
-            builder.with_config(|config| {
-                config
-                    .features
-                    .enable(Feature::ApplyPatchPreserveLineEndings)
-                    .expect("feature should be enabled");
-            })
-        },
-        CrLfApplyPatchModelOutput::ExecCommandViaHeredoc,
-        "after\r\n",
-    )
-    .await
+    assert_apply_patch_crlf_update(CrLfApplyPatchModelOutput::ExecCommandViaHeredoc).await
 }
 
 #[cfg(target_os = "linux")]
@@ -492,7 +436,7 @@ async fn apply_patch_cli_uses_codex_self_exe_with_linux_sandbox_helper_alias() -
 async fn apply_patch_cli_multiple_operations_integration() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.4")).await?;
+    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.5")).await?;
 
     // Seed workspace state
     harness.write_file("modify.txt", "line1\nline2\n").await?;
@@ -804,6 +748,46 @@ async fn apply_patch_cli_reports_missing_context() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test_case("cmd.exe /c 'echo patch denied 1>&2 & exit /b 2'"; "native")]
+#[test_case("end { [Console]::Error.WriteLine('patch denied'); exit 2 }"; "named block")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn powershell_hook_denies_patch_before_approval(command: &'static str) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let harness = apply_patch_harness_with(|builder| {
+        builder
+            .with_pre_build_hook(move |home| {
+                let hooks = json!({"hooks": {"PreToolUse": [{
+                    "matcher": "^apply_patch$",
+                    "hooks": [{"type": "command", "command": command}]
+                }]}});
+                fs::write(home.join("hooks.json"), hooks.to_string()).expect("write hook");
+            })
+            .with_config(core_test_support::hooks::trust_discovered_hooks)
+    })
+    .await?;
+    let call_id = "denied-patch";
+    let patch = "*** Begin Patch\n*** Add File: denied.txt\n+blocked\n*** End Patch";
+    mount_apply_patch(&harness, call_id, patch, "done").await;
+    harness
+        .test()
+        .submit_turn_with_policies(
+            "apply the patch",
+            AskForApproval::OnRequest,
+            SandboxPolicy::new_read_only_policy(),
+        )
+        .await?;
+
+    let output = harness.apply_patch_output(call_id).await;
+    assert!(
+        output.contains("Command blocked by PreToolUse hook: patch denied"),
+        "{output}"
+    );
+    assert!(!harness.path_exists("denied.txt").await?);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apply_patch_cli_reports_missing_target_file() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -1014,7 +998,7 @@ async fn intercepted_apply_patch_updates_absolute_target_after_turn_cwd_is_remov
         "the default Windows restricted-token test backend cannot enforce denied reads"
     );
 
-    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.4")).await?;
+    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.5")).await?;
     let test = harness.test();
     let workspace = test.workspace_path_uri("")?;
     let original_cwd = test.workspace_path_uri("policy-cwd")?;
@@ -1110,9 +1094,9 @@ async fn intercepted_apply_patch_updates_absolute_target_after_turn_cwd_is_remov
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![selection],
+                    vec![selection.into_request()],
                 )),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
@@ -1165,7 +1149,7 @@ async fn escalated_patch_rejects_symlink_swapped_after_approval_request() -> Res
     fs::write(work.join("file.txt"), "original\n")?;
     fs::write(&outside, "original\n")?;
     let harness = apply_patch_harness_with(move |builder| {
-        builder.with_model("gpt-5.4").with_config(move |config| {
+        builder.with_model("gpt-5.5").with_config(move |config| {
             config.cwd = work.try_into().expect("absolute workspace");
             config.workspace_roots = vec![config.cwd.clone()];
             config
@@ -1545,7 +1529,7 @@ async fn apply_patch_exec_command_heredoc_with_cd_updates_relative_workdir() -> 
     skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc and cd command");
     skip_if_no_network!(Ok(()));
 
-    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.4")).await?;
+    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.5")).await?;
 
     // Prepare a file inside a subdir; update it via cd && apply_patch heredoc form.
     harness.write_file("sub/in_sub.txt", "before\n").await?;
@@ -1585,7 +1569,7 @@ async fn apply_patch_cli_can_use_exec_command_output_as_patch_input() -> Result<
     );
 
     let harness =
-        apply_patch_harness_with(|builder| builder.with_model("gpt-5.4").with_windows_cmd_shell())
+        apply_patch_harness_with(|builder| builder.with_model("gpt-5.5").with_windows_cmd_shell())
             .await?;
 
     let source_contents = "line1\nnaïve café\nline3\n";
@@ -1829,7 +1813,7 @@ async fn apply_patch_exec_command_heredoc_with_cd_emits_turn_diff() -> Result<()
     skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc and cd command");
     skip_if_no_network!(Ok(()));
 
-    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.4")).await?;
+    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.5")).await?;
     let test = harness.test();
     let codex = test.codex.clone();
 
@@ -1895,7 +1879,7 @@ async fn apply_patch_turn_diff_paths_stay_repo_relative_when_session_cwd_is_nest
 
     let harness = apply_patch_harness_with(|builder| {
         builder
-            .with_model("gpt-5.4")
+            .with_model("gpt-5.5")
             .with_config(|config| {
                 config.cwd = config.cwd.join("subdir");
             })
@@ -1987,7 +1971,7 @@ async fn apply_patch_turn_diff_skips_git_root_when_feature_is_enabled(
 
     let harness = apply_patch_harness_with(|builder| {
         builder
-            .with_model("gpt-5.4")
+            .with_model("gpt-5.5")
             .with_config(move |config| {
                 config.cwd = config.cwd.join("subdir");
                 if cwd_relative_turn_diffs {
@@ -2034,8 +2018,7 @@ async fn apply_patch_turn_diff_skips_git_root_when_feature_is_enabled(
         .thread_manager
         .start_thread(StartThreadOptions {
             metrics_service_name: Some(originator.to_string()),
-            environments: Some(test.codex.environment_selections().await),
-            ..StartThreadOptions::new(test.config.clone())
+            ..test.start_thread_options().await
         })
         .await?
         .thread;
@@ -2081,7 +2064,7 @@ async fn apply_patch_exec_command_failure_propagates_error_and_skips_diff() -> R
     skip_if_wine_exec!(Ok(()), "uses a POSIX shell heredoc");
     skip_if_no_network!(Ok(()));
 
-    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.4")).await?;
+    let harness = apply_patch_harness_with(|builder| builder.with_model("gpt-5.5")).await?;
     let test = harness.test();
     let codex = test.codex.clone();
 
@@ -2261,6 +2244,8 @@ async fn apply_patch_turn_diff_emits_portable_paths_for_remote_cwd() -> Result<(
     skip_if_no_remote_env!(Ok(()));
 
     let harness = apply_patch_harness().await?;
+    // Pin repository discovery inside the fixture even when an ancestor has a .git marker.
+    harness.create_dir_all(".git").await?;
     let test = harness.test();
     let codex = test.codex.clone();
 
@@ -2326,28 +2311,18 @@ async fn apply_patch_turn_diff_tracks_local_and_remote_environment_paths() -> Re
     let mut builder = test_codex();
     let test = builder.build_with_remote_and_local_env(&server).await?;
     let file_name = "shared-turn-diff.txt";
-    let shared_cwd = PathBuf::from(format!(
-        "/tmp/codex-remote-turn-diff-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()
-    ))
-    .abs();
-    let shared_cwd_uri = PathUri::from_host_native_path(&shared_cwd)?;
-    let _ = fs::remove_dir_all(shared_cwd.as_path());
-    test.fs()
-        .remove(
-            &shared_cwd_uri,
-            RemoveOptions {
-                recursive: true,
-                force: true,
-                follow_symlinks: true,
-            },
-            /*sandbox*/ None,
-        )
-        .await?;
-    fs::create_dir_all(shared_cwd.as_path())?;
+    // The executor already owns its cwd and removes it on unwinding. Give the local
+    // side a TempDir owner for the same pathname on its own filesystem.
+    let shared_cwd = test.executor_environment().cwd().clone();
+    let local_cwd = tempfile::Builder::new()
+        .prefix(shared_cwd.file_name().expect("executor cwd needs a name"))
+        .rand_bytes(0)
+        .tempdir_in(shared_cwd.parent().expect("executor cwd needs a parent"))?;
+    let shared_cwd_uri = PathUri::from_abs_path(&shared_cwd);
+    fs::create_dir(local_cwd.path().join(".git"))?;
     test.fs()
         .create_directory(
-            &shared_cwd_uri,
+            &shared_cwd_uri.join(".git")?,
             CreateDirectoryOptions {
                 recursive: true,
                 follow_symlinks: true,
@@ -2389,6 +2364,7 @@ async fn apply_patch_turn_diff_tracks_local_and_remote_environment_paths() -> Re
     let environments = vec![
         local(shared_cwd.clone()),
         TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
             environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
             cwd: PathUri::from_abs_path(&shared_cwd),
             workspace_roots: vec![PathUri::from_abs_path(&shared_cwd)],
@@ -2402,9 +2378,12 @@ async fn apply_patch_turn_diff_tracks_local_and_remote_environment_paths() -> Re
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(codex_protocol::protocol::TurnEnvironmentSelections::new(
+                environments: Some(codex_protocol::protocol::TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    environments,
+                    environments
+                        .into_iter()
+                        .map(TurnEnvironmentSelection::into_request)
+                        .collect(),
                 )),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
@@ -2464,19 +2443,6 @@ index 0000000000000000000000000000000000000000..9c998f7b995a7327177b38a90d138517
 "#
     );
 
-    let _ = fs::remove_dir_all(shared_cwd.as_path());
-    test.fs()
-        .remove(
-            &shared_cwd_uri,
-            RemoveOptions {
-                recursive: true,
-                force: true,
-                follow_symlinks: true,
-            },
-            /*sandbox*/ None,
-        )
-        .await?;
-
     Ok(())
 }
 
@@ -2503,26 +2469,34 @@ async fn apply_patch_aggregates_diff_across_multiple_tool_calls() -> Result<()> 
         ev_apply_patch_custom_tool_call(call2, patch2),
         ev_completed("resp-2"),
     ]);
-    let s3 = sse(vec![
+    let mut continue_sampling = ev_completed("resp-3");
+    continue_sampling["response"]["end_turn"] = json!(false);
+    let s3 = sse(vec![ev_response_created("resp-3"), continue_sampling]);
+    let s4 = sse(vec![
         ev_assistant_message("msg-1", "ok"),
-        ev_completed("resp-3"),
+        ev_completed("resp-4"),
     ]);
-    mount_sse_sequence(harness.server(), vec![s1, s2, s3]).await;
+    mount_sse_sequence(harness.server(), vec![s1, s2, s3, s4]).await;
 
     submit_without_wait(&harness, "aggregate diffs").await?;
 
-    let mut last_diff: Option<String> = None;
-    wait_for_event(&codex, |event| match event {
-        EventMsg::TurnDiff(ev) => {
-            last_diff = Some(ev.unified_diff.clone());
-            false
+    let mut saw_final_answer = false;
+    let mut diffs = Vec::new();
+    wait_for_event(&codex, |event| {
+        match event {
+            EventMsg::TurnDiff(ev) => diffs.push((saw_final_answer, ev.unified_diff.clone())),
+            EventMsg::AgentMessage(message) if message.message == "ok" => saw_final_answer = true,
+            _ => {}
         }
-        EventMsg::TurnComplete(_) => true,
-        _ => false,
+        matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
 
-    let diff = last_diff.expect("expected TurnDiff after two patches");
+    let [(false, first), (false, diff), (true, final_diff)] = diffs.as_slice() else {
+        anyhow::bail!("expected both patch updates and one final snapshot, got {diffs:?}");
+    };
+    assert!(first.contains("+v1\n"));
+    assert_eq!(final_diff, diff);
     assert!(diff.contains("agg/a.txt"), "diff missing agg/a.txt: {diff}");
     assert!(diff.contains("agg/b.txt"), "diff missing agg/b.txt: {diff}");
     // Final content reflects v2 for a.txt

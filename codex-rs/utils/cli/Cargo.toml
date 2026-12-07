@@ -9,7 +9,6 @@ workspace = true
 
 [dependencies]
 clap = { workspace = true, features = ["derive", "wrap_help"] }
-codex-product-info = { workspace = true }
 codex-protocol = { workspace = true }
 codex-shell-command = { workspace = true }
 serde = { workspace = true }

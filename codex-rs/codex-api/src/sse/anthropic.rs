@@ -4,6 +4,7 @@ use crate::error::ApiError;
 use crate::telemetry::SseTelemetry;
 use codex_client::ByteStream;
 use codex_client::StreamResponse;
+use codex_http_client::CodexHeaderMap;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ReasoningItemContent;
@@ -28,6 +29,9 @@ pub fn spawn_anthropic_response_stream(
     telemetry: Option<Arc<dyn SseTelemetry>>,
 ) -> ResponseStream {
     let (tx_event, rx_event) = mpsc::channel::<Result<ResponseEvent, ApiError>>(1600);
+    let upstream_request_id = CodexHeaderMap::from_http(&stream_response.headers)
+        .preferred_request_id()
+        .map(str::to_string);
     tokio::spawn(process_sse(
         stream_response.bytes,
         tx_event,
@@ -36,7 +40,9 @@ pub fn spawn_anthropic_response_stream(
     ));
     ResponseStream {
         rx_event,
-        upstream_request_id: None,
+        upstream_request_id,
+        routing_affinity: None,
+        interrupt: None,
     }
 }
 
@@ -190,16 +196,18 @@ pub async fn process_sse(
         if sse.data.is_empty() {
             continue;
         }
-        trace!("Anthropic SSE event: {}", &sse.data);
-
         let event: AnthropicStreamEvent = match serde_json::from_str(&sse.data) {
             Ok(event) => event,
             Err(err) => {
                 debug!(
-                    "Failed to parse Anthropic SSE event: {err}, data: {}",
-                    &sse.data
+                    "Failed to parse Anthropic SSE event at line {}, column {}",
+                    err.line(),
+                    err.column()
                 );
-                continue;
+                let _ = tx_event
+                    .send(Err(ApiError::Stream("invalid Messages event".to_string())))
+                    .await;
+                return;
             }
         };
 
@@ -264,10 +272,14 @@ async fn process_anthropic_event(
                     );
                     if tx_event
                         .send(Ok(ResponseEvent::OutputItemAdded(ResponseItem::Message {
+                            encrypted_content: None,
+                            status: None,
                             id: None,
                             role: "assistant".to_string(),
                             content: vec![ContentItem::OutputText {
                                 text: String::new(),
+                                annotations: None,
+                                logprobs: None,
                             }],
                             phase: None,
                             internal_chat_message_metadata_passthrough: None,
@@ -386,9 +398,15 @@ async fn process_anthropic_event(
             };
             let item = match block {
                 PendingBlock::Text { text } => ResponseItem::Message {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     role: "assistant".to_string(),
-                    content: vec![ContentItem::OutputText { text }],
+                    content: vec![ContentItem::OutputText {
+                        text,
+                        annotations: None,
+                        logprobs: None,
+                    }],
                     phase: None,
                     internal_chat_message_metadata_passthrough: None,
                 },
@@ -408,6 +426,8 @@ async fn process_anthropic_event(
                     name,
                     input_json,
                 } => ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
                     id: None,
                     name,
                     namespace: None,
@@ -426,12 +446,21 @@ async fn process_anthropic_event(
             update_usage(state, event.usage.as_ref());
         }
         "message_stop" => {
+            if state.message_id.is_none()
+                || !state.pending_blocks.is_empty()
+                || !state.completed_blocks.is_empty()
+            {
+                return Err(ApiError::Stream(
+                    "Messages stream ended with incomplete output".to_string(),
+                ));
+            }
             let token_usage = build_token_usage(state);
             let response_id = state.message_id.clone().unwrap_or_default();
             let completed = ResponseEvent::Completed {
                 response_id,
                 token_usage,
                 usage_metadata: None,
+                reasoning_removals: None,
                 end_turn: None,
             };
             let _ = tx_event.send(Ok(completed)).await;
@@ -448,8 +477,8 @@ async fn process_anthropic_event(
             return Err(ApiError::Stream(message));
         }
         "ping" => {}
-        other => {
-            trace!("unhandled Anthropic event: {other}");
+        _ => {
+            trace!("unhandled Messages event");
         }
     }
 
@@ -605,6 +634,8 @@ mod tests {
                     content,
                     &vec![ContentItem::OutputText {
                         text: String::new(),
+                        annotations: None,
+                        logprobs: None,
                     }]
                 );
             }
@@ -620,6 +651,8 @@ mod tests {
                     content,
                     &vec![ContentItem::OutputText {
                         text: "READY".to_string(),
+                        annotations: None,
+                        logprobs: None,
                     }]
                 );
             }
@@ -780,6 +813,8 @@ mod tests {
             ResponseItem::Message { content, .. }
                 if content == &vec![ContentItem::OutputText {
                     text: "Checking.".to_string(),
+                    annotations: None,
+                    logprobs: None,
                 }]
         ));
         assert!(matches!(
@@ -795,155 +830,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parses_captured_edit_tool_use_stream() {
-        let events = collect_events(&[r###"event: message_start
-data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","id":"msg_01D2KUE7AyuS2vMBQo8ZDZY5","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":1,"cache_creation_input_tokens":287,"cache_read_input_tokens":4914,"cache_creation":{"ephemeral_5m_input_tokens":287,"ephemeral_1h_input_tokens":0},"output_tokens":63,"service_tier":"standard","inference_geo":"global"}} }
-
-event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01UwwxuyuKZjWYfuNKTXP4wn","name":"Edit","input":{},"caller":{"type":"direct"}}}
-
-event: ping
-data: {"type": "ping"}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}       }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\""}        }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":": \"/tmp/cl"}         }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"aude-cor"}         }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"e-sc"}        }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"enario"}   }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"-run-v"}   }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"6/tui-core-"}      }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"tool"}             }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"-scenario/"}         }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"workspace/"}         }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"scen"}     }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ario.txt\""}        }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":", \"old_stri"}    }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ng\": \"T"}       }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"OKEN_OLD\""}         }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":", \"new_strin"}              }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"g\": \"TOKE"}     }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"N_NEW\""}        }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":", \"r"} }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"eplace"} }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_all"}         }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\": t"}              }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"ru"}       }
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"e}"}  }
-
-event: content_block_stop
-data: {"type":"content_block_stop","index":0             }
-
-event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"stop_details":null},"usage":{"input_tokens":1,"cache_creation_input_tokens":287,"cache_read_input_tokens":4914,"output_tokens":147,"iterations":[{"input_tokens":1,"output_tokens":147,"cache_read_input_tokens":4914,"cache_creation_input_tokens":287,"cache_creation":{"ephemeral_5m_input_tokens":287,"ephemeral_1h_input_tokens":0},"type":"message"}]},"context_management":{"applied_edits":[]}           }
-
-event: message_stop
-data: {"type":"message_stop"   }
-
-"###])
+    async fn message_stop_with_open_block_is_not_completion() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
         .await;
-
-        assert!(matches!(
-            events[0].as_ref().expect("server model"),
-            ResponseEvent::ServerModel(model) if model == "claude-sonnet-4-6"
-        ));
-        assert!(matches!(
-            events[1].as_ref().expect("created"),
-            ResponseEvent::Created { .. }
-        ));
-        match events[2].as_ref().expect("done") {
-            ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
-                name,
-                arguments,
-                call_id,
-                ..
-            }) => {
-                assert_eq!(name, "Edit");
-                assert_eq!(call_id, "toolu_01UwwxuyuKZjWYfuNKTXP4wn");
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(arguments).expect("arguments json"),
-                    serde_json::json!({
-                        "file_path": "/tmp/claude-core-scenario-run-v6/tui-core-tool-scenario/workspace/scenario.txt",
-                        "new_string": "TOKEN_NEW",
-                        "old_string": "TOKEN_OLD",
-                        "replace_all": true,
-                    })
-                );
-            }
-            other => panic!("expected function call output item done event, got {other:?}"),
-        }
-        assert!(matches!(
-            events[3].as_ref().expect("completed"),
-            ResponseEvent::Completed {
-                response_id,
-                token_usage: Some(TokenUsage {
-                    input_tokens: 1,
-                    cached_input_tokens: 4914,
-                    cache_write_input_tokens: 287,
-                    output_tokens: 63,
-                    reasoning_output_tokens: 0,
-                    total_tokens: 5265,
-                    codex_rollout_budget_units: None,
-                }),
-                ..
-            } if response_id == "msg_01D2KUE7AyuS2vMBQo8ZDZY5"
-        ));
+        assert!(matches!(events.last(), Some(Err(ApiError::Stream(_)))));
     }
 
     #[tokio::test]
     async fn spawn_anthropic_stream_preserves_headers_independently() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-request-id",
+            http::HeaderValue::from_static("req_messages"),
+        );
         let stream = StreamResponse {
             status: http::StatusCode::OK,
-            headers: HeaderMap::new(),
+            headers,
             bytes: Box::pin(stream::empty()),
         };
         let response_stream = spawn_anthropic_response_stream(
@@ -952,5 +858,9 @@ data: {"type":"message_stop"   }
             /*telemetry*/ None,
         );
         assert_eq!(response_stream.rx_event.capacity(), 1600);
+        assert_eq!(
+            response_stream.upstream_request_id.as_deref(),
+            Some("req_messages")
+        );
     }
 }

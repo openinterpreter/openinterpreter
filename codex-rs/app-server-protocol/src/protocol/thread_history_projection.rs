@@ -20,10 +20,14 @@ use crate::protocol::v2::TurnStatus;
 /// can preserve the first and latest timestamps for repeated item snapshots independently.
 pub fn project_rollout_line(line: &RolloutLine) -> ThreadHistoryChangeSet {
     match &line.item {
-        RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => ThreadHistoryChangeSet {
+        RolloutItem::EventMsg {
+            event: EventMsg::TurnStarted(event),
+            ..
+        } => ThreadHistoryChangeSet {
             changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: event.turn_id.clone(),
                 root_turn_id: event.root_turn_id.clone(),
+                client_turn_id: event.client_turn_id.clone(),
                 status: TurnStatus::InProgress,
                 error: None,
                 started_at: event.started_at,
@@ -32,37 +36,40 @@ pub fn project_rollout_line(line: &RolloutLine) -> ThreadHistoryChangeSet {
             }],
             ..Default::default()
         },
-        RolloutItem::EventMsg(EventMsg::TurnComplete(event)) => ThreadHistoryChangeSet {
+        RolloutItem::EventMsg {
+            event: EventMsg::TurnComplete(event),
+            ..
+        } => ThreadHistoryChangeSet {
             changed_turns: vec![ThreadHistoryTurnMetadata {
                 turn_id: event.turn_id.clone(),
-                root_turn_id: None,
+                root_turn_id: event.root_turn_id.clone(),
+                client_turn_id: event.client_turn_id.clone(),
                 status: if event.error.is_some() {
                     TurnStatus::Failed
                 } else {
                     TurnStatus::Completed
                 },
-                error: event.error.as_ref().map(|error| TurnError {
-                    misalignment: error.misalignment.clone().map(Into::into),
-                    message: error.message.clone(),
-                    codex_error_info: error.codex_error_info.clone().map(Into::into),
-                    additional_details: None,
-                }),
+                error: event.error.clone().map(TurnError::from),
                 started_at: event.started_at,
                 completed_at: event.completed_at,
                 duration_ms: event.duration_ms,
             }],
             ..Default::default()
         },
-        RolloutItem::EventMsg(EventMsg::TurnAborted(event)) => {
+        RolloutItem::EventMsg {
+            event: EventMsg::TurnAborted(event),
+            ..
+        } => {
             let Some(turn_id) = event.turn_id.as_ref() else {
                 return ThreadHistoryChangeSet::default();
             };
             ThreadHistoryChangeSet {
                 changed_turns: vec![ThreadHistoryTurnMetadata {
                     turn_id: turn_id.clone(),
-                    root_turn_id: None,
+                    root_turn_id: event.root_turn_id.clone(),
+                    client_turn_id: event.client_turn_id.clone(),
                     status: TurnStatus::Interrupted,
-                    error: None,
+                    error: event.error.clone().map(TurnError::from),
                     started_at: event.started_at,
                     completed_at: event.completed_at,
                     duration_ms: event.duration_ms,
@@ -70,16 +77,18 @@ pub fn project_rollout_line(line: &RolloutLine) -> ThreadHistoryChangeSet {
                 ..Default::default()
             }
         }
-        RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => ThreadHistoryChangeSet {
+        RolloutItem::EventMsg {
+            event: EventMsg::ItemCompleted(event),
+            ..
+        } => ThreadHistoryChangeSet {
             changed_items: vec![ThreadHistoryItemChange {
                 turn_id: event.turn_id.clone(),
-                item: ThreadItem::from(event.item.clone()),
-                started_at_ms: event.started_at_ms,
-                completed_at_ms: (event.completed_at_ms != 0).then_some(event.completed_at_ms),
+                item: ThreadItem::from(event),
             }],
             ..Default::default()
         },
-        RolloutItem::SessionMeta(_)
+        RolloutItem::DynamicToolsUpdated { .. }
+        | RolloutItem::SessionMeta(_)
         | RolloutItem::ResponseItem(_)
         | RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. }
@@ -90,7 +99,7 @@ pub fn project_rollout_line(line: &RolloutLine) -> ThreadHistoryChangeSet {
         | RolloutItem::RealtimeItem(_)
         | RolloutItem::RetainedContext(_)
         | RolloutItem::SecurityRiskScore(_)
-        | RolloutItem::EventMsg(_) => ThreadHistoryChangeSet::default(),
+        | RolloutItem::EventMsg { .. } => ThreadHistoryChangeSet::default(),
     }
 }
 

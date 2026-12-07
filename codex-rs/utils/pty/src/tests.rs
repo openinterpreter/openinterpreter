@@ -20,11 +20,12 @@ mod windows_tests;
 pub(super) fn find_python() -> Option<String> {
     for candidate in ["python3", "python"] {
         if let Ok(output) = std::process::Command::new(candidate)
-            .arg("--version")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .env("PYTHONIOENCODING", "utf-8")
             .output()
             && output.status.success()
         {
-            return Some(candidate.to_string());
+            return Some(String::from_utf8(output.stdout).ok()?.trim().to_owned());
         }
     }
     None
@@ -362,7 +363,7 @@ async fn pty_python_repl_emits_output_and_exits() -> anyhow::Result<()> {
         &env_map,
         &None,
         TerminalSize::default(),
-        &[],
+        crate::ChildFds::Inherited(&[]),
     )
     .await?;
     let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
@@ -507,11 +508,11 @@ async fn pipe_and_pty_share_interface() -> anyhow::Result<()> {
         &env_map,
         &None,
         TerminalSize::default(),
-        &[],
+        crate::ChildFds::Inherited(&[]),
     )
     .await?;
-    let (_pipe_session, pipe_output_rx, pipe_exit_rx) = combine_spawned_output(pipe);
-    let (_pty_session, pty_output_rx, pty_exit_rx) = combine_spawned_output(pty);
+    let (pipe_session, pipe_output_rx, pipe_exit_rx) = combine_spawned_output(pipe);
+    let (pty_session, pty_output_rx, pty_exit_rx) = combine_spawned_output(pty);
 
     let timeout_ms = if cfg!(windows) { 10_000 } else { 3_000 };
     let (pipe_out, pipe_code) =
@@ -519,8 +520,11 @@ async fn pipe_and_pty_share_interface() -> anyhow::Result<()> {
     let (pty_out, pty_code) =
         collect_output_until_exit(pty_output_rx, pty_exit_rx, timeout_ms).await;
 
-    assert_eq!(pipe_code, 0);
-    assert_eq!(pty_code, 0);
+    for (session, code) in [(&pipe_session, pipe_code), (&pty_session, pty_code)] {
+        assert_eq!(code, 0);
+        assert!(session.has_exited());
+        assert_eq!(session.exit_code(), Some(code));
+    }
     assert!(
         String::from_utf8_lossy(&pipe_out).contains("pipe_ok"),
         "pipe output mismatch: {pipe_out:?}"
@@ -763,29 +767,32 @@ async fn driver_backed_process_drains_output_that_arrives_after_exit_signal() ->
     });
 
     let SpawnedProcess {
-        session: _session,
+        session,
         stdout_rx,
         stderr_rx: _stderr_rx,
         exit_rx,
     } = spawned;
     let stdout_task = tokio::spawn(async move { collect_split_output(stdout_rx).await });
 
-    exit_tx.send(0).expect("send exit code");
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-    stdout_tx.send(b"tail".to_vec())?;
-    drop(stdout_tx);
-
+    assert_eq!((session.has_exited(), session.exit_code()), (false, None));
+    exit_tx.send(17).expect("send exit code");
     let timeout = tokio::time::Duration::from_secs(2);
     let code = tokio::time::timeout(timeout, exit_rx)
         .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for driver exit"))?
-        .unwrap_or(-1);
+        .map_err(|_| anyhow::anyhow!("timed out waiting for driver exit"))??;
+    assert_eq!(code, 17);
+    assert_eq!(
+        (session.has_exited(), session.exit_code()),
+        (true, Some(code))
+    );
+
+    stdout_tx.send(b"tail".to_vec())?;
+    drop(stdout_tx);
     let stdout = tokio::time::timeout(timeout, stdout_task)
         .await
         .map_err(|_| anyhow::anyhow!("timed out waiting to drain driver stdout"))??;
 
     assert_eq!(stdout, b"tail".to_vec());
-    assert_eq!(code, 0);
 
     Ok(())
 }
@@ -919,7 +926,7 @@ time.sleep(10)
             &env_map,
             &None,
             TerminalSize::default(),
-            inherited_fds,
+            crate::ChildFds::Inherited(inherited_fds),
         )
         .await?;
         let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
@@ -987,7 +994,7 @@ fn pty_spawn_without_io_driver_returns_error() -> anyhow::Result<()> {
             &env_map,
             &None,
             TerminalSize::default(),
-            inherited_fds,
+            crate::ChildFds::Inherited(inherited_fds),
         )) else {
             anyhow::bail!("PTY spawn succeeded without a Tokio I/O driver");
         };
@@ -1060,7 +1067,7 @@ fn pty_terminate_allows_runtime_shutdown_with_full_output_channel() -> anyhow::R
                 &env_map,
                 &None,
                 TerminalSize::default(),
-                inherited_fds,
+                crate::ChildFds::Inherited(inherited_fds),
             )
             .await?;
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1124,7 +1131,7 @@ async fn pty_dropped_output_receiver_keeps_draining_child() -> anyhow::Result<()
             &env_map,
             &None,
             TerminalSize::default(),
-            inherited_fds,
+            crate::ChildFds::Inherited(inherited_fds),
         )
         .await?;
         drop(stdout_rx);
@@ -1154,30 +1161,35 @@ assert data == b'0123456789abcdefghijklmnopqrstuvwxyz\n' * 32768 + b'\n', len(da
 print('__complete__', flush=True)
 ";
     let env_map: HashMap<String, String> = std::env::vars().collect();
-    let spawned = spawn_pty_process(
-        &python,
-        &["-c".to_string(), script.to_string()],
-        Path::new("."),
-        &env_map,
-        &None,
-        TerminalSize::default(),
-        &[],
-    )
-    .await?;
-    let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
-    wait_for_output_contains(&mut output_rx, "__ready__", /*timeout_ms*/ 2_000).await?;
-    let writer = session.writer_sender();
-    writer
-        .send(b"0123456789abcdefghijklmnopqrstuvwxyz\n".repeat(32_768))
+    use std::os::fd::AsRawFd;
+    let reader = std::fs::File::open("/dev/null")?;
+    for fds in [&[][..], &[reader.as_raw_fd()][..]] {
+        let spawned = spawn_pty_process(
+            &python,
+            &["-c".to_string(), script.to_string()],
+            Path::new("."),
+            &env_map,
+            &None,
+            TerminalSize::default(),
+            crate::ChildFds::Attached(fds),
+        )
         .await?;
-    drop(writer);
-    session.close_stdin();
+        let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
+        wait_for_output_contains(&mut output_rx, "__ready__", /*timeout_ms*/ 2_000).await?;
+        let writer = session.writer_sender();
+        writer
+            .send(b"0123456789abcdefghijklmnopqrstuvwxyz\n".repeat(32_768))
+            .await?;
+        drop(writer);
+        session.close_stdin();
 
-    let (output, code) = collect_output_until_exit(output_rx, exit_rx, /*timeout_ms*/ 5_000).await;
-    assert_eq!(
-        (code, String::from_utf8_lossy(&output).trim()),
-        (0, "__complete__")
-    );
+        let (output, code) =
+            collect_output_until_exit(output_rx, exit_rx, /*timeout_ms*/ 5_000).await;
+        assert_eq!(
+            (code, String::from_utf8_lossy(&output).trim()),
+            (0, "__complete__")
+        );
+    }
     Ok(())
 }
 
@@ -1219,7 +1231,7 @@ fn pty_terminate_reaps_child_when_waiter_is_queued() -> anyhow::Result<()> {
             &env_map,
             &None,
             TerminalSize::default(),
-            &[],
+            crate::ChildFds::Inherited(&[]),
         )
         .await?;
         let (session, _output_rx, exit_rx) = combine_spawned_output(spawned);
@@ -1269,6 +1281,127 @@ fn pty_terminate_reaps_child_when_waiter_is_queued() -> anyhow::Result<()> {
     })
 }
 
+#[tokio::test]
+async fn pty_rejects_invalid_working_directory() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let mut env: HashMap<_, _> = std::env::vars().collect();
+    let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    env.insert(
+        home_key.to_owned(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    let (program, args) = shell_command("exit 0");
+    for dir in ["missing", ".\0suffix"] {
+        let result = spawn_pty_process(
+            &program,
+            &args,
+            &home.path().join(dir),
+            &env,
+            &None,
+            TerminalSize::default(),
+            crate::ChildFds::Inherited(&[]),
+        )
+        .await;
+        assert!(result.is_err(), "PTY launched with invalid cwd {dir:?}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_with_dispatch_name_uses_child_cwd_and_path() -> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    std::fs::create_dir_all(cwd.path().join("bin/tools"))?;
+    std::os::unix::fs::symlink("/bin/sh", cwd.path().join("bin/tools/sh"))?;
+    let env = HashMap::new();
+    let mut search_env = env.clone();
+    search_env.insert("PATH".to_owned(), "bin".to_owned());
+    let arg0 = Some("pty-dispatch".to_owned());
+    let args = [
+        "-c".to_owned(),
+        r#"test -x bin/tools/sh && printf '%s' "$0""#.to_owned(),
+    ];
+    let spawn = |program, env| {
+        spawn_pty_process(
+            program,
+            &args,
+            cwd.path(),
+            env,
+            &arg0,
+            TerminalSize::default(),
+            crate::ChildFds::Inherited(&[]),
+        )
+    };
+    assert!(
+        spawn("sh", &env).await.is_err(),
+        "PTY searched outside its environment"
+    );
+    for (program, env) in [("./bin/tools/sh", &env), ("tools/sh", &search_env)] {
+        let mut child = spawn(program, env).await?;
+        let mut output = Vec::new();
+        while let Some(chunk) = child.stdout_rx.recv().await {
+            output.extend(chunk);
+        }
+        assert_eq!(
+            (child.exit_rx.await?, output),
+            (0, b"pty-dispatch".to_vec())
+        );
+    }
+
+    // A script can still find itself via $0 after changing directories.
+    let script = cwd.path().join("script");
+    codex_utils_cargo_bin::write_executable(&script, "#!/bin/sh\ncd / && test -f \"$0\"\n")?;
+    let child = spawn("./script", &env).await?;
+    assert_eq!(child.exit_rx.await?, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pty_attachments_preserve_shell_environment_and_signal_status() -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    let reader = std::fs::File::open("/dev/null")?;
+    let fds = [reader.as_raw_fd()];
+    let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    let mut output = Vec::new();
+    for (fds, expected_status) in [
+        (crate::ChildFds::Inherited(&[]), 1),
+        (crate::ChildFds::Attached(&fds), 1),
+        (crate::ChildFds::Inherited(&fds), 143),
+    ] {
+        let descriptor_check = fds
+            .as_slice()
+            .first()
+            .map(|fd| format!("/bin/cat /dev/fd/{fd} >/dev/null || exit 42; "))
+            .unwrap_or_default();
+        let spawned = spawn_pty_process(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!("{descriptor_check}/usr/bin/printenv SHELL; kill -TERM $$"),
+            ],
+            Path::new("/"),
+            &HashMap::new(),
+            &None,
+            TerminalSize::default(),
+            fds,
+        )
+        .await?;
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFD) },
+            flags
+        );
+        let (bytes, status) =
+            tokio::join!(collect_split_output(spawned.stdout_rx), spawned.exit_rx);
+        assert_eq!(status?, expected_status);
+        output.push(bytes);
+    }
+    assert!(!output[0].is_empty());
+    assert_eq!(output[0], output[1]);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pty_terminate_kills_background_children_in_same_process_group() -> anyhow::Result<()> {
@@ -1283,7 +1416,7 @@ async fn pty_terminate_kills_background_children_in_same_process_group() -> anyh
         &env_map,
         &None,
         TerminalSize::default(),
-        &[],
+        crate::ChildFds::Inherited(&[]),
     )
     .await?;
     let (session, mut output_rx, exit_rx) = combine_spawned_output(spawned);
@@ -1351,7 +1484,7 @@ async fn pty_spawn_can_preserve_inherited_fds() -> anyhow::Result<()> {
         &env_map,
         &None,
         TerminalSize::default(),
-        &[write_end.as_raw_fd()],
+        crate::ChildFds::Inherited(&[write_end.as_raw_fd()]),
     )
     .await?;
 
@@ -1403,7 +1536,7 @@ async fn pty_preserving_inherited_fds_keeps_python_repl_running() -> anyhow::Res
         &env_map,
         &None,
         TerminalSize::default(),
-        &[preserved_fd.as_raw_fd()],
+        crate::ChildFds::Inherited(&[preserved_fd.as_raw_fd()]),
     )
     .await?;
     drop(read_end);
@@ -1469,7 +1602,7 @@ async fn pty_spawn_with_inherited_fds_reports_exec_failures() -> anyhow::Result<
         &env_map,
         &None,
         TerminalSize::default(),
-        &[write_end.as_raw_fd()],
+        crate::ChildFds::Inherited(&[write_end.as_raw_fd()]),
     )
     .await;
 
@@ -1521,7 +1654,7 @@ async fn pty_spawn_with_inherited_fds_supports_resize() -> anyhow::Result<()> {
             rows: 31,
             cols: 101,
         },
-        &[write_end.as_raw_fd()],
+        crate::ChildFds::Inherited(&[write_end.as_raw_fd()]),
     )
     .await?;
 
@@ -1604,3 +1737,7 @@ async fn pipe_spawn_no_stdin_can_preserve_inherited_fds() -> anyhow::Result<()> 
 
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[path = "spawn_helper_tests.rs"]
+pub(crate) mod spawn_helper_tests;

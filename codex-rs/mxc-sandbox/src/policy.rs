@@ -1,38 +1,42 @@
-//! Translate canonical permissions into native MXC grants without expanding
-//! access. Denies and read-only carveouts remain separate kernel policy lists.
+//! Translate canonical permissions into MXC path grants.
+//! Denies and read-only carveouts remain separate kernel policy lists.
+//! Missing deny parents are created and marked before deny globs and volume grants are expanded.
+//! Writable volume roots expand only when no restrictive alias names the same directory.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_protocol::permissions::FileSystemPolicyProjection;
+use codex_protocol::protocol::FileSystemAccessMode;
 use codex_protocol::protocol::FileSystemPath;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
 use codex_protocol::protocol::FileSystemSpecialPath;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
+use codex_windows_sandbox::cmd_script_command_line;
+use codex_windows_sandbox::expand_windows_deny_read_paths;
 use codex_windows_sandbox::resolve_windows_deny_read_paths;
+use mxc_sdk::mxc_common::cmdline::CommandLineContext;
+use mxc_sdk::mxc_common::cmdline::CommandLineError;
+use mxc_sdk::mxc_common::cmdline::cmdline_from_argv_for_context;
+use mxc_sdk::mxc_common::filesystem_object::ExistingObjectComparison;
+use mxc_sdk::mxc_common::filesystem_object::compare_existing_filesystem_objects;
+use mxc_sdk::v1::ContainerRequest;
+use mxc_sdk::v1::Containment;
+use mxc_sdk::v1::FilesystemPolicy;
+use mxc_sdk::v1::NetworkAction;
+use mxc_sdk::v1::NetworkEgressPolicy;
+use mxc_sdk::v1::NetworkIngressPolicy;
+use mxc_sdk::v1::NetworkPeerPolicy;
+use mxc_sdk::v1::NetworkPolicy;
+use mxc_sdk::v1::NetworkRulePolicy;
+use mxc_sdk::v1::UiPolicy;
+use mxc_sdk::v1::configs::ProcessContainerConfig;
+use mxc_sdk::v1::configs::ProcessContainerUi;
+use mxc_sdk::v1::configs::ProcessContainerUiIsolation;
 use thiserror::Error;
-use wxc_common::cmdline::CommandLineContext;
-use wxc_common::cmdline::CommandLineError;
-use wxc_common::cmdline::cmdline_from_argv_for_context;
-use wxc_common::filesystem_object::ExistingObjectComparison;
-use wxc_common::filesystem_object::compare_existing_filesystem_objects;
-use wxc_common::filesystem_object::normalize_object_conflicts;
-use wxc_common::logger::Logger;
-use wxc_common::logger::Mode;
-use wxc_common::models::BaseProcessUiConfig;
-use wxc_common::models::ContainerPolicy;
-use wxc_common::models::ExecutionRequest;
-use wxc_common::models::FallbackPolicy;
-use wxc_common::models::NetworkAction;
-use wxc_common::models::NetworkCidr;
-use wxc_common::models::NetworkEgressPolicy;
-use wxc_common::models::NetworkIngressPolicy;
-use wxc_common::models::NetworkPeer;
-use wxc_common::models::NetworkPolicy;
-use wxc_common::models::NetworkRule;
-use wxc_common::models::UiPolicy;
 
 use crate::MxcCommand;
 
@@ -63,31 +67,26 @@ pub enum PolicyError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "cannot determine whether writable MXC volume {volume} aliases restricted directory {restriction}"
+    )]
+    IndeterminateVolumeAlias {
+        volume: PathBuf,
+        restriction: PathBuf,
+    },
+    #[error("writable MXC volume {volume} is also denied through {denial}")]
+    ConflictingVolumeDenial { volume: PathBuf, denial: PathBuf },
     #[error(transparent)]
     Path(#[from] std::io::Error),
     #[error(transparent)]
     CommandLine(#[from] CommandLineError),
 }
 
-pub(super) fn build_request(
-    command: &MxcCommand,
-    command_cwd: &Path,
-    env: Vec<String>,
-    volume_roots: &[PathBuf],
-    platform_read_roots: &[PathBuf],
-) -> Result<ExecutionRequest, PolicyError> {
-    if command.command.is_empty() {
-        return Err(PolicyError::EmptyCommand);
-    }
-    let permissions = &command.permissions;
-    let cwd = &command.sandbox_policy_cwd;
-    if !cwd.is_absolute() {
-        return Err(PolicyError::RelativePolicyCwd);
-    }
-    if !command_cwd.is_absolute() {
-        return Err(PolicyError::RelativeCommandCwd);
-    }
-    let mut policy = permissions.file_system_sandbox_policy();
+/// Bind MXC's temporary-directory symbols using the filtered command environment.
+pub(super) fn materialize_temporary_paths(
+    mut policy: FileSystemSandboxPolicy,
+    env: &[String],
+) -> std::io::Result<FileSystemSandboxPolicy> {
     // Resolve Windows temporary directories from the filtered command
     // environment, including case-insensitive names.
     let mut temp_values = HashMap::new();
@@ -125,16 +124,114 @@ pub(super) fn build_request(
             }
         })
         .collect();
+    Ok(policy)
+}
+
+pub(super) fn build_request(
+    command: &MxcCommand,
+    command_cwd: &Path,
+    env: Vec<String>,
+    volume_roots: &[PathBuf],
+    platform_read_roots: &[PathBuf],
+) -> Result<ContainerRequest, PolicyError> {
+    if command.command.is_empty() {
+        return Err(PolicyError::EmptyCommand);
+    }
+    let permissions = &command.permissions;
+    let cwd = &command.sandbox_policy_cwd;
+    if !cwd.is_absolute() {
+        return Err(PolicyError::RelativePolicyCwd);
+    }
+    if !command_cwd.is_absolute() {
+        return Err(PolicyError::RelativeCommandCwd);
+    }
+    let policy = materialize_temporary_paths(permissions.file_system_sandbox_policy(), &env)?;
+    #[cfg(windows)]
+    crate::windows::log_launch("phase=prepare_deny_parents");
+    #[cfg(windows)]
+    for denied in policy.get_unreadable_roots_with_cwd(cwd) {
+        let Some(parent) = denied.as_path().parent() else {
+            continue;
+        };
+        if parent.components().any(|component| {
+            component
+                .as_os_str()
+                .to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".chatgptcreated")
+        }) {
+            return Err(PolicyError::PolicyResolution(format!(
+                "MXC deny path {} uses the reserved directory name .chatgptcreated",
+                denied.display()
+            )));
+        }
+        let mut missing = parent
+            .ancestors()
+            .take_while(|path| matches!(path.try_exists(), Ok(false)))
+            .collect::<Vec<_>>();
+        missing.reverse();
+        for directory in missing {
+            // Only mark directories this launcher actually created.
+            match std::fs::create_dir(directory) {
+                Ok(()) => {}
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(PolicyError::PolicyResolution(format!(
+                        "MXC currently requires deny paths to have existing parent directories. Could not create {}: {error}. Create this directory manually or correct the path/permissions, then retry.",
+                        directory.display()
+                    )));
+                }
+            }
+            let sentinel = directory.join(".chatgptcreated");
+            std::fs::File::create_new(&sentinel).map_err(|error| {
+                // Leave a failed preparation retryable when the directory is still empty.
+                let _ = std::fs::remove_dir(directory);
+                PolicyError::PolicyResolution(format!(
+                    "cannot create MXC directory sentinel {}: {error}",
+                    sentinel.display()
+                ))
+            })?;
+        }
+    }
     let full_disk_write = policy.has_full_disk_write_access();
+    #[cfg(windows)]
+    crate::windows::log_launch("phase=resolve_filesystem_policy");
     let volumes = volume_roots
         .iter()
         .map(PathUri::from_host_native_path)
         .collect::<std::io::Result<Vec<_>>>()?;
-    let fs = materialize_volume_roots(policy.clone(), &volumes)?;
-    let roots = if full_disk_write {
-        Vec::new()
+    #[cfg(windows)]
+    let read_volumes = crate::windows::implicit_read_roots(volume_roots, cwd, command_cwd)?;
+    #[cfg(not(windows))]
+    let read_volumes = volumes.clone();
+    let fs = materialize_volume_roots(policy.clone(), &volumes, &read_volumes)?;
+    let absolute_cwd = AbsolutePathBuf::from_absolute_path(cwd)
+        .map_err(|error| PolicyError::PolicyResolution(error.to_string()))?;
+    let (roots, denied_paths) = if fs == policy {
+        let resolved =
+            fs.resolve_for_enforcement(cwd, FileSystemPolicyProjection::PreserveMutableRoots)?;
+        #[cfg(windows)]
+        crate::windows::log_launch("phase=resolve_deny_paths");
+        let denies = expand_windows_deny_read_paths(&resolved, &absolute_cwd);
+        (resolved.writable_roots, denies)
     } else {
-        fs.get_writable_roots_with_cwd_preserving_mutable_paths(cwd)
+        // A symbolic root deny sets the default on every volume. Expanding it into ACL
+        // targets would mask narrower grants and probe disconnected drives.
+        let roots = if full_disk_write {
+            Vec::new()
+        } else {
+            fs.get_writable_roots_with_cwd_preserving_mutable_paths(cwd)
+        };
+        #[cfg(windows)]
+        crate::windows::log_launch("phase=resolve_deny_paths");
+        (
+            roots,
+            resolve_windows_deny_read_paths(&policy, &absolute_cwd),
+        )
     };
     let mut write = collect_paths(roots.iter().map(|root| root.root.to_path_buf()))?;
     if full_disk_write {
@@ -148,22 +245,38 @@ pub(super) fn build_request(
             }
         }
     }
-    let mut read = collect_paths(
-        fs.get_readable_roots_with_cwd(cwd)
-            .into_iter()
-            .filter(|path| !fs.can_write_local_path_with_cwd(path.as_path(), cwd))
-            .map(|path| path.to_path_buf()),
-    )?;
-    let absolute_cwd = AbsolutePathBuf::from_absolute_path(cwd)
-        .map_err(|error| PolicyError::PolicyResolution(error.to_string()))?;
-    // A symbolic root deny is the default, not a recursive native mask that
-    // should erase narrower grants. Only materialize grants and carveouts.
-    let deny = collect_paths(
-        resolve_windows_deny_read_paths(&policy, &absolute_cwd)
+    // All symbolic read roots have been bound above. Keep the declared spelling:
+    // canonicalizing a top-level read-only junction can collapse it into an
+    // explicit writable drive before BaseContainer sees the restriction.
+    let mut read = NativePaths::new();
+    for entry in &fs.entries {
+        if let FileSystemPath::Path { path } = &entry.path
+            && entry.access == FileSystemAccessMode::Read
+            && let Ok(local) = path.to_abs_path()
+            && fs.can_read_local_path_with_cwd(&local, cwd)
+            && !fs.can_write_local_path_with_cwd(&local, cwd)
+        {
+            read.insert(path.clone(), local.into_path_buf());
+        }
+    }
+    let mut deny = collect_paths(
+        denied_paths
             .map_err(PolicyError::PolicyResolution)?
             .into_iter()
             .map(AbsolutePathBuf::into_path_buf),
     )?;
+    // The shared resolver omits the cwd drive root for a default root denial.
+    // An absolute drive-root denial also constrains aliases of that drive.
+    for entry in &policy.entries {
+        if let FileSystemPath::Path { path } = &entry.path
+            && entry.access == FileSystemAccessMode::Deny
+            && let Ok(local) = path.to_abs_path()
+            && local.parent().is_none()
+            && !fs.can_read_local_path_with_cwd(&local, cwd)
+        {
+            deny.insert(path.clone(), local.into_path_buf());
+        }
+    }
     let carveouts = collect_paths(roots.into_iter().flat_map(|root| {
         let protected = root
             .protected_metadata_names
@@ -185,31 +298,22 @@ pub(super) fn build_request(
     if policy.include_platform_defaults() {
         read.extend(collect_paths(platform_read_roots.iter().cloned())?);
     }
-    write.retain(|key, _| !carveouts.contains_key(key) && !deny.contains_key(key));
-    read.retain(|key, _| !write.contains_key(key) && !deny.contains_key(key));
+    read.retain(|key, _| {
+        (!write.contains_key(key) || carveouts.contains_key(key)) && !deny.contains_key(key)
+    });
     let volume_roots = volume_roots
         .iter()
         .map(PathUri::from_host_native_path)
         .collect::<std::io::Result<HashSet<_>>>()?;
+    #[cfg(windows)]
+    crate::windows::log_launch("phase=expand_volume_grants");
     prune_unavailable_volume_roots(&mut write, &volume_roots);
     prune_unavailable_volume_roots(&mut read, &volume_roots);
-    // Normalize pre-expansion aliases so generated children inherit
-    // any tightened access applied to their volume root.
-    let normalized = normalize_policy(ContainerPolicy {
-        readwrite_paths: unicode_paths(write)?,
-        readonly_paths: unicode_paths(read)?,
-        denied_paths: unicode_paths(deny)?,
-        ..Default::default()
-    })?;
-    let write = collect_paths(normalized.readwrite_paths.into_iter().map(PathBuf::from))?;
-    let read = collect_paths(normalized.readonly_paths.into_iter().map(PathBuf::from))?;
-    let deny = collect_paths(normalized.denied_paths.into_iter().map(PathBuf::from))?;
-    // If expansion skips an unavailable writable volume, its generated read-only
-    // carveouts remain below. Pruning them requires retaining their root provenance,
-    // so we accept that rare normalization failure for now.
-    let mut write = expand_volume_roots(write, &volume_roots)?;
+    // BaseContainer owns alias precedence for the emitted paths. Do not call
+    // MXC's object normalizer: its metadata preflight rejects usable SMB grants
+    // and inaccessible deny paths before the native API can evaluate them.
+    let mut write = expand_volume_roots(write, &volume_roots, &read, &deny)?;
     write.retain(|key, _| !carveouts.contains_key(key) && !deny.contains_key(key));
-    let mut read = expand_volume_roots(read, &volume_roots)?;
     // Resolve equal-path write overrides before reaching MXC so the native
     // API receives one effective access mode for each path identity.
     read.retain(|key, _| !write.contains_key(key) && !deny.contains_key(key));
@@ -230,96 +334,85 @@ pub(super) fn build_request(
         NetworkAction::Deny
     };
     let mut egress = NetworkEgressPolicy {
-        default: egress_default,
+        default: Some(egress_default),
         ..Default::default()
     };
     if proxied {
-        // PSEC host loopback is bidirectional. This shape is supported only
+        // PSEC host loopback can be bidirectional. This shape is supported only
         // when the caller already allows local clients and servers. Keep
         // private-network ingress denied and allow no direct DNS bypass.
-        egress.allow.push(NetworkRule {
-            to: vec![
-                NetworkPeer {
-                    cidr: NetworkCidr {
-                        address: std::net::Ipv4Addr::new(127, 0, 0, 0).into(),
-                        prefix_length: 8,
-                    },
-                    except: Vec::new(),
-                },
-                NetworkPeer {
-                    cidr: NetworkCidr {
-                        address: std::net::Ipv6Addr::LOCALHOST.into(),
-                        prefix_length: 128,
-                    },
-                    except: Vec::new(),
-                },
-            ],
-            ports: Vec::new(),
-        });
+        egress.allow = Some(vec![NetworkRulePolicy {
+            to: Some(vec![
+                NetworkPeerPolicy::new("127.0.0.0/8"),
+                NetworkPeerPolicy::new("::1/128"),
+            ]),
+            ..Default::default()
+        }]);
     }
-    let mut request = ExecutionRequest {
-        script_code: cmdline_from_argv_for_context(
-            &command.command,
-            CommandLineContext::WindowsCreateProcess,
-        )?,
-        working_directory: command_cwd
-            .to_str()
-            .ok_or(PolicyError::NonUnicodeCommandCwd)?
-            .to_owned(),
-        env,
-        policy: ContainerPolicy {
-            capabilities: vec!["registryRead".to_owned()],
+    let mut process_container = ProcessContainerConfig::default();
+    process_container.capabilities = vec!["registryRead".to_owned()];
+    let mut ui = ProcessContainerUi::default();
+    ui.isolation = ProcessContainerUiIsolation::Desktop;
+    process_container.ui = Some(ui);
+    let environment = env
+        .iter()
+        .map(|entry| {
+            let (key, value) = entry.split_once('=').ok_or_else(|| {
+                PolicyError::PolicyResolution(
+                    "MXC environment entries must be KEY=VALUE".to_owned(),
+                )
+            })?;
+            Ok((key.to_owned(), value.to_owned()))
+        })
+        .collect::<Result<Vec<_>, PolicyError>>()?;
+    #[cfg(windows)]
+    crate::windows::log_launch(format_args!(
+        "filesystem grants read={} write={} deny={}",
+        read.len(),
+        write.len(),
+        deny.len()
+    ));
+    Ok(ContainerRequest {
+        working_directory: Some(
+            command_cwd
+                .to_str()
+                .ok_or(PolicyError::NonUnicodeCommandCwd)?
+                .to_owned(),
+        ),
+        environment: (!environment.is_empty()).then_some(environment),
+        filesystem: Some(FilesystemPolicy {
             readwrite_paths: unicode_paths(write)?,
             readonly_paths: unicode_paths(read)?,
             denied_paths: unicode_paths(deny)?,
-            fallback: FallbackPolicy {
-                allow_dacl_mutation: false,
-            },
-            default_network_policy: if egress_default == NetworkAction::Allow {
-                NetworkPolicy::Allow
-            } else {
-                NetworkPolicy::Block
-            },
-            allow_local_network: ingress_default == NetworkAction::Allow,
-            network_egress: Some(egress),
-            network_ingress: Some(NetworkIngressPolicy {
-                default: ingress_default,
-                host_loopback: if network_enabled || proxied {
+            ..Default::default()
+        }),
+        network: Some(NetworkPolicy {
+            egress: Some(egress),
+            ingress: Some(NetworkIngressPolicy {
+                default: Some(ingress_default),
+                host_loopback: Some(if network_enabled || proxied {
                     NetworkAction::Allow
                 } else {
                     NetworkAction::Deny
-                },
+                }),
             }),
-            network_specified: true,
-            network_mode_specified: true,
-            // PowerShell needs Win32k and desktop handles during DLL startup.
-            // Keep clipboard, input injection, and system-control restrictions.
-            ui: UiPolicy {
-                disable: false,
-                ..Default::default()
-            },
-            base_process_ui: BaseProcessUiConfig {
-                isolation: "desktop".to_owned(),
-                ..Default::default()
-            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-    // Reconcile aliases introduced by expansion. MXC/PSEC separately enforces
-    // restrictions on junction-resolved targets at access time.
-    request.policy = normalize_policy(request.policy)?;
-    Ok(request)
-}
-
-fn normalize_policy(mut policy: ContainerPolicy) -> Result<ContainerPolicy, PolicyError> {
-    let mut logger = Logger::new(Mode::Buffer);
-    if let Some(normalized) =
-        normalize_object_conflicts(&policy, &mut logger).map_err(PolicyError::PolicyResolution)?
-    {
-        policy = normalized;
-    }
-    Ok(policy)
+        }),
+        // PowerShell needs Win32k and desktop handles during DLL startup.
+        // Keep clipboard, input injection, and system-control restrictions.
+        ui: Some(UiPolicy {
+            disable: false,
+            ..Default::default()
+        }),
+        containment: Containment::ProcessContainer(process_container),
+        ..ContainerRequest::new(match cmd_script_command_line(&command.command) {
+            Some(script) => script,
+            None => cmdline_from_argv_for_context(
+                &command.command,
+                CommandLineContext::WindowsCreateProcess,
+            )?,
+        })
+    })
 }
 
 fn prune_unavailable_volume_roots(paths: &mut NativePaths, volume_roots: &HashSet<PathUri>) {
@@ -329,27 +422,39 @@ fn prune_unavailable_volume_roots(paths: &mut NativePaths, volume_roots: &HashSe
         }
         match std::fs::read_dir(path) {
             Ok(_) => true,
-            Err(error) => !inaccessible_volume(&error),
+            // An unlistable root can still expose known children. Keep its
+            // restrictions and compare its aliases before generating grants.
+            Err(error) => {
+                error.kind() == std::io::ErrorKind::PermissionDenied || !inaccessible_volume(&error)
+            }
         }
     });
 }
 
-// Bind :root to every executor volume before canonical precedence and carveout
-// resolution. This is purely lexical; native volume enumeration happens later.
+// Bind :root before canonical precedence and carveout resolution. Only implicit
+// reads use the filtered volumes; writes and denies retain every executor volume.
 pub(super) fn materialize_volume_roots(
     mut fs: FileSystemSandboxPolicy,
     volume_roots: &[PathUri],
+    implicit_read_roots: &[PathUri],
 ) -> Result<FileSystemSandboxPolicy, PolicyError> {
     let mut entries = Vec::new();
     for entry in fs.entries {
         match &entry.path {
             FileSystemPath::Special {
                 value: FileSystemSpecialPath::Root,
-            } => entries.extend(volume_roots.iter().map(|path| {
-                let mut entry = entry.clone();
-                entry.path = path.clone().into();
-                entry
-            })),
+            } => {
+                let roots = if entry.access == FileSystemAccessMode::Read {
+                    implicit_read_roots
+                } else {
+                    volume_roots
+                };
+                entries.extend(roots.iter().map(|path| {
+                    let mut entry = entry.clone();
+                    entry.path = path.clone().into();
+                    entry
+                }));
+            }
             FileSystemPath::Special {
                 value:
                     FileSystemSpecialPath::ProjectRoots { .. }
@@ -367,48 +472,151 @@ pub(super) fn materialize_volume_roots(
     Ok(fs)
 }
 
-// MXC volume-root grants are nonrecursive, so snapshot each root's current
+// MXC writable volume-root grants are nonrecursive, so snapshot each root's current
 // immediate children as recursive grants. A child created directly under the
 // root after policy construction is not granted. MXC/PSEC still enforces
 // restrictions on junction-resolved targets at access time.
 fn expand_volume_roots(
-    paths: NativePaths,
+    mut paths: NativePaths,
     volume_roots: &HashSet<PathUri>,
+    readonly: &NativePaths,
+    denied: &NativePaths,
 ) -> Result<NativePaths, PolicyError> {
-    let mut expanded = NativePaths::new();
-    for (key, path) in paths {
-        if volume_roots.contains(&key) || path.parent().is_none() {
-            match std::fs::read_dir(&path).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
+    let is_volume =
+        |key: &PathUri, path: &Path| volume_roots.contains(key) || path.parent().is_none();
+    if !paths.iter().any(|(key, path)| is_volume(key, path)) {
+        return Ok(paths);
+    }
+    let denied_dirs: Vec<_> = directory_candidates(denied).collect();
+    let readonly_dirs: Vec<_> = directory_candidates(readonly).collect();
+    let restricted_dirs: Vec<_> = readonly_dirs
+        .iter()
+        .copied()
+        .chain(denied_dirs.iter().copied())
+        .collect();
+    let writable: Vec<_> = paths.values().map(PathBuf::as_path).collect();
+    let mut children = Vec::new();
+    let mut unavailable = Vec::new();
+    for (key, path) in &paths {
+        if is_volume(key, path) {
+            let indeterminate = |restriction: &Path| PolicyError::IndeterminateVolumeAlias {
+                volume: path.clone(),
+                restriction: restriction.to_owned(),
+            };
+            // Even an inferred read-only metadata grant could reopen this volume.
+            if let Some(denial) = matching_directory(path, &denied_dirs).map_err(indeterminate)? {
+                return Err(PolicyError::ConflictingVolumeDenial {
+                    volume: path.clone(),
+                    denial: denial.to_owned(),
+                });
+            }
+            if matching_directory(path, &readonly_dirs)
+                .map_err(indeterminate)?
+                .is_some()
+            {
+                continue;
+            }
+            match std::fs::read_dir(path).and_then(Iterator::collect::<std::io::Result<Vec<_>>>) {
                 Ok(entries) => {
                     for entry in entries {
                         let child = entry.path();
                         if child.to_str().is_none() {
                             continue;
                         }
-                        // A self-comparison is MXC's public object-identity probe.
-                        // Generated grants can be skipped; explicit paths fail closed below.
-                        if compare_existing_filesystem_objects(&child, &child)
-                            != ExistingObjectComparison::Same
+                        // Windows supplies the file type with directory entries.
+                        let Ok(kind) = entry.file_type() else {
+                            continue;
+                        };
+                        if kind.is_symlink()
+                            && !can_generate_link_grant(&child, &restricted_dirs, &writable)
                         {
                             continue;
                         }
-                        expanded.insert(PathUri::from_host_native_path(&child)?, child);
+                        children.push((PathUri::from_host_native_path(&child)?, child));
                     }
                 }
                 // GetLogicalDrives includes disconnected and empty removable
                 // drives. They must not prevent commands on available volumes.
-                Err(error) if inaccessible_volume(&error) => continue,
+                Err(error) if inaccessible_volume(&error) => unavailable.push(key.clone()),
                 Err(error) => {
                     return Err(PolicyError::EnumerateVolume {
-                        path,
+                        path: path.clone(),
                         source: error,
                     });
                 }
             }
         }
-        expanded.insert(key, path);
     }
-    Ok(expanded)
+    for key in unavailable {
+        paths.remove(&key);
+    }
+    paths.extend(children);
+    Ok(paths)
+}
+
+fn directory_candidates(paths: &NativePaths) -> impl Iterator<Item = &Path> {
+    // Ordinary files and missing entries cannot be aliases of a directory. Keep
+    // their native restrictions without asking the filesystem for a file ID.
+    paths
+        .values()
+        .filter(|path| match std::fs::symlink_metadata(path) {
+            Ok(metadata) => !metadata.is_file(),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        })
+        .map(PathBuf::as_path)
+}
+
+// BaseContainer applies the strictest grant to equivalent directories. A
+// synthesized child would override that restriction by being more specific.
+fn matching_directory<'a>(
+    path: &Path,
+    directories: &[&'a Path],
+) -> Result<Option<&'a Path>, &'a Path> {
+    let mut unknown = None;
+    for &directory in directories {
+        match compare_existing_filesystem_objects(path, directory) {
+            ExistingObjectComparison::Same => return Ok(Some(directory)),
+            ExistingObjectComparison::Different => {}
+            ExistingObjectComparison::Unknown => {
+                #[cfg(windows)]
+                if let Ok(same) = crate::windows::same_final_directory(path, directory) {
+                    if same {
+                        return Ok(Some(directory));
+                    }
+                    continue;
+                }
+                unknown.get_or_insert(directory);
+            }
+        }
+    }
+    unknown.map_or(Ok(None), Err)
+}
+
+fn can_generate_link_grant(link: &Path, restricted: &[&Path], writable: &[&Path]) -> bool {
+    let Ok(metadata) = std::fs::metadata(link) else {
+        return false;
+    };
+    if restricted.is_empty() {
+        return true;
+    }
+    let Ok(mut target) = std::fs::canonicalize(link) else {
+        return false;
+    };
+    // Hard-linked file names keep independent permissions. Compare directories only.
+    if metadata.is_file() {
+        target.pop();
+    }
+    // A junction on a second writable drive can land beneath a restricted
+    // root. Apply the nearest explicit directory grant to its resolved target.
+    for ancestor in target.ancestors() {
+        if matching_directory(ancestor, restricted) != Ok(None) {
+            return false;
+        }
+        if matches!(matching_directory(ancestor, writable), Ok(Some(_))) {
+            return true;
+        }
+    }
+    true
 }
 
 fn collect_paths(paths: impl IntoIterator<Item = PathBuf>) -> Result<NativePaths, PolicyError> {

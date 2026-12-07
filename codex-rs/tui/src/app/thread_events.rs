@@ -7,6 +7,7 @@
 
 use super::*;
 use std::borrow::Cow;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
 pub(super) struct ThreadEventSnapshot {
@@ -24,19 +25,77 @@ pub(super) enum ThreadBufferedEvent {
     Request(Box<ServerRequest>),
     HistoryEntryResponse(HistoryLookupResponse),
     FeedbackSubmission(FeedbackThreadEvent),
+    InterruptFailure(Arc<ThreadInterruptFailure>),
 }
 
-fn is_voice_handoff_item(item: &ThreadItem) -> bool {
-    matches!(item, ThreadItem::UserMessage { content, .. }
+/// A snapshot can display this warning before the app loop receives its live copy.
+/// Only replaying the event consumes live delivery, not inspecting a snapshot.
+#[derive(Debug)]
+pub(crate) struct ThreadInterruptFailure {
+    pub(super) key: crate::backend_id::ThreadKey,
+    pub(super) source: std::sync::Weak<Mutex<ThreadEventStore>>,
+    pub(super) warning: codex_app_server_protocol::WarningNotification,
+    pub(super) displayed: AtomicBool,
+}
+
+impl ThreadInterruptFailure {
+    pub(super) fn display(&self, widget: &mut ChatWidget, replay: Option<ReplayKind>) {
+        // A replay rebuilds the transcript. Live delivery can arrive on either side of it.
+        if !self.displayed.swap(true, Ordering::Relaxed) || replay.is_some() {
+            widget.handle_server_notification(
+                ServerNotification::Warning(self.warning.clone()),
+                replay,
+            );
+        }
+    }
+}
+
+pub(super) fn confirmed_user_message_ids<'a>(
+    turns: &'a [Turn],
+    events: impl Iterator<Item = &'a ThreadBufferedEvent>,
+) -> Vec<String> {
+    turns
+        .iter()
+        .flat_map(Turn::item_payloads)
+        .chain(events.filter_map(|event| {
+            let ThreadBufferedEvent::Notification(notification) = event else {
+                return None;
+            };
+            if let ServerNotification::ItemStarted(notification) = notification.as_ref() {
+                Some(&notification.item.payload)
+            } else if let ServerNotification::ItemCompleted(notification) = notification.as_ref() {
+                Some(&notification.item.payload)
+            } else {
+                None
+            }
+        }))
+        .filter_map(|item| {
+            if let ThreadItemPayload::UserMessage { client_id, .. } = item {
+                client_id.clone()
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+}
+
+fn is_voice_handoff_item(item: &ThreadItemPayload) -> bool {
+    matches!(item, ThreadItemPayload::UserMessage { content, .. }
         if crate::chatwidget::realtime_delegation_input(content).is_some())
 }
 
-fn hide_private_items_after_voice_handoff(items: &mut Vec<ThreadItem>, delegated: bool) {
-    let has_marker = items.iter().any(is_voice_handoff_item);
+fn hide_private_items_after_voice_handoff(
+    items: &mut Vec<codex_app_server_protocol::ThreadItem>,
+    delegated: bool,
+) {
+    let has_marker = items
+        .iter()
+        .any(|entry| is_voice_handoff_item(&entry.payload));
     // An evicted marker leaves no reliable order, so hide private items
     // conservatively. A present marker lets earlier typed output survive.
     let mut voice_started = delegated && !has_marker;
-    items.retain(|item| {
+    items.retain(|entry| {
+        let item = &entry.payload;
         if is_voice_handoff_item(item) {
             voice_started = true;
         }
@@ -49,7 +108,7 @@ pub(super) struct FeedbackThreadEvent {
     pub(super) category: FeedbackCategory,
     pub(super) include_logs: bool,
     pub(super) feedback_audience: FeedbackAudience,
-    pub(super) result: Result<String, String>,
+    pub(super) result: Result<crate::app_event::FeedbackReceipt, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,8 +123,15 @@ pub(super) struct ThreadEventStore {
     pub(super) session: Option<ThreadSessionState>,
     pub(super) turns: Vec<Turn>,
     pub(super) buffer: VecDeque<ThreadBufferedEvent>,
+    pub(super) attachment_prefix: Option<usize>,
     pub(super) pending_interactive_replay: PendingInteractiveReplayState,
     pub(super) active_turn_id: Option<String>,
+    // A continuous attachment still owes this turn's saved reply after navigation.
+    pub(super) parked_cloud_probe: Option<String>,
+    pub(super) pending_cloud_turn: Option<tokio::sync::oneshot::Receiver<String>>,
+    // Replay still needs the current turn's start after it falls out of the event buffer.
+    pub(super) evicted_active_turn: Option<Box<Turn>>,
+    pub(super) buffer_truncated: bool,
     // Retain the active item even if its start falls out of the bounded replay buffer.
     pub(super) active_reasoning_item: Option<codex_app_server_protocol::ItemStartedNotification>,
     // Lifecycle identity must survive bounded replay-buffer eviction.
@@ -73,7 +139,8 @@ pub(super) struct ThreadEventStore {
     pub(super) pending_interrupt_turn_id: Option<String>,
     pub(super) input_state: Option<ThreadInputState>,
     pub(super) capacity: usize,
-    pub(super) active: bool,
+    /// Output received since deactivation can change the transcript rebuilt on replay.
+    pub(super) replay_may_have_output: bool,
     pub(super) buffered_agent_message_delta_bytes: usize,
     delegated_turns: VecDeque<String>,
     recap_progress: recap::RecapProgress,
@@ -83,11 +150,11 @@ impl ThreadEventStore {
     pub(super) fn event_survives_session_refresh(event: &mut ThreadBufferedEvent) -> bool {
         if let ThreadBufferedEvent::Notification(notification) = event
             && let ServerNotification::ItemCompleted(notification) = notification.as_mut()
-            && let ThreadItem::AgentMessage {
+            && let ThreadItemPayload::AgentMessage {
                 questions: Some(_),
                 text,
                 ..
-            } = &mut notification.item
+            } = &mut notification.item.payload
         {
             // Refreshed turns contain the text; retain only the live question state.
             text.clear();
@@ -100,7 +167,11 @@ impl ThreadEventStore {
                 ServerNotification::HookStarted(_)
                     | ServerNotification::HookCompleted(_)
                     | ServerNotification::McpServerStatusUpdated(_)
+                    | ServerNotification::McpServerOauthLoginCompleted(_)
             ),
+            ThreadBufferedEvent::InterruptFailure(failure) => {
+                !failure.displayed.load(Ordering::Relaxed)
+            }
             ThreadBufferedEvent::HistoryEntryResponse(_) => false,
         }
     }
@@ -110,14 +181,19 @@ impl ThreadEventStore {
             session: None,
             turns: Vec::new(),
             buffer: VecDeque::new(),
+            attachment_prefix: None,
             pending_interactive_replay: PendingInteractiveReplayState::default(),
             active_turn_id: None,
+            parked_cloud_probe: None,
+            pending_cloud_turn: None,
+            evicted_active_turn: None,
+            buffer_truncated: false,
             active_reasoning_item: None,
             latest_turn_id: None,
             pending_interrupt_turn_id: None,
             input_state: None,
             capacity,
-            active: false,
+            replay_may_have_output: false,
             buffered_agent_message_delta_bytes: 0,
             delegated_turns: VecDeque::new(),
             recap_progress: recap::RecapProgress::default(),
@@ -142,11 +218,32 @@ impl ThreadEventStore {
     }
 
     pub(super) fn rebase_buffer_after_session_refresh(&mut self) {
+        self.buffer_truncated = false;
+        let tail = self
+            .attachment_prefix
+            .take()
+            .map(|prefix| self.buffer.split_off(prefix.min(self.buffer.len())));
         self.buffer.retain_mut(Self::event_survives_session_refresh);
         self.buffered_agent_message_delta_bytes = 0;
+        if let Some(tail) = tail {
+            // Status broadcasts can predate the subscription. Only replay the latest
+            // status against the snapshot, even if we missed the newer TurnStarted.
+            let is_status = |event: &ThreadBufferedEvent| {
+                matches!(event, ThreadBufferedEvent::Notification(n)
+                    if matches!(n.as_ref(), ServerNotification::ThreadStatusChanged(_)))
+            };
+            let latest = tail.iter().rposition(is_status);
+            for (index, event) in tail.into_iter().enumerate() {
+                if Some(index) == latest || !is_status(&event) {
+                    self.push_buffered_event(event);
+                }
+            }
+        }
     }
 
     pub(super) fn set_turns(&mut self, turns: Vec<Turn>) {
+        self.parked_cloud_probe = None;
+        self.evicted_active_turn = None;
         if self.active_reasoning_item.as_ref().is_some_and(|started| {
             turns.iter().any(|turn| {
                 (turn.id == started.turn_id && turn.status != TurnStatus::InProgress)
@@ -167,6 +264,7 @@ impl ThreadEventStore {
     }
 
     pub(super) fn set_active_turn_id(&mut self, turn_id: String) {
+        self.pending_cloud_turn = None;
         self.latest_turn_id = Some(turn_id.clone());
         self.active_turn_id = Some(turn_id);
     }
@@ -175,17 +273,45 @@ impl ThreadEventStore {
         self.push_notification_inner(Cow::Owned(notification));
     }
 
+    /// The worker sends the ID before forwarding its first transcript event.
+    pub(super) fn poll_cloud_turn(&mut self) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if let Some(pending) = &mut self.pending_cloud_turn {
+            match pending.try_recv() {
+                Ok(id) => self.set_active_turn_id(id),
+                Err(TryRecvError::Closed) => self.pending_cloud_turn = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    pub(super) fn has_parked_turn(&mut self) -> bool {
+        self.poll_cloud_turn();
+        self.active_turn_id().is_some() || self.pending_cloud_turn.is_some()
+    }
+
     pub(super) fn push_notification_ref(&mut self, notification: &ServerNotification) {
         self.push_notification_inner(Cow::Borrowed(notification));
     }
 
+    pub(super) fn is_realtime_delegated_turn(&self, turn_id: &str) -> bool {
+        self.delegated_turns.iter().any(|id| id == turn_id)
+            || self.turns.iter().any(|turn| {
+                turn.id == turn_id
+                    && turn
+                        .items
+                        .iter()
+                        .any(|entry| is_voice_handoff_item(&entry.payload))
+            })
+    }
+
     fn push_notification_inner(&mut self, notification: Cow<'_, ServerNotification>) {
         let user_item = match notification.as_ref() {
-            ServerNotification::ItemStarted(n) => Some((&n.turn_id, &n.item)),
-            ServerNotification::ItemCompleted(n) => Some((&n.turn_id, &n.item)),
+            ServerNotification::ItemStarted(n) => Some((&n.turn_id, &n.item.payload)),
+            ServerNotification::ItemCompleted(n) => Some((&n.turn_id, &n.item.payload)),
             _ => None,
         };
-        if let Some((turn_id, ThreadItem::UserMessage { content, .. })) = user_item
+        if let Some((turn_id, ThreadItemPayload::UserMessage { content, .. })) = user_item
             && turn_id.len() <= 512
             && crate::chatwidget::realtime_delegation_input(content).is_some()
             && !self.delegated_turns.contains(turn_id)
@@ -220,7 +346,7 @@ impl ThreadEventStore {
                     self.recap_progress.completed_turns += 1;
                 }
                 if self.active_turn_id.as_deref() == Some(turn.turn.id.as_str()) {
-                    self.active_turn_id = None;
+                    self.clear_active_turn_id();
                 }
                 if self.pending_interrupt_turn_id.as_deref() == Some(turn.turn.id.as_str()) {
                     self.pending_interrupt_turn_id = None;
@@ -235,34 +361,29 @@ impl ThreadEventStore {
                 self.latest_turn_id = Some(n.turn_id.clone());
             }
             ServerNotification::ThreadClosed(_) => {
-                self.active_turn_id = None;
+                self.clear_active_turn_id();
                 self.active_reasoning_item = None;
                 self.pending_interrupt_turn_id = None;
             }
             ServerNotification::ItemStarted(
                 started @ codex_app_server_protocol::ItemStartedNotification {
-                    item: ThreadItem::Reasoning { id, .. },
+                    item:
+                        codex_app_server_protocol::ThreadItem {
+                            payload: ThreadItemPayload::Reasoning { .. },
+                            ..
+                        },
                     ..
                 },
-            ) if !self.delegated_turns.contains(&started.turn_id)
-                && !self.turns.iter().any(|turn| {
-                    turn.id == started.turn_id && turn.items.iter().any(is_voice_handoff_item)
-                }) =>
-            {
-                self.active_reasoning_item =
-                    Some(codex_app_server_protocol::ItemStartedNotification {
-                        thread_id: started.thread_id.clone(),
-                        turn_id: started.turn_id.clone(),
-                        item: ThreadItem::Reasoning {
-                            id: id.clone(),
-                            summary: Vec::new(),
-                            content: Vec::new(),
-                        },
-                        started_at_ms: started.started_at_ms,
-                    });
+            ) => {
+                // Only typed reasoning starts belong in the replay buffer. Decide while
+                // the handoff order is known, before bounded eviction can obscure it.
+                if self.is_realtime_delegated_turn(&started.turn_id) {
+                    return;
+                }
+                self.active_reasoning_item = Some(started.clone());
             }
             ServerNotification::ItemCompleted(completed)
-                if matches!(&completed.item, ThreadItem::Reasoning { .. })
+                if matches!(&completed.item.payload, ThreadItemPayload::Reasoning { .. })
                     && self.active_reasoning_item.as_ref().is_some_and(|started| {
                         started.turn_id == completed.turn_id
                             && started.item.id() == completed.item.id()
@@ -273,12 +394,12 @@ impl ThreadEventStore {
             _ => {}
         }
 
-        // These notifications are either handled before routing or ignored by ChatWidget on
-        // replay. In particular, raw response items and realtime audio can carry large payloads,
-        // so cloning them into every thread's replay buffer only retains data the TUI cannot use.
+        // These notifications add no replayable content. Turn diffs only refresh the status
+        // line, which replay_thread_snapshot already refreshes after rebuilding the widget.
         if matches!(
             notification.as_ref(),
             ServerNotification::RawResponseItemCompleted(_)
+                | ServerNotification::TurnDiffUpdated(_)
                 | ServerNotification::FileChangePatchUpdated(_)
                 | ServerNotification::ServerRequestResolved(_)
                 | ServerNotification::McpToolCallProgress(_)
@@ -291,6 +412,7 @@ impl ThreadEventStore {
                 | ServerNotification::CommandExecOutputDelta(_)
                 | ServerNotification::ProcessOutputDelta(_)
                 | ServerNotification::ProcessExited(_)
+                | ServerNotification::ThreadSampleTextDelta(_)
         ) {
             return;
         }
@@ -339,6 +461,7 @@ impl ThreadEventStore {
                 ThreadBufferedEvent::Request(_)
                 | ThreadBufferedEvent::Notification(_)
                 | ThreadBufferedEvent::HistoryEntryResponse(_)
+                | ThreadBufferedEvent::InterruptFailure(_)
                 | ThreadBufferedEvent::FeedbackSubmission(_) => None,
             })
             .collect()
@@ -350,6 +473,32 @@ impl ThreadEventStore {
         item_id: &str,
     ) -> Option<Vec<codex_app_server_protocol::FileUpdateChange>> {
         file_change_changes(self.buffer.iter(), &self.turns, turn_id, item_id)
+    }
+
+    pub(super) fn retain_notifications(&mut self) {
+        self.buffer.retain(|event| {
+            matches!(
+                event,
+                ThreadBufferedEvent::Notification(_) | ThreadBufferedEvent::InterruptFailure(_)
+            )
+        });
+    }
+
+    /// A continuous attachment's snapshot ends exactly where the unread events
+    /// begin. A new history page may be ahead of or behind that boundary.
+    pub(super) fn resume_parked_turn(
+        &mut self,
+        session: &ThreadSessionState,
+    ) -> Option<ThreadEventSnapshot> {
+        if session.read_only_history || self.buffer_truncated || self.active_turn_id().is_none() {
+            return None;
+        }
+        self.session = Some(session.clone());
+        // Requests and input follow their existing navigation handoff.
+        self.input_state = None;
+        self.pending_interactive_replay = PendingInteractiveReplayState::default();
+        self.retain_notifications();
+        Some(self.snapshot())
     }
 
     pub(super) fn snapshot(&self) -> ThreadEventSnapshot {
@@ -368,6 +517,7 @@ impl ThreadEventStore {
                         .should_replay_snapshot_request(request.as_ref()),
                     ThreadBufferedEvent::Notification(_)
                     | ThreadBufferedEvent::HistoryEntryResponse(_)
+                    | ThreadBufferedEvent::InterruptFailure(_)
                     | ThreadBufferedEvent::FeedbackSubmission(_) => true,
                 })
                 .cloned()
@@ -375,6 +525,12 @@ impl ThreadEventStore {
             active_reasoning_item: self.active_reasoning_item.clone(),
             input_state: self.input_state.clone(),
         };
+        if let Some(started) = self.evicted_active_turn.as_deref()
+            && self.active_turn_id() == Some(started.id.as_str())
+            && !snapshot.turns.iter().any(|turn| turn.id == started.id)
+        {
+            snapshot.turns.push(started.clone());
+        }
         if let Some(latest_turn_id) = &self.latest_turn_id {
             replay_filter::omit_resolved_misalignment_errors(&mut snapshot, latest_turn_id);
         }
@@ -383,7 +539,7 @@ impl ThreadEventStore {
             .iter()
             .filter(|turn| {
                 turn.items.iter().any(|item| {
-                    matches!(item, ThreadItem::UserMessage { content, .. }
+                    matches!(&item.payload, ThreadItemPayload::UserMessage { content, .. }
                     if crate::chatwidget::realtime_delegation_input(content).is_some())
                 })
             })
@@ -398,10 +554,14 @@ impl ThreadEventStore {
             .iter()
             .filter_map(|event| match event {
                 ThreadBufferedEvent::Notification(notification) => match notification.as_ref() {
-                    ServerNotification::ItemStarted(n) if is_voice_handoff_item(&n.item) => {
+                    ServerNotification::ItemStarted(n)
+                        if is_voice_handoff_item(&n.item.payload) =>
+                    {
                         Some(n.turn_id.clone())
                     }
-                    ServerNotification::ItemCompleted(n) if is_voice_handoff_item(&n.item) => {
+                    ServerNotification::ItemCompleted(n)
+                        if is_voice_handoff_item(&n.item.payload) =>
+                    {
                         Some(n.turn_id.clone())
                     }
                     _ => None,
@@ -423,19 +583,20 @@ impl ThreadEventStore {
                 return true;
             };
             match notification.as_ref() {
-                ServerNotification::ItemStarted(n) if is_voice_handoff_item(&n.item) => {
+                ServerNotification::ItemStarted(n) if is_voice_handoff_item(&n.item.payload) => {
                     voice_started.insert(n.turn_id.clone());
                 }
-                ServerNotification::ItemCompleted(n) if is_voice_handoff_item(&n.item) => {
+                ServerNotification::ItemCompleted(n) if is_voice_handoff_item(&n.item.payload) => {
                     voice_started.insert(n.turn_id.clone());
                 }
                 ServerNotification::ItemStarted(n) => {
-                    if let ThreadItem::AgentMessage { id, .. } | ThreadItem::Reasoning { id, .. } =
-                        &n.item
+                    if let ThreadItemPayload::AgentMessage { id, .. } | ThreadItemPayload::Reasoning { id, .. } =
+                        &n.item.payload
                     {
                         let key = (n.turn_id.clone(), id.clone());
                         if voice_started.contains(&n.turn_id) {
                             typed_items.remove(&key);
+                            return false;
                         } else {
                             typed_items.insert(key);
                         }
@@ -461,9 +622,9 @@ impl ThreadEventStore {
                         || typed_items.contains(&(n.turn_id.clone(), n.item_id.clone()))
                 }
                 ServerNotification::ItemCompleted(n) if voice_started.contains(&n.turn_id) => {
-                    matches!(&n.item, ThreadItem::AgentMessage { id, .. } | ThreadItem::Reasoning { id, .. }
+                    matches!(&n.item.payload, ThreadItemPayload::AgentMessage { id, .. } | ThreadItemPayload::Reasoning { id, .. }
                         if typed_items.contains(&(n.turn_id.clone(), id.clone())))
-                        || !crate::chatwidget::is_private_realtime_agent_item(&n.item)
+                        || !crate::chatwidget::is_private_realtime_agent_item(&n.item.payload)
                 }
                 ServerNotification::TurnCompleted(n) if delegated.contains(&n.turn.id) => {
                     hide_private_items_after_voice_handoff(
@@ -527,6 +688,7 @@ impl ThreadEventStore {
 
     pub(super) fn clear_active_turn_id(&mut self) {
         self.active_turn_id = None;
+        self.evicted_active_turn = None;
     }
 }
 
@@ -546,10 +708,10 @@ pub(super) fn file_change_changes<'a>(
         };
         let (candidate_turn_id, item) = match notification.as_ref() {
             ServerNotification::ItemStarted(notification) => {
-                (&notification.turn_id, &notification.item)
+                (&notification.turn_id, &notification.item.payload)
             }
             ServerNotification::ItemCompleted(notification) => {
-                (&notification.turn_id, &notification.item)
+                (&notification.turn_id, &notification.item.payload)
             }
             _ => return None,
         };
@@ -561,45 +723,68 @@ pub(super) fn file_change_changes<'a>(
                 .iter()
                 .rev()
                 .filter(|turn| turn_id_matches(turn_id, &turn.id))
-                .flat_map(|turn| turn.items.iter().rev()),
+                .flat_map(|turn| turn.item_payloads().rev()),
         )
         .find_map(|item| file_change_item_changes(item, item_id))
 }
 
 fn file_change_item_changes(
-    item: &ThreadItem,
+    item: &ThreadItemPayload,
     item_id: &str,
 ) -> Option<Vec<codex_app_server_protocol::FileUpdateChange>> {
     match item {
-        ThreadItem::FileChange { id, changes, .. } if id == item_id => Some(changes.clone()),
+        ThreadItemPayload::FileChange { id, changes, .. } if id == item_id => Some(changes.clone()),
         _ => None,
     }
 }
 
 #[derive(Debug)]
 pub(super) struct ThreadEventChannel {
-    pub(super) sender: mpsc::Sender<ThreadBufferedEvent>,
-    pub(super) receiver: Option<mpsc::Receiver<ThreadBufferedEvent>>,
+    /// Set on backend handoff so a retained channel is detached through its owning session.
+    pub(super) backend_id: Option<crate::backend_id::BackendId>,
+    /// Pending work for the foreground app loop, independent of bounded replay.
+    pub(super) pending_events: VecDeque<ThreadBufferedEvent>,
     pub(super) store: Arc<Mutex<ThreadEventStore>>,
+    /// Live Attach restored delivery without reading the history from the gap.
+    pub(super) history_may_be_incomplete: bool,
+    pub(super) recovered_cloud_history: bool,
+    /// A probe or replacement stream observed this turn end, but its items have not been reconciled yet.
+    pub(super) confirmed_cloud_turn: Option<String>,
     attachment: ThreadEventAttachment,
+    pub(super) archived: bool,
 }
 
 impl ThreadEventChannel {
     pub(super) fn new(capacity: usize) -> Self {
-        let (sender, receiver) = mpsc::channel(capacity);
+        Self::with_store(Arc::new(Mutex::new(ThreadEventStore::new(capacity))))
+    }
+
+    pub(super) fn with_store(store: Arc<Mutex<ThreadEventStore>>) -> Self {
         Self {
-            sender,
-            receiver: Some(receiver),
-            store: Arc::new(Mutex::new(ThreadEventStore::new(capacity))),
+            pending_events: VecDeque::new(),
+            store,
+            backend_id: None,
+            history_may_be_incomplete: false,
+            recovered_cloud_history: false,
+            confirmed_cloud_turn: None,
             attachment: ThreadEventAttachment::Live,
+            archived: false,
         }
     }
 
+    pub(super) fn mark_live(&mut self) {
+        self.recovered_cloud_history = false;
+        self.confirmed_cloud_turn = None;
+        self.attachment = ThreadEventAttachment::Live;
+    }
+
     pub(super) fn mark_replay_only(&mut self) {
+        self.recovered_cloud_history = false;
         self.attachment = ThreadEventAttachment::ReplayOnly;
     }
 
     pub(super) fn mark_external_writer(&mut self) {
+        self.recovered_cloud_history = false;
         self.attachment = ThreadEventAttachment::ExternalWriter;
     }
 
@@ -613,15 +798,9 @@ impl ThreadEventChannel {
         session: ThreadSessionState,
         turns: Vec<Turn>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel(capacity);
-        Self {
-            sender,
-            receiver: Some(receiver),
-            store: Arc::new(Mutex::new(ThreadEventStore::new_with_session(
-                capacity, session, turns,
-            ))),
-            attachment: ThreadEventAttachment::Live,
-        }
+        Self::with_store(Arc::new(Mutex::new(ThreadEventStore::new_with_session(
+            capacity, session, turns,
+        ))))
     }
 }
 
@@ -649,9 +828,11 @@ mod tests {
     use codex_app_server_protocol::RequestId as AppServerRequestId;
     use codex_app_server_protocol::ThreadAttachmentOperation;
     use codex_app_server_protocol::ThreadAttachmentUpdatedNotification;
+    use codex_app_server_protocol::ThreadItem;
     use codex_app_server_protocol::ThreadRealtimeAudioChunk;
     use codex_app_server_protocol::ThreadRealtimeOutputAudioDeltaNotification;
     use codex_app_server_protocol::TurnCompletedNotification;
+    use codex_app_server_protocol::TurnDiffUpdatedNotification;
     use codex_app_server_protocol::TurnStartedNotification;
     use codex_app_server_protocol::UserInput;
     use codex_config::types::ApprovalsReviewer;
@@ -661,6 +842,11 @@ mod tests {
 
     fn test_thread_session(thread_id: ThreadId, cwd: PathBuf) -> ThreadSessionState {
         ThreadSessionState {
+            read_only_history: false,
+            thread_settings_confirmed: true,
+            confirmed_permissions: None,
+            default_environment_cwd: None,
+            daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
             thread_id,
             forked_from_id: None,
@@ -673,23 +859,23 @@ mod tests {
             approvals_reviewer: ApprovalsReviewer::User,
             permission_profile: PermissionProfile::read_only(),
             active_permission_profile: None,
-            cwd: cwd.abs(),
+            cwd: cwd.abs().into(),
             runtime_workspace_roots: Vec::new(),
             instruction_source_paths: Vec::new(),
             reasoning_effort: None,
             collaboration_mode: None,
-            personality: None,
             message_history: None,
             network_proxy: None,
             rollout_path: Some(PathBuf::new()),
         }
     }
 
-    fn test_turn(turn_id: &str, status: TurnStatus, items: Vec<ThreadItem>) -> Turn {
+    fn test_turn(turn_id: &str, status: TurnStatus, items: Vec<ThreadItemPayload>) -> Turn {
         Turn {
             id: turn_id.to_string(),
+            root_turn_id: None,
             items_view: codex_app_server_protocol::TurnItemsView::Full,
-            items,
+            items: items.into_iter().map(ThreadItem::untimed).collect(),
             status,
             error: None,
             started_at: None,
@@ -733,7 +919,7 @@ mod tests {
                 handler_type: AppServerHookHandlerType::Command,
                 execution_mode: AppServerHookExecutionMode::Sync,
                 scope: AppServerHookScope::Turn,
-                source_path: test_path_buf("/tmp/hooks.json").abs(),
+                source_path: test_path_buf("/tmp/hooks.json").abs().into(),
                 source: codex_app_server_protocol::HookSource::User,
                 display_order: 0,
                 status: AppServerHookRunStatus::Running,
@@ -756,7 +942,7 @@ mod tests {
                 handler_type: AppServerHookHandlerType::Command,
                 execution_mode: AppServerHookExecutionMode::Sync,
                 scope: AppServerHookScope::Turn,
-                source_path: test_path_buf("/tmp/hooks.json").abs(),
+                source_path: test_path_buf("/tmp/hooks.json").abs().into(),
                 source: codex_app_server_protocol::HookSource::User,
                 display_order: 0,
                 status: AppServerHookRunStatus::Stopped,
@@ -879,6 +1065,38 @@ mod tests {
         let mut refreshed_store = ThreadEventStore::new(/*capacity*/ 8);
         refreshed_store.set_session(session, turns);
         assert_eq!(refreshed_store.active_turn_id(), Some("turn-2"));
+
+        let status = |status| {
+            ServerNotification::ThreadStatusChanged(
+                codex_app_server_protocol::ThreadStatusChangedNotification {
+                    thread_id: thread_id.to_string(),
+                    status,
+                },
+            )
+        };
+        let idle = status(codex_app_server_protocol::ThreadStatus::Idle);
+        // Before subscription we can see both broadcasts but miss turn-2's start.
+        refreshed_store.attachment_prefix = Some(0);
+        refreshed_store.push_notification(idle.clone());
+        refreshed_store.push_notification(status(
+            codex_app_server_protocol::ThreadStatus::Active {
+                active_flags: Vec::new(),
+            },
+        ));
+        refreshed_store.set_turns(store.turns.clone());
+        refreshed_store.rebase_buffer_after_session_refresh();
+        assert_eq!(refreshed_store.active_turn_id(), Some("turn-2"));
+        assert_eq!(refreshed_store.snapshot().events.len(), 1);
+
+        // Idle can also arrive after subscription before the history is installed.
+        refreshed_store.attachment_prefix = Some(0);
+        refreshed_store.push_notification(idle.clone());
+        refreshed_store.set_turns(store.turns);
+        refreshed_store.rebase_buffer_after_session_refresh();
+        assert_eq!(refreshed_store.active_turn_id(), None);
+        refreshed_store.push_notification(turn_started_notification(thread_id, "turn-3"));
+        refreshed_store.push_notification(idle);
+        assert_eq!(refreshed_store.active_turn_id(), Some("turn-3"));
     }
 
     #[test]
@@ -906,6 +1124,13 @@ mod tests {
         let large_payload = "x".repeat(1024 * 1024);
 
         for _ in 0..32 {
+            store.push_notification_ref(&ServerNotification::TurnDiffUpdated(
+                TurnDiffUpdatedNotification {
+                    thread_id: thread_id.to_string(),
+                    turn_id: "turn-1".to_string(),
+                    diff: large_payload.clone(),
+                },
+            ));
             store.push_notification_ref(&ServerNotification::ThreadAttachmentUpdated(
                 ThreadAttachmentUpdatedNotification {
                     thread_id: thread_id.to_string(),
@@ -970,9 +1195,11 @@ mod tests {
     fn refresh_retains_live_questions_without_replaying_their_text() {
         let mut expected = serde_json::json!({
             "method": "item/completed", "params": {
-                "threadId": "thread", "turnId": "turn", "completedAtMs": 0,
+                "threadId": "thread", "turnId": "turn", "completedAtMs": 20,
+                "contentTokenCount": null,
                 "item": {
                     "type": "agentMessage", "id": "question", "text": "already in the snapshot",
+                    "startedAtMs": 10, "completedAtMs": 20,
                     "phase": null, "memoryCitation": null, "delivery": null,
                     "questions": [{"title": "Which way?", "options": null}]
                 }
@@ -982,6 +1209,7 @@ mod tests {
         store.push_notification(serde_json::from_value(expected.clone()).unwrap());
         store.rebase_buffer_after_session_refresh();
         expected["params"]["item"]["text"] = serde_json::json!("");
+        expected["params"]["item"]["moderation"] = serde_json::Value::Null;
         let ThreadBufferedEvent::Notification(actual) = &store.snapshot().events[0] else {
             panic!("missing live question");
         };
@@ -1024,9 +1252,11 @@ mod tests {
         let thread_id = ThreadId::new();
         let notification = ServerNotification::McpServerStatusUpdated(
             codex_app_server_protocol::McpServerStatusUpdatedNotification {
+                environment_id: None,
                 thread_id: Some(thread_id.to_string()),
                 name: "sentry".to_string(),
                 status: codex_app_server_protocol::McpServerStartupState::Failed,
+                duration_ms: None,
                 error: Some("sentry is not logged in".to_string()),
                 failure_reason: None,
             },
@@ -1052,47 +1282,53 @@ mod tests {
         let thread_id = ThreadId::new().to_string();
         let turn_id = "mixed-reasoning-turn".to_string();
         let mut store = ThreadEventStore::new(/*capacity*/ 16);
-        let typed = ThreadItem::Reasoning {
+        let typed = ThreadItemPayload::Reasoning {
             id: "typed-reasoning".into(),
             summary: Vec::new(),
             content: Vec::new(),
         };
-        store.push_notification(ServerNotification::ItemStarted(ItemStartedNotification {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            item: typed,
-            started_at_ms: 0,
-        }));
-        store.push_notification(ServerNotification::ItemStarted(ItemStartedNotification {
-            thread_id: thread_id.clone(),
-            turn_id: turn_id.clone(),
-            item: ThreadItem::UserMessage {
-                id: "voice-marker".into(),
-                client_id: None,
-                content: vec![UserInput::Text {
+        store.push_notification(ServerNotification::ItemStarted(
+            ItemStartedNotification::new(
+                thread_id.clone(),
+                turn_id.clone(),
+                typed,
+                /*started_at_ms*/ 0,
+            ),
+        ));
+        store.push_notification(ServerNotification::ItemStarted(
+            ItemStartedNotification::new(
+                thread_id.clone(),
+                turn_id.clone(),
+                ThreadItemPayload::UserMessage {
+                    id: "voice-marker".into(),
+                    client_id: None,
+                    content: vec![UserInput::Text {
                     text:
                         "<realtime_delegation><input>spoken follow-up</input></realtime_delegation>"
                             .into(),
                     text_elements: Vec::new(),
                 }],
-            },
-            started_at_ms: 0,
-        }));
+                },
+                /*started_at_ms*/ 0,
+            ),
+        ));
         for (id, text) in [
             ("typed-reasoning", "Typed tail"),
             ("private-reasoning", "Private voice reasoning"),
         ] {
             if id == "private-reasoning" {
-                store.push_notification(ServerNotification::ItemStarted(ItemStartedNotification {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    item: ThreadItem::Reasoning {
-                        id: id.into(),
-                        summary: Vec::new(),
-                        content: Vec::new(),
-                    },
-                    started_at_ms: 0,
-                }));
+                store.push_notification(ServerNotification::ItemStarted(
+                    ItemStartedNotification::new(
+                        thread_id.clone(),
+                        turn_id.clone(),
+                        ThreadItemPayload::Reasoning {
+                            id: id.into(),
+                            summary: Vec::new(),
+                            content: Vec::new(),
+                        },
+                        /*started_at_ms*/ 0,
+                    ),
+                ));
             }
             store.push_notification(ServerNotification::ReasoningSummaryTextDelta(
                 ReasoningSummaryTextDeltaNotification {
@@ -1104,16 +1340,17 @@ mod tests {
                 },
             ));
             store.push_notification(ServerNotification::ItemCompleted(
-                ItemCompletedNotification {
-                    thread_id: thread_id.clone(),
-                    turn_id: turn_id.clone(),
-                    item: ThreadItem::Reasoning {
+                ItemCompletedNotification::new(
+                    thread_id.clone(),
+                    turn_id.clone(),
+                    ThreadItemPayload::Reasoning {
                         id: id.into(),
                         summary: vec![text.into()],
                         content: Vec::new(),
                     },
-                    completed_at_ms: 0,
-                },
+                    /*started_at_ms*/ None,
+                    /*completed_at_ms*/ 0,
+                ),
             ));
         }
 
@@ -1124,8 +1361,8 @@ mod tests {
             .filter_map(|event| match event {
                 ThreadBufferedEvent::Notification(notification) => match *notification {
                     ServerNotification::ReasoningSummaryTextDelta(n) => Some(n.delta),
-                    ServerNotification::ItemCompleted(n) => match n.item {
-                        ThreadItem::Reasoning { summary, .. } => Some(summary.join("")),
+                    ServerNotification::ItemCompleted(n) => match n.item.payload {
+                        ThreadItemPayload::Reasoning { summary, .. } => Some(summary.join("")),
                         _ => None,
                     },
                     _ => None,

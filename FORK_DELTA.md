@@ -1,0 +1,69 @@
+# Fork delta
+
+Official Codex base: `7abbad450424bcafeb70af1a0f4664dda42b90c6`
+
+List each upstream-tracked path changed, moved, or removed by the fork. Include
+the reason for each exact path; directories and globs do not count. Newly added
+files do not require entries. When syncing upstream, update the base and review
+every entry against the new tree.
+
+The fork also keeps `scripts/install/install-open-interpreter.sh`,
+`scripts/install/install-open-interpreter.ps1`, and
+`scripts/install/test_install_ps1.ps1` for the public install entrypoint
+served from main. These files are not tracked by upstream.
+
+The fork requires `public-ci` and `cargo-ci`, including formatting, an
+all-targets workspace build, schema validation, and scoped provider and
+compatibility tests.
+Upstream workflow guidance does not add fork requirements: full-workspace
+Nextest is manual-only and remains an unproven Phase 2 item.
+
+| Upstream path | Reason |
+| --- | --- |
+| `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
+| `.github/workflows/bazel.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/blocking-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/postmerge-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/python-runtime-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/python-sdk-cli-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/python-sdk-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/r2-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/rust-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/rust-ci-full.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/rust-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/rust-release-provisioned-macos.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/rust-release-windows.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/rusty-v8-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/sdk.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/workflows/v8-canary.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
+| `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
+| `codex-rs/Cargo.toml` | Register the additive provider catalogue and Chat Completions compatibility crates. |
+| `codex-rs/config/src/thread_config/remote.rs` | Make the Responses-only remote configuration fixture refuse unrepresentable wire protocols. |
+| `codex-rs/codex-api/src/common.rs` | Let wire adapters borrow the canonical serialized tool declarations. |
+| `codex-rs/codex-api/src/lib.rs` | Expose the native Messages request and client modules. |
+| `codex-rs/codex-api/src/endpoint/mod.rs` | Register the additive Messages HTTP endpoint. |
+| `codex-rs/codex-api/src/sse/mod.rs` | Register the additive Messages event decoder. |
+| `codex-rs/core/Cargo.toml` | Link the Chat Completions adapter and use the shared encoded-body observer type. |
+| `codex-rs/core/config.schema.json` | Document Chat and Messages and the legacy code-mode yield ceiling. |
+| `codex-rs/core/src/client.rs` | Dispatch Chat and Messages through existing request and authorization gates without using first-party workspace routing or metadata. |
+| `codex-rs/core/src/client_tests.rs` | Verify Chat and Messages HTTP dispatch and the absence of Responses-only metadata. |
+| `codex-rs/core/src/config/mod.rs` | Preserve the configured code-mode yield ceiling. |
+| `codex-rs/core/src/config/runtime_settings_tests.rs` | Load a host-shaped config with both a Chat provider and a code-mode maximum yield. |
+| `codex-rs/core/src/tools/code_mode/mod.rs` | Apply the configured yield ceiling without relaxing provider session limits. |
+| `codex-rs/features/src/feature_configs.rs` | Accept the existing max_exec_yield_time_ms host setting. |
+| `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue. |
+| `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints. |
+| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, direct Messages origin and unchanged upstream defaults. |
+| `codex-rs/model-provider/src/auth.rs` | Send explicit API keys to the direct Messages API as a sensitive x-api-key header. |
+| `codex-rs/model-provider/src/auth_tests.rs` | Test direct Messages key header precedence and sensitivity. |
+| `codex-rs/model-provider/src/provider.rs` | Use provider-scoped bundled models for compatibility transports without first-party discovery or runtime auth. |
+| `codex-rs/model-provider/src/provider_tests.rs` | Cover Chat catalog scoping and explicit model-catalog precedence. |
+| `codex-rs/model-provider/src/request_setup.rs` | Select the direct Messages API-key scheme without changing bearer or OAuth paths. |
+| `codex-rs/models-manager/Cargo.toml` | Link the additive product compatibility profile. |
+| `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |
+| `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
+| `codex-rs/utils/home-dir/src/lib.rs` | Honor explicit INTERPRETER_HOME on retained hosts while preserving upstream default and validation. |
+| `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
+| `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |
+| `scripts/install/test_install_sh.py` | Preserve fixture coverage for the public install entrypoint served from main. |

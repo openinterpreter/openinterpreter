@@ -1,0 +1,16 @@
+---
+source: tui/src/app/agents_overview_discovery_tests.rs
+expression: screen
+---
+  Command Center  by Project  g
+   All 1   Needs you 0           ›
+  ────────────────────────────────
+
+  /tmp/project  1
+  › ○ Current Cloud chat
+      Ready
+
+
+
+
+  ◌ Loading additional tasks…

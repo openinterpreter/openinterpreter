@@ -1,9 +1,11 @@
-//! Verify MCP prompts and elicitation analytics through actual turns.
+//! Exercise MCP analytics with real Core sessions and a mock analytics backend.
 
 use anyhow::Result;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::AppServerRpcTransport;
 use codex_app_server_protocol as app;
+use codex_core::McpRefreshReason;
+use codex_core::RestrictRootCapabilities;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
@@ -15,6 +17,8 @@ use codex_extension_api::ToolLifecycleFuture;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_mcp::McpSnapshotDetail;
+use codex_protocol::SessionId;
 use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::items::McpToolCallStatus;
@@ -38,15 +42,20 @@ use core_test_support::apps_test_server::recorded_apps_tool_calls;
 use core_test_support::apps_test_server::search_capable_apps_builder;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
+use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_mcp_server;
+use futures::FutureExt;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use test_case::test_case;
+use uuid::Uuid;
 use wiremock::Mock;
+use wiremock::MockServer;
 use wiremock::Request;
 use wiremock::Respond;
 use wiremock::ResponseTemplate;
@@ -137,6 +146,114 @@ impl ToolLifecycleContributor for RemoveAuthMetadata {
     }
 }
 
+pub(super) async fn analytics_client(server: &MockServer) -> AnalyticsEventsClient {
+    Mock::given(method("POST"))
+        .and(path("/codex/analytics-events/events"))
+        .respond_with(ResponseTemplate::new(/*status*/ 200))
+        .mount(server)
+        .await;
+
+    AnalyticsEventsClient::new(
+        codex_core::test_support::auth_manager_from_auth(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        ),
+        server.uri(),
+        /*analytics_enabled*/ Some(true),
+    )
+}
+
+pub(super) fn track_thread_start(client: &AnalyticsEventsClient, test: &TestCodex) -> Result<()> {
+    let session = &test.session_configured;
+    client.track_initialize(
+        /*connection_id*/ 1,
+        app::InitializeParams::default(),
+        "test-client".to_string(),
+        AppServerRpcTransport::Stdio,
+    );
+    let thread_response = serde_json::from_value(json!({
+        "thread": {
+            "id": session.thread_id, "sessionId": session.session_id.to_string(), "preview": "",
+            "ephemeral": false, "modelProvider": session.model_provider_id,
+            "createdAt": 1, "updatedAt": 1, "status": {"type": "idle"},
+            "cwd": session.cwd, "cliVersion": "0.0.0", "source": "exec", "turns": [],
+        },
+        "model": session.model, "modelProvider": session.model_provider_id, "cwd": session.cwd,
+        "approvalPolicy": app::AskForApproval::from(session.approval_policy),
+        "approvalsReviewer": app::ApprovalsReviewer::from(session.approvals_reviewer),
+        "sandbox": app::SandboxPolicy::from(test.config.permissions.effective_permission_profile().to_legacy_sandbox_policy(test.config.cwd.as_path())?),
+    }))?;
+    client.track_response(
+        /*connection_id*/ 1,
+        app::RequestId::Integer(1),
+        &app::ClientResponsePayload::ThreadStart(thread_response),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_refresh_reports_distinct_reasons_after_thread_start() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const EVENT: &str = "codex_mcp_runtime_refresh_event";
+    let server = responses::start_mock_server().await;
+    let client = analytics_client(&server).await;
+    let test = test_codex()
+        .with_analytics_events_client(client.clone())
+        .with_config(|config| {
+            config
+                .features
+                .set_enabled(Feature::McpRefreshReasonTelemetry, /*enabled*/ true)
+                .expect("refresh telemetry should be configurable");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    // On this single-thread runtime, queue every reason before prewarm can run.
+    for reason in [
+        McpRefreshReason::InstalledPluginMetadata(Uuid::from_u128(1)),
+        McpRefreshReason::InstalledPluginMetadata(Uuid::from_u128(2)),
+        McpRefreshReason::PluginInstalled,
+    ] {
+        test.thread_manager
+            .invalidate_mcp_runtimes_for(reason)
+            .now_or_never()
+            .expect("uncontended invalidation should finish in one poll");
+    }
+    // A status read waits for pending refreshes without starting a model turn.
+    test.codex
+        .mcp_server_status_snapshot(
+            "unused",
+            /*environment_id*/ None,
+            McpSnapshotDetail::ToolsAndAuthOnly,
+            /*expected_registration*/ None,
+        )
+        .await?;
+
+    client.flush().await;
+    assert!(
+        responses::received_analytics_events(&server, EVENT)
+            .await
+            .is_empty()
+    );
+    track_thread_start(&client, &test)?;
+    client.flush().await;
+
+    let events = responses::received_analytics_events(&server, EVENT).await;
+    let [event] = events.as_slice() else {
+        anyhow::bail!("expected one refresh event, received {events:?}");
+    };
+    let params = &event["event_params"];
+    let session = &test.session_configured;
+    assert_eq!(
+        json!([params["thread_id"], params["session_id"], params["reasons"]]),
+        json!([
+            session.thread_id,
+            session.session_id,
+            ["plugin_installed", "installed_plugin_metadata"]
+        ])
+    );
+    Ok(())
+}
+
 #[test_case(Scenario::DefaultAuth; "auth requests elicitation by default")]
 #[test_case(Scenario::ModernAuth; "modern accepted auth")]
 #[test_case(Scenario::AuthMetadataRemoved; "auth metadata removed by callback")]
@@ -156,11 +273,7 @@ async fn actual_turn_elicitation_analytics(scenario: Scenario) -> Result<()> {
     );
     let server = responses::start_mock_server().await;
     AppsTestServer::mount_searchable(&server).await?;
-    Mock::given(method("POST"))
-        .and(path("/codex/analytics-events/events"))
-        .respond_with(ResponseTemplate::new(/*status*/ 200))
-        .mount(&server)
-        .await;
+    let client = analytics_client(&server).await;
 
     if auth_failure {
         Mock::given(method("POST"))
@@ -198,13 +311,6 @@ async fn actual_turn_elicitation_analytics(scenario: Scenario) -> Result<()> {
     )
     .await;
 
-    let client = AnalyticsEventsClient::new(
-        codex_core::test_support::auth_manager_from_auth(
-            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
-        ),
-        server.uri(),
-        /*analytics_enabled*/ Some(true),
-    );
     let mut builder = search_capable_apps_builder(server.uri())
         .with_analytics_events_client(client.clone())
         .with_config(move |config| {
@@ -242,38 +348,14 @@ approvals_reviewer = "user"
     let test = builder.build_with_auto_env(&server).await?;
     let session = &test.session_configured;
     let thread_id = session.thread_id.to_string();
-    client.track_initialize(
-        /*connection_id*/ 1,
-        app::InitializeParams::default(),
-        "test-client".to_string(),
-        AppServerRpcTransport::Stdio,
-    );
-    let thread_response = serde_json::from_value(json!({
-        "thread": {
-            "id": thread_id, "sessionId": session.session_id.to_string(), "preview": "",
-            "ephemeral": false, "modelProvider": session.model_provider_id,
-            "createdAt": 1, "updatedAt": 1, "status": {"type": "idle"},
-            "cwd": session.cwd, "cliVersion": "0.0.0", "source": "exec", "turns": [],
-        },
-        "model": session.model, "modelProvider": session.model_provider_id, "cwd": session.cwd,
-        "approvalPolicy": app::AskForApproval::from(session.approval_policy),
-        "approvalsReviewer": app::ApprovalsReviewer::from(session.approvals_reviewer),
-        "sandbox": app::SandboxPolicy::from(test.config.legacy_sandbox_policy()),
-    }))?;
-    client.track_response(
-        /*connection_id*/ 1,
-        app::RequestId::Integer(1),
-        &app::ClientResponsePayload::ThreadStart(thread_response),
-    );
+    track_thread_start(&client, &test)?;
 
-    let submitted = test
-        .codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "Use [$calendar](app://calendar) to create a calendar event.".to_string(),
-            text_elements: Vec::new(),
-        }]))
-        .await?;
-    let TurnInputSubmission::Started { turn_id } = submitted else {
+    let request = TurnInputRequest::user_input(vec![UserInput::Text {
+        text: "Use [$calendar](app://calendar) to create a calendar event.".to_string(),
+        text_elements: Vec::new(),
+    }]);
+    let submitted = test.codex.start_or_steer_turn(request).await?;
+    let TurnInputSubmission::Started { turn_id, .. } = submitted else {
         anyhow::bail!("expected a new turn, got {submitted:?}");
     };
 
@@ -524,15 +606,17 @@ enum SubagentRequestKind {
     ConnectorAuth(AuthFailureFormat),
 }
 
-#[test_case(SubagentRequestKind::ToolApproval, ElicitationAction::Accept; "child_tool_approval_waits_for_user_before_execution")]
-#[test_case(SubagentRequestKind::LegacyToolApproval, ElicitationAction::Accept; "child_legacy_tool_approval_is_rejected_before_execution")]
-#[test_case(SubagentRequestKind::ConnectorAuth(AuthFailureFormat::Text), ElicitationAction::Accept; "child_connector_auth_accepts_text_failure")]
-#[test_case(SubagentRequestKind::ConnectorAuth(AuthFailureFormat::Structured), ElicitationAction::Accept; "child_connector_auth_accepts_structured_failure")]
-#[test_case(SubagentRequestKind::ConnectorAuth(AuthFailureFormat::Structured), ElicitationAction::Decline; "child_declined_connector_auth_preserves_original_failure")]
+#[test_case(SubagentRequestKind::ToolApproval, ElicitationAction::Accept, false; "child_tool_approval_waits_for_user_before_execution")]
+#[test_case(SubagentRequestKind::LegacyToolApproval, ElicitationAction::Accept, false; "child_legacy_tool_approval_is_rejected_before_execution")]
+#[test_case(SubagentRequestKind::ConnectorAuth(AuthFailureFormat::Text), ElicitationAction::Accept, false; "child_connector_auth_accepts_text_failure")]
+#[test_case(SubagentRequestKind::ConnectorAuth(AuthFailureFormat::Structured), ElicitationAction::Accept, false; "child_connector_auth_accepts_structured_failure")]
+#[test_case(SubagentRequestKind::ConnectorAuth(AuthFailureFormat::Structured), ElicitationAction::Decline, false; "child_declined_connector_auth_preserves_original_failure")]
+#[test_case(SubagentRequestKind::LegacyToolApproval, ElicitationAction::Accept, true; "restricted_standalone_legacy_tool_approval_is_rejected_before_execution")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn core_generated_mcp_elicitations_support_subagents(
+async fn core_generated_mcp_elicitations_support_restricted_threads(
     kind: SubagentRequestKind,
     decision: ElicitationAction,
+    restrict_root_capabilities: bool,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
@@ -587,21 +671,38 @@ approvals_reviewer = "user"
         })
         .build_with_auto_env(&server)
         .await?;
-    let child = test
-        .thread_manager
-        .start_thread(StartThreadOptions {
-            session_source: Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: test.session_configured.thread_id,
-                depth: 1,
-                agent_path: None,
-                agent_nickname: None,
-                agent_role: None,
-            })),
-            environments: Some(vec![test.executor_environment().selection().clone()]),
-            ..StartThreadOptions::new(test.config.clone())
+    let session_source = if restrict_root_capabilities {
+        SessionSource::Custom("host".to_string())
+    } else {
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: test.session_configured.thread_id,
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
         })
-        .await?
-        .thread;
+    };
+    let mut options = StartThreadOptions {
+        session_source: Some(session_source),
+        environments: Some(vec![test.executor_environment().request()]),
+        ..StartThreadOptions::new(test.config.clone())
+    };
+    if restrict_root_capabilities {
+        options
+            .thread_extension_init
+            .insert(RestrictRootCapabilities);
+    }
+    let child = test.thread_manager.start_thread(options).await?;
+    if restrict_root_capabilities {
+        assert_eq!(
+            (
+                child.session_configured.parent_thread_id,
+                child.session_configured.session_id
+            ),
+            (None, SessionId::from(child.thread_id)),
+        );
+    }
+    let child = child.thread;
     wait_for_mcp_server(&child, CODEX_APPS_MCP_SERVER_NAME).await?;
     responses::mount_sse_once(
         &server,

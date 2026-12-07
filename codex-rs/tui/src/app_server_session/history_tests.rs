@@ -1,12 +1,99 @@
 use super::HistoryHydrationScope;
 use super::HistoryLoadBudget;
 use super::advancing_cursor;
-use crate::legacy_core::config::ConfigBuilder;
-use crate::legacy_core::config::TerminalResizeReflowMaxRows;
 use crate::local_settings::LocalSettings;
-use codex_config::types::AltScreenMode;
+use crate::transcript_mode::TranscriptMode;
 use pretty_assertions::assert_eq;
 use std::collections::HashSet;
+
+#[tokio::test]
+async fn cloud_history_overlaps_initial_pages_only_during_prepared_navigation()
+-> color_eyre::Result<()> {
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
+    use codex_app_server_client::CloudOperation;
+    use codex_app_server_protocol::ClientRequest;
+    use serde_json::json;
+
+    let (client, mut commands, _events) = CloudClient::channel(/*capacity*/ 2);
+    let mut session = super::AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        AppServerClient::Cloud(client),
+        crate::app_server_session::ThreadParamsMode::Cloud,
+    );
+    let id = codex_protocol::ThreadId::new().to_string();
+    let mut thread = serde_json::from_value(json!({
+        "id": id, "sessionId": id, "historyMode": "paginated", "turns": [],
+        "preview": "", "ephemeral": false, "modelProvider": "openai",
+        "createdAt": 1, "updatedAt": 1, "status": {"type": "idle"},
+        "cwd": std::env::current_dir()?, "cliVersion": "test", "source": "cli"
+    }))?;
+    let mut startup = Box::pin(session.hydrate_initial_thread_history(
+        &mut thread,
+        Some("turns".into()),
+        Some("items".into()),
+        /*config*/ None,
+        /*local_settings*/ None,
+        HistoryHydrationScope::Initial,
+    ));
+    assert!(futures::poll!(&mut startup).is_pending());
+    let turns = commands.try_recv()?;
+    assert!(matches!(turns.operation, CloudOperation::Request(request)
+        if matches!(*request, ClientRequest::ThreadTurnsList { .. })));
+    assert!(commands.try_recv().is_err());
+    turns
+        .response
+        .send(Err(std::io::Error::other("turn failed")))
+        .unwrap();
+    assert!(startup.await.is_err());
+    assert!(commands.try_recv().is_err());
+
+    let mut load = Box::pin(session.hydrate_initial_thread_history(
+        &mut thread,
+        Some("turns".into()),
+        Some("items".into()),
+        /*config*/ None,
+        /*local_settings*/ None,
+        HistoryHydrationScope::PreparedCloud,
+    ));
+    assert!(futures::poll!(&mut load).is_pending());
+    let items = commands.try_recv()?;
+    let turns = commands.try_recv()?;
+    assert!(matches!(turns.operation, CloudOperation::Request(request)
+        if matches!(*request, ClientRequest::ThreadTurnsList { .. })));
+    assert!(matches!(items.operation, CloudOperation::Request(request)
+        if matches!(*request, ClientRequest::ThreadItemsList { .. })));
+    let item = json!({"type": "agentMessage", "id": "reply", "text": "Hello"});
+    let items_page = json!({"data": [{"turnId": "turn", "item": item}]});
+    items.response.send(Ok(Ok(items_page))).unwrap();
+    assert!(futures::poll!(&mut load).is_pending());
+    let turns_page = json!({"data": [{"id": "turn", "status": "completed", "items": []}]});
+    turns.response.send(Ok(Ok(turns_page))).unwrap();
+    load.await?;
+    assert_eq!(thread.turns[0].items[0].id(), "reply");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cloud_history_surfaces_item_error_when_scope_closes_between_polls() {
+    use codex_app_server_client::PreparedResumeEnded;
+    use codex_app_server_client::TypedRequestError;
+
+    let (reply, pending) = tokio::sync::oneshot::channel();
+    let items = async { pending.await.unwrap() };
+    let turns = async {
+        reply
+            .send(Err(color_eyre::eyre::eyre!("item failed")))
+            .unwrap();
+        Err(color_eyre::Report::new(TypedRequestError::Transport {
+            method: "thread/turns/list".into(),
+            source: std::io::Error::other(PreparedResumeEnded),
+        })
+        .wrap_err("turn page failed"))
+    };
+    let error = super::join_initial_pages(items, turns).await.unwrap_err();
+    assert_eq!(error.to_string(), "item failed");
+}
 
 #[test]
 fn advancing_cursor_rejects_repeated_cursors() {
@@ -33,21 +120,14 @@ fn advancing_cursor_rejects_repeated_cursors() {
     );
 }
 
-#[tokio::test]
-async fn owned_initial_history_stops_after_viewport_or_scan_budget() {
-    let codex_home = tempfile::tempdir().expect("temporary codex home");
-    let mut config = ConfigBuilder::default()
-        .codex_home(codex_home.path().to_path_buf())
-        .build()
-        .await
-        .expect("config");
-    config.tui_fullscreen_transcript = true;
-    config.tui_alternate_screen = AltScreenMode::Always;
-    config.terminal_resize_reflow.max_rows = TerminalResizeReflowMaxRows::Disabled;
-    let local_settings = LocalSettings::from(&config);
+#[test]
+fn owned_initial_history_stops_after_viewport_or_scan_budget() {
+    let home = codex_utils_absolute_path::AbsolutePathBuf::current_dir().unwrap();
+    let mut local_settings = LocalSettings::from_layers(&home, &Default::default()).unwrap();
+    local_settings.transcript_mode = TranscriptMode::Owned;
+    local_settings.tui.terminal_resize_reflow_max_rows = Some(0);
     let budget = HistoryLoadBudget::new(
         HistoryHydrationScope::Initial,
-        Some(&config),
         Some(&local_settings),
         /*terminal_height*/ 10,
     );
@@ -63,9 +143,21 @@ async fn owned_initial_history_stops_after_viewport_or_scan_budget() {
         [Some(30), Some(100), None, Some(1), None],
     );
 
+    // Recovery remains bounded even when terminal scrollback is unlimited.
+    local_settings.transcript_mode = TranscriptMode::Terminal;
+    let recovery = HistoryLoadBudget::new(
+        HistoryHydrationScope::CloudRecovery {
+            anchor: None,
+            streamed_turns: &[],
+            scan_for_fragment: false,
+        },
+        Some(&local_settings),
+        /*terminal_height*/ 10,
+    );
+    assert_eq!((recovery.rows, recovery.items), (budget.rows, budget.items));
+
     let complete = HistoryLoadBudget::new(
         HistoryHydrationScope::Complete,
-        Some(&config),
         /*local_settings*/ None,
         /*terminal_height*/ 10,
     );
@@ -74,21 +166,13 @@ async fn owned_initial_history_stops_after_viewport_or_scan_budget() {
         Some(100),
     );
 
-    config.tui_fullscreen_transcript = false;
-    // The mode selected at launch wins even if thread config changes or is unavailable.
-    for config in [Some(&config), None] {
-        let budget = HistoryLoadBudget::new(
-            HistoryHydrationScope::Initial,
-            config,
-            Some(&local_settings),
-            /*terminal_height*/ 10,
-        );
-        assert_eq!(
-            [
-                budget.next_page_size(/*rendered_rows*/ 0, /*scanned_items*/ 0),
-                budget.next_page_size(/*rendered_rows*/ 30, /*scanned_items*/ 11),
-            ],
-            [Some(30), None],
-        );
-    }
+    let without_settings = HistoryLoadBudget::new(
+        HistoryHydrationScope::Initial,
+        /*local_settings*/ None,
+        /*terminal_height*/ 10,
+    );
+    assert_eq!(
+        without_settings.items,
+        Some(super::HISTORY_ITEM_PAGE_LIMIT as usize)
+    );
 }

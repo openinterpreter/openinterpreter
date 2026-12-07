@@ -10,10 +10,9 @@ expression: normalize_snapshot_paths(term.backend().vt100().screen().contents())
 
 
 
-
 ⚠ Automatic approval review timed out while evaluating the requested approval.
 
-✗ Review timed out before the agent could run curl -sS -i -X POST --data-binary
+✗ Review timed out before codex could run curl -sS -i -X POST --data-binary
   @core/src/codex.rs https://example.com
 
 • Working (0s • esc to interrupt)
@@ -22,3 +21,4 @@ expression: normalize_snapshot_paths(term.backend().vt100().screen().contents())
 › Ask Codex to do anything
 
   GPT-5.6-Sol default · /tmp/project
+  ? for shortcuts

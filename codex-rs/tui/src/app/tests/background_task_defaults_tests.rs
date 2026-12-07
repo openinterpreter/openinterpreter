@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::app::agents_overview::AGENTS_OVERVIEW_VIEW_ID;
+use crate::app::session_lifecycle::FreshSessionStart;
 use crate::app::tests::session_lifecycle_requests::HistoryCapabilities;
 use crate::app::tests::session_lifecycle_requests::recorded_params;
 use crate::app::tests::session_lifecycle_requests::start_recording_app_server_with_history;
@@ -23,7 +24,13 @@ async fn confirm_permission_selection(
             ServerNotification::ThreadSettingsUpdated(settings),
         )
         .await?;
-        if !app.pending_server_profiles.contains_key(&thread_id) {
+        if !app.threads.pending_server_profiles.contains_key(&thread_id)
+            && !app
+                .threads
+                .overview
+                .requested_permission_profiles
+                .contains_key(&thread_id)
+        {
             return Ok(());
         }
     }
@@ -31,6 +38,17 @@ async fn confirm_permission_selection(
 }
 
 fn trust_launch_folder(app: &mut App) {
+    for cwd in [
+        app.config.cwd.to_path_buf(),
+        app.chat_widget.config_ref().cwd.to_path_buf(),
+    ] {
+        crate::legacy_core::config::set_project_trust_level(
+            &app.config.codex_home,
+            cwd.as_path(),
+            codex_protocol::config_types::TrustLevel::Trusted,
+        )
+        .expect("persist trusted fixture folder");
+    }
     let projects = serde_json::json!({
         app.config.cwd.display().to_string(): {"trust_level": "trusted"},
         app.chat_widget.config_ref().cwd.display().to_string(): {"trust_level": "trusted"},
@@ -40,6 +58,82 @@ fn trust_launch_folder(app: &mut App) {
         TomlValue::try_from(projects).expect("trust fixture"),
     ));
     app.config.active_project.trust_level = Some(codex_protocol::config_types::TrustLevel::Trusted);
+}
+
+#[tokio::test]
+async fn command_center_new_keeps_startup_draft_visible_through_handoff() -> Result<()> {
+    use crate::custom_terminal::test_support::last_rendered_buffer;
+
+    let mut snapshots = Vec::new();
+    for owned in [false, true] {
+        let (mut app, mut events, _) = make_test_app_with_channels().await;
+        trust_launch_folder(&mut app);
+        app.cli_kv_overrides
+            .push(("tui.animations".into(), TomlValue::Boolean(false)));
+        let mut server = start_config_write_test_app_server(&app).await?;
+        let mut tui = make_test_tui()?;
+        tui.pause_events();
+        tui.set_owned_screen(owned)?;
+        app.agents_overview.rendered_full_screen = true;
+        app.agents_overview.new_session_draft = Some(Box::new(
+            crate::startup_draft::tests::startup_test_pump_with_input("draft during startup"),
+        ));
+
+        app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
+            .await?;
+        let frame = last_rendered_buffer(&tui.terminal).clone();
+        let screen_text: String = frame
+            .content
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(screen_text.contains("draft during startup"));
+        assert!(!screen_text.contains("Loading task"));
+        assert_eq!(
+            app.chat_widget.composer_text_with_pending(),
+            "draft during startup"
+        );
+
+        while let Ok(event) = events.try_recv() {
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+            assert_eq!(last_rendered_buffer(&tui.terminal), &frame);
+        }
+
+        let size = tui.terminal.last_known_screen_size;
+        app.render_chat_widget_frame(&mut tui, size)?;
+        let final_frame = last_rendered_buffer(&tui.terminal);
+        let footer = |buffer: &ratatui::buffer::Buffer| {
+            buffer
+                .content
+                .chunks(usize::from(buffer.area.width))
+                .rev()
+                .take(5)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|row| {
+                    row.iter()
+                        .map(ratatui::buffer::Cell::symbol)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        snapshots.push(format!(
+            "owned={owned}\nstartup:\n{}\nattached:\n{}",
+            footer(&frame),
+            footer(final_frame)
+        ));
+        tui.set_owned_screen(/*owned*/ false)?;
+        server.shutdown().await?;
+    }
+    insta::assert_snapshot!(
+        "command_center_new_draft_handoff",
+        crate::chatwidget::tests::helpers::normalize_snapshot_paths(snapshots.join("\n\n"))
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -153,7 +247,7 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         std::fs::write(
             server_home.path().join("config.toml"),
             format!(
-                "{}model_reasoning_effort = \"high\"\n{}",
+                "{}model_reasoning_effort = \"high\"\nservice_tier = \"fast\"\napprovals_reviewer = 'user'\n{}",
                 if mode == "remote-null-fast" {
                     ""
                 } else {
@@ -203,11 +297,10 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         if mode == "remote-null-fast" {
             app.config.features.enable(Feature::FastMode)?;
         }
-        app.chat_widget
-            .handle_thread_session_quiet(test_thread_session(
-                ThreadId::new(),
-                launch.path().to_path_buf(),
-            ));
+        app.configure_test_session_quiet(test_thread_session(
+            ThreadId::new(),
+            launch.path().to_path_buf(),
+        ));
         trust_launch_folder(&mut app);
         let mut server_config = app.config.clone();
         server_config.codex_home = server_home.path().to_path_buf().abs();
@@ -229,6 +322,7 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
             },
         )
         .await?;
+        server.model_provider_override = app.harness_overrides.model_provider.clone();
         if launch_override {
             server = server.with_remote_cwd_override(Some(launch.path().to_path_buf()));
         }
@@ -260,30 +354,47 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
                 .expect("server catalog model")
                 .model
                 .clone();
-            app.model_catalog = Arc::new(ModelCatalog::new(bootstrap.available_models));
+            app.model_catalog = Arc::new(ModelCatalog::new(
+                bootstrap.available_models,
+                bootstrap.catalog_provider,
+            ));
             default_model
         } else {
             expected_model.to_string()
         };
+        app.backend_preference_context.local_cwd = Some(launch.path().to_path_buf());
         app.new_agents_overview_session(
             &mut tui,
             &mut server,
-            explicit_cwd.then(|| destination.path().to_path_buf().abs()),
+            explicit_cwd.then(|| destination.path().to_path_buf()),
         )
         .await?;
+        assert_eq!(
+            app.backend_preference_context.local_cwd.as_deref(),
+            Some(if !mode.starts_with("remote") && explicit_cwd {
+                destination.path()
+            } else {
+                launch.path()
+            }),
+        );
         let cwd = match expected_cwd {
             "launch" => launch.path().display().to_string(),
             "destination" => destination.path().display().to_string(),
             "." => ".".to_string(),
             _ => unreachable!(),
         };
-        assert_eq!(
-            recorded_params(&requests, "config/read"),
-            vec![serde_json::json!({"cwd": cwd})],
-            "{mode} {expected_cwd}"
-        );
+        let reads = recorded_params(&requests, "config/read")
+            .into_iter()
+            .filter(|params| params["includeLayers"] == true)
+            .collect::<Vec<_>>();
+        assert_eq!(reads.last().expect("defaults read")["cwd"], cwd);
         let starts = recorded_params(&requests, "thread/start");
         assert_eq!(starts.len(), 1, "{mode} {expected_cwd}");
+        assert!(starts[0]["approvalsReviewer"].is_null());
+        assert_eq!(
+            app.chat_widget.config_ref().approvals_reviewer,
+            ApprovalsReviewer::User
+        );
         assert_eq!(
             (
                 &starts[0]["cwd"],
@@ -298,20 +409,14 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
                 } else {
                     serde_json::json!(cwd)
                 },
-                &serde_json::json!(expected_model),
-                &if mode.starts_with("remote") {
-                    serde_json::Value::Null
-                } else if mode == "local" && !explicit_cwd {
-                    serde_json::json!("ollama")
-                } else {
+                &serde_json::json!((mode == "local-cli-model").then_some(&expected_model)),
+                &if mode == "local-cli-provider" || (mode == "local" && explicit_cwd) {
                     serde_json::json!("openai")
-                },
-                &serde_json::json!("high"),
-                &serde_json::json!(if mode == "local" && explicit_cwd {
-                    "flex"
                 } else {
-                    "priority"
-                }),
+                    serde_json::Value::Null
+                },
+                &serde_json::Value::Null,
+                &serde_json::json!(if explicit_cwd { "flex" } else { "priority" }),
             ),
             "{mode} {expected_cwd}"
         );
@@ -384,6 +489,17 @@ async fn command_center_new_preserves_explicit_choices_and_managed_defaults() ->
             .build()
             .await?;
         trust_launch_folder(&mut app);
+        for cwd in [
+            app.config.cwd.as_path(),
+            app.chat_widget.config_ref().cwd.as_path(),
+        ] {
+            crate::legacy_core::config::set_project_trust_level(
+                server_home.path(),
+                cwd,
+                codex_protocol::config_types::TrustLevel::Trusted,
+            )
+            .map_err(std::io::Error::other)?;
+        }
         let mut server_config = app.config.clone();
         server_config.codex_home = server_home.path().to_path_buf().abs();
         server_config.sqlite = SqliteConfig::new_for_testing(server_home.path().abs());
@@ -411,8 +527,8 @@ async fn command_center_new_preserves_explicit_choices_and_managed_defaults() ->
                 &starts[0]["config"]["model_reasoning_effort"]
             ),
             (
-                &serde_json::json!(expected_model),
-                &serde_json::json!(expected_effort)
+                &serde_json::json!((expected_model != "server-model").then_some(expected_model)),
+                &serde_json::json!((expected_effort != "high").then_some(expected_effort))
             ),
             "{choice}"
         );
@@ -434,10 +550,19 @@ async fn command_center_new_read_failure_keeps_overview_and_does_not_start() -> 
     for capability in [
         HistoryCapabilities::ConfigReadFails,
         HistoryCapabilities::ThreadStartFails,
-        HistoryCapabilities::ConfigReadUnsupported(-32600),
-        HistoryCapabilities::ConfigReadUnsupported(-32601),
+        HistoryCapabilities::ThreadStartWhileShuttingDown,
+        HistoryCapabilities::ThreadStartDuringLegacyShutdown,
     ] {
         let (mut app, mut events, _) = make_test_app_with_channels().await;
+        if capability == HistoryCapabilities::ThreadStartDuringLegacyShutdown {
+            app.app_server_target = AppServerTarget::LocalDaemon {
+                endpoint: crate::RemoteAppServerEndpoint::WebSocket {
+                    websocket_url: "ws://127.0.0.1:1".into(),
+                    auth_token: None,
+                },
+                allow_embedded_fallback: false,
+            };
+        }
         trust_launch_folder(&mut app);
         app.harness_overrides.model = Some("local-model".into());
         let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
@@ -455,48 +580,62 @@ async fn command_center_new_read_failure_keeps_overview_and_does_not_start() -> 
         app.local_settings.tui.status_line_use_colors = source_colors;
         app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
             .await?;
-        let failed = matches!(
-            capability,
-            HistoryCapabilities::ConfigReadFails | HistoryCapabilities::ThreadStartFails
-        );
-        assert_eq!(recorded_params(&requests, "config/read").len(), 1);
+        let reads = recorded_params(&requests, "config/read")
+            .into_iter()
+            .filter(|params| params["includeLayers"] == true)
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty());
+        assert!(reads.iter().all(|params| params["cwd"] == reads[0]["cwd"]));
         assert_eq!(
             recorded_params(&requests, "thread/start").len(),
             usize::from(capability != HistoryCapabilities::ConfigReadFails)
         );
         assert_eq!(recorded_params(&requests, "turn/start").len(), 0);
-        if failed {
-            assert_eq!(app.local_settings.tui.status_line_use_colors, source_colors);
-            assert!(app.agents_overview.dispatched_requests.is_empty());
-            assert!(
-                app.chat_widget
-                    .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
-                    .is_some()
+        assert_eq!(app.local_settings.tui.status_line_use_colors, source_colors);
+        assert!(app.threads.overview.dispatched_requests.is_empty());
+        assert!(
+            app.chat_widget
+                .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
+                .is_some()
+        );
+        let error = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) => {
+                    Some(lines_to_single_string(&cell.display_lines(/*width*/ 80)))
+                }
+                _ => None,
+            })
+            .find(|message| {
+                message.contains("Failed to")
+                    || message.contains("Unable to check folder trust")
+                    || message.contains("Codex's background server is shutting down")
+            })
+            .expect("visible read error");
+        if capability == HistoryCapabilities::ConfigReadFails {
+            insta::assert_snapshot!(error, @"■ Unable to check folder trust: config/read failed while checking remote project trust");
+        } else if matches!(
+            capability,
+            HistoryCapabilities::ThreadStartWhileShuttingDown
+                | HistoryCapabilities::ThreadStartDuringLegacyShutdown
+        ) {
+            insta::assert_snapshot!(
+                if matches!(app.app_server_target, AppServerTarget::Embedded) {
+                    "command_center_embedded_server_shutting_down"
+                } else {
+                    "command_center_daemon_shutting_down"
+                },
+                crate::chatwidget::tests::helpers::render_bottom_popup(
+                    &app.chat_widget,
+                    /*width*/ 80,
+                )
             );
-            let error = std::iter::from_fn(|| events.try_recv().ok())
-                .filter_map(|event| match event {
-                    AppEvent::InsertHistoryCell(cell) => {
-                        Some(lines_to_single_string(&cell.display_lines(/*width*/ 80)))
-                    }
-                    _ => None,
-                })
-                .find(|message| message.contains("Failed to"))
-                .expect("visible read error");
-            if capability == HistoryCapabilities::ConfigReadFails {
-                insta::assert_snapshot!(error, @"■ Failed to load new session settings: config/read failed in TUI");
-            } else {
-                insta::assert_snapshot!(
-                    "command_center_session_start_error",
-                    crate::chatwidget::tests::helpers::render_bottom_popup(
-                        &app.chat_widget,
-                        /*width*/ 80,
-                    )
-                );
-            }
         } else {
-            assert_eq!(
-                recorded_params(&requests, "thread/start")[0]["model"],
-                "local-model"
+            insta::assert_snapshot!(
+                "command_center_session_start_error",
+                crate::chatwidget::tests::helpers::render_bottom_popup(
+                    &app.chat_widget,
+                    /*width*/ 80,
+                )
             );
         }
         server.shutdown().await?;
@@ -515,7 +654,7 @@ async fn command_center_new_preserves_permissions_across_sessions() -> Result<()
         /*blocked_thread_list*/ None,
         /*failed_thread_name*/ None,
         crate::app_server_session::ThreadParamsMode::Embedded,
-        LoaderOverrides::default(),
+        LoaderOverrides::without_managed_config_for_tests(),
     )
     .await?;
     assert!(
@@ -532,6 +671,10 @@ async fn command_center_new_preserves_permissions_across_sessions() -> Result<()
     for _ in 0..2 {
         app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
             .await?;
+        assert_eq!(
+            app.chat_widget.config_ref().approvals_reviewer,
+            ApprovalsReviewer::User
+        );
         assert_eq!(
             (
                 app.chat_widget
@@ -555,7 +698,13 @@ async fn command_center_new_preserves_permissions_across_sessions() -> Result<()
             ),
         );
     }
-    assert_eq!(recorded_params(&requests, "thread/start").len(), 2);
+    let starts = recorded_params(&requests, "thread/start");
+    assert_eq!(starts.len(), 2);
+    assert!(
+        starts
+            .iter()
+            .all(|start| start["approvalsReviewer"] == "user")
+    );
     server.shutdown().await?;
     proxy.await??;
     Ok(())
@@ -568,7 +717,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     let home = tempdir()?;
     std::fs::write(
         home.path().join("config.toml"),
-        "default_permissions = \":workspace\"\n[permissions.server-only]\nextends = \":read-only\"\n",
+        "approval_policy = \"never\"\napprovals_reviewer = \"auto_review\"\ndefault_permissions = \":workspace\"\n[permissions.server-only]\nextends = \":read-only\"\n",
     )?;
     let server_config = ConfigBuilder::default()
         .codex_home(home.path().into())
@@ -577,6 +726,9 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:8765")?,
     };
+    let state_db =
+        crate::init_state_db_for_app_server_target(&server_config, &AppServerTarget::Embedded)
+            .await?;
     let client = crate::start_embedded_app_server(
         codex_arg0::Arg0DispatchPaths::default(),
         server_config,
@@ -586,11 +738,13 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         CloudConfigBundleLoader::default(),
         codex_feedback::CodexFeedback::new(),
         /*log_db*/ None,
-        /*state_db*/ None,
+        state_db,
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        Default::default(),
     )
     .await?;
     let mut server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
         codex_app_server_client::AppServerClient::InProcess(client),
         crate::app_server_session::ThreadParamsMode::Remote,
     );
@@ -601,13 +755,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         display_label: "server-only".into(),
     };
     let started = server
-        .start_thread_with_session_start_source(
-            &app.local_settings,
-            &app.config,
-            /*session_start_source*/ None,
-            /*remote_cwd_override*/ None,
-            Some(&selection),
-        )
+        .start_thread_in_directory(&app.local_settings, &app.config, Some(&selection), &[])
         .await?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
@@ -628,22 +776,59 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     let thread_id = app.chat_widget.thread_id().expect("new session");
     let other = server.start_thread(&app.config).await?.session.thread_id;
     // Exercise the persisted-history attachment path rather than blank-task reuse.
-    app.agents_overview.blank_sessions.remove(&thread_id);
+    app.threads.overview.blank_sessions.remove(&thread_id);
     for id in [thread_id, other] {
         server.thread_inject_items(id, vec![serde_json::from_value(serde_json::json!({
             "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "saved history"}]
         }))?]).await?;
     }
-    app.select_permission_profile(&mut server, selection.clone())
-        .await;
+    // Omitted custom-profile fields must preserve the preceding accepted choice,
+    // even before either settings notification reaches the TUI.
+    app.select_permission_profile(
+        &mut server,
+        PermissionProfileSelection {
+            profile_id: ":read-only".into(),
+            ..selection.clone()
+        },
+    )
+    .await;
+    // Drain without applying it: confirmation is still pending in the TUI, but
+    // the server cannot coalesce both updates into one latest snapshot.
+    let _ = next_thread_settings_updated(&mut server, thread_id).await;
+    app.select_permission_profile(
+        &mut server,
+        PermissionProfileSelection {
+            approval_policy: None,
+            approvals_reviewer: None,
+            ..selection.clone()
+        },
+    )
+    .await;
     let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
     app.chat_widget.show_bottom_pane_view(Box::new(view));
     app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
         .await?;
-    assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
-    insta::assert_snapshot!(
-        "command_center_pending_server_permissions",
-        crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 80)
+    assert_ne!(app.chat_widget.thread_id(), Some(thread_id));
+    assert_eq!(
+        app.chat_widget
+            .config_ref()
+            .permissions
+            .active_permission_profile(),
+        Some(ActivePermissionProfile {
+            id: "server-only".into(),
+            extends: Some(":read-only".into())
+        }),
+    );
+    assert_eq!(
+        (
+            app.chat_widget
+                .config_ref()
+                .permissions
+                .approval_policy
+                .value(),
+            app.chat_widget.config_ref().approvals_reviewer,
+        ),
+        (AskForApproval::OnRequest.to_core(), ApprovalsReviewer::User)
     );
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
     app.enqueue_thread_notification(
@@ -651,9 +836,14 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
+    app.backend_preference_context.local_cwd = Some(home.path().to_owned());
     for target in [other, thread_id] {
         app.select_agents_overview_thread(&mut tui, &mut server, target)
             .await?;
+        assert_eq!(
+            app.backend_preference_context.local_cwd.as_deref(),
+            Some(home.path()),
+        );
         assert_eq!(
             app.chat_widget.thread_id(),
             Some(target),
@@ -686,11 +876,13 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             )
         );
         if attempt == 1 {
-            app.agents_overview
+            app.threads
+                .overview
                 .selected_permission_profiles
                 .remove(&app.chat_widget.thread_id().unwrap());
             app.select_permission_profile(&mut server, selection.clone())
                 .await;
+            assert!(!app.reject_pending_permission_change());
         }
     }
     server.shutdown().await?;
@@ -719,16 +911,53 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
     .await?;
     let mut tui = make_test_tui()?;
     tui.pause_events();
+    let started = server.start_thread(&app.config).await?;
+    let startup = started.session.thread_id;
+    app.pending_startup_thread_start = true;
+    app.handle_startup_thread_started(&mut server, Ok(started))
+        .await?;
+    app.chat_widget.insert_str("Background draft");
     app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
         .await?;
+    assert_eq!(app.threads.overview.unused_startup_thread, None);
+    app.select_agents_overview_thread(&mut tui, &mut server, startup)
+        .await?;
+    assert_eq!(app.chat_widget.thread_id(), Some(startup));
+    app.chat_widget.set_model("gpt-local-choice");
+    app.start_fresh_session(
+        &mut tui,
+        &mut server,
+        FreshSessionStart::PreserveCurrentView(None),
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
     let first = app.chat_widget.thread_id().unwrap();
+    server
+        .thread_set_name(first, "Blank session".into())
+        .await?;
     app.chat_widget.insert_str("Keep this unsent draft");
     app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
         .await?;
     let other = app.chat_widget.thread_id().unwrap();
+    app.select_agents_overview_thread(&mut tui, &mut server, startup)
+        .await?;
+    assert_eq!(app.chat_widget.current_model(), "gpt-local-choice");
     app.select_agents_overview_thread(&mut tui, &mut server, first)
         .await?;
     assert_eq!(app.chat_widget.thread_id(), Some(first));
+    assert_eq!(
+        app.chat_widget.thread_name().as_deref(),
+        Some("Blank session")
+    );
+    assert!(recorded_params(&requests, "thread/resume").is_empty());
+    assert!(
+        recorded_params(&requests, "thread/unsubscribe")
+            .iter()
+            .all(|params| {
+                params["threadId"] != startup.to_string() && params["threadId"] != first.to_string()
+            })
+    );
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
         "Keep this unsent draft"
@@ -742,7 +971,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         server.thread_inject_items(id, vec![serde_json::from_value(serde_json::json!({
             "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "saved history"}]
         }))?]).await?;
-        app.agents_overview.blank_sessions.remove(&id);
+        app.threads.overview.blank_sessions.remove(&id);
     }
     for profile_id in [":read-only", ":workspace"] {
         app.select_agents_overview_thread(&mut tui, &mut server, first)
@@ -807,6 +1036,56 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
         "Keep this unsent draft"
     );
     assert!(recorded_params(&requests, "turn/start").is_empty());
+    app.select_agents_overview_thread(&mut tui, &mut server, startup)
+        .await?;
+    app.select_agents_overview_thread(&mut tui, &mut server, first)
+        .await?;
+    assert!(
+        server
+            .thread_settings_update(codex_app_server_protocol::ThreadSettingsUpdateParams {
+                thread_id: startup.to_string(),
+                approval_policy: Some(AskForApproval::OnRequest),
+                approvals_reviewer: Some(codex_app_server_protocol::ApprovalsReviewer::User),
+                permissions: Some(":read-only".into()),
+                model: Some("gpt-5.5".into()),
+                ..Default::default()
+            })
+            .await?
+    );
+    let settings = next_thread_settings_updated(&mut server, startup).await;
+    app.handle_app_server_event(
+        &server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::ThreadSettingsUpdated(settings),
+        )),
+    )
+    .await;
+    app.select_agents_overview_thread(&mut tui, &mut server, startup)
+        .await?;
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "Background draft"
+    );
+    assert_eq!(app.chat_widget.current_model(), "gpt-5.5");
+    let op = app
+        .chat_widget
+        .submit_user_message_as_plain_user_turn(crate::chatwidget::UserMessage::from("Hello"))
+        .expect("submit the first turn");
+    app.submit_thread_op(&mut server, startup, op).await?;
+    let turns = recorded_params(&requests, "turn/start");
+    let params = turns.last().expect("turn/start was sent");
+    assert_eq!(
+        (
+            &params["permissions"],
+            &params["approvalPolicy"],
+            &params["model"]
+        ),
+        (
+            &serde_json::Value::Null,
+            &serde_json::json!("on-request"),
+            &serde_json::json!("gpt-5.5")
+        )
+    );
     server.shutdown().await?;
     proxy.await??;
     Ok(())
@@ -872,7 +1151,7 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
             home.join("config.toml"),
             format!(
                 "approvals_reviewer = \"auto_review\"\nsandbox_mode = \"workspace-write\"\napproval_policy = \"on-request\"\nwindows.sandbox = \"unelevated\"\n[projects.{:?}]\ntrust_level = \"trusted\"\n",
-                source.canonicalize()?.display().to_string(),
+                codex_config::loader::project_trust_key(&source),
             ),
         )?;
         let manager =
@@ -913,9 +1192,6 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
         app.config.cwd = selected.cwd.clone().abs();
         app.chat_widget.windows_sandbox_local_server = cfg!(target_os = "windows");
         app.harness_overrides.cwd = Some(selected.cwd.clone());
-        app.cli_kv_overrides
-            .push(("features.worktrees".into(), TomlValue::Boolean(true)));
-        app.config.features.enable(Feature::Worktrees)?;
         trust_launch_folder(&mut app);
         let (mut server, requests, proxy) = start_recording_app_server_with_history(
             &app.config,
@@ -928,11 +1204,8 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
         .await?;
         let mut tui = make_test_tui()?;
         tui.pause_events();
-        let new_session = app.new_agents_overview_session(
-            &mut tui,
-            &mut server,
-            Some(selected.cwd.clone().abs()),
-        );
+        let new_session =
+            app.new_agents_overview_session(&mut tui, &mut server, Some(selected.cwd.clone()));
         let size = std::mem::size_of_val(&new_session);
         assert!(
             size < 64 * 1024,
@@ -952,6 +1225,17 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
         app.chat_widget
             .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
         Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::OpenPermissionsPopup)).await?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(event) = events.recv().await {
+                let loaded = matches!(&event, AppEvent::PermissionProfilesLoaded { .. });
+                Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+                if loaded {
+                    return Ok::<_, color_eyre::Report>(());
+                }
+            }
+            color_eyre::eyre::bail!("permissions menu event stream closed");
+        })
+        .await??;
         app.chat_widget.handle_key_event(KeyCode::Up.into());
         app.chat_widget.handle_key_event(KeyCode::Enter.into());
         while let Ok(event) = events.try_recv() {
@@ -1026,15 +1310,17 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
             .await?;
             let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
             app.chat_widget.show_bottom_pane_view(Box::new(view));
+            let host_project = app.backend_preference_context.local_cwd.clone();
             app.start_agents_overview_session(
                 &mut tui,
                 &mut failed_server,
-                Some(unused.cwd.clone().abs()),
+                Some(unused.cwd.clone()),
                 Some((manager.clone(), unused.clone())),
                 /*startup_draft*/ None,
             )
             .await?;
             assert_eq!(app.chat_widget.thread_id(), Some(second));
+            assert_eq!(app.backend_preference_context.local_cwd, host_project);
             assert_eq!(manager.owner(&unused.root).unwrap(), None);
             assert!(unused.root.exists());
             let rendered = crate::chatwidget::tests::helpers::render_bottom_popup(

@@ -11,6 +11,7 @@ use codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID;
 use codex_config::McpServerConfig;
 use codex_config::McpServerOAuthConfig;
 use codex_config::McpServerTransportConfig;
+use codex_config::types::OAuthCredentialsStoreMode;
 use codex_exec_server::CreateDirectoryOptions;
 use codex_features::Feature;
 use codex_protocol::config_types::WindowsSandboxLevel;
@@ -131,11 +132,14 @@ async fn local_mcp_startup_and_refresh_use_configured_http_client() -> Result<()
                         )])),
                         env_http_headers: None,
                         http_headers_helper: None,
+                        http_headers_helper_env_vars: None,
                     },
                     environment_id: DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
                     enabled: true,
                     required: false,
+                    startup_readiness: Default::default(),
                     supports_parallel_tool_calls: false,
+                    tool_input_schema_max_bytes: None,
                     omit_tools_from: None,
                     disabled_reason: None,
                     startup_timeout_sec: Some(Duration::from_secs(10)),
@@ -158,6 +162,7 @@ async fn local_mcp_startup_and_refresh_use_configured_http_client() -> Result<()
         .await?;
     wait_for_mcp_server(&fixture.codex, SERVER_NAME).await?;
 
+    let current_config = fixture.codex.config().await;
     let mut refreshed_config = fixture.config.clone();
     let mut servers = refreshed_config.mcp_servers.get().clone();
     let server = servers
@@ -175,11 +180,15 @@ async fn local_mcp_startup_and_refresh_use_configured_http_client() -> Result<()
         .mcp_servers
         .set(servers)
         .expect("test MCP servers should accept the refreshed configuration");
-    fixture.codex.refresh_runtime_config(refreshed_config).await;
+    let _ = fixture
+        .codex
+        .refresh_runtime_config(current_config, refreshed_config)
+        .await;
     let result = fixture
         .codex
         .call_mcp_tool(
             SERVER_NAME,
+            /*environment_id*/ None,
             "calendar_create_event",
             Some(json!({
                 "title": "Proxy refresh",
@@ -194,6 +203,22 @@ async fn local_mcp_startup_and_refresh_use_configured_http_client() -> Result<()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> {
+    check_skill_dependency_install(SKILL_TEST_NAME, OAuthCredentialsStoreMode::File).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_oauth_store_installs_skill_mcp_dependency_without_login() -> Result<()> {
+    check_skill_dependency_install(
+        "suite::mcp_startup_refresh_http_proxy::disabled_oauth_store_installs_skill_mcp_dependency_without_login",
+        OAuthCredentialsStoreMode::Disabled,
+    )
+    .await
+}
+
+async fn check_skill_dependency_install(
+    test_name: &str,
+    store_mode: OAuthCredentialsStoreMode,
+) -> Result<()> {
     skip_if_target_windows!(Ok(()), "requires native cross-OS skill paths");
     skip_if_no_network!(Ok(()));
 
@@ -238,7 +263,7 @@ async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> 
         drop(skill_callback_listener);
 
         let mut command = Command::new(std::env::current_exe()?);
-        command.arg("--exact").arg(SKILL_TEST_NAME);
+        command.arg("--exact").arg(test_name);
         for &key in codex_network_proxy::PROXY_ENV_KEYS {
             command.env_remove(key);
         }
@@ -261,10 +286,22 @@ async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> 
             .expect("mock proxy should record MCP OAuth requests");
         assert!(
             output.status.success(),
-            "subprocess test `{SKILL_TEST_NAME}` failed\nstdout:\n{}\nstderr:\n{}\nproxy requests:\n{requests:#?}",
+            "subprocess test `{test_name}` failed\nstdout:\n{}\nstderr:\n{}\nproxy requests:\n{requests:#?}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        if store_mode == OAuthCredentialsStoreMode::Disabled {
+            assert!(
+                requests.iter().all(|request| !matches!(
+                    request.url.path(),
+                    "/oauth-resource"
+                        | "/.well-known/oauth-authorization-server"
+                        | "/oauth/register"
+                )),
+                "unexpected OAuth during installation: {requests:#?}"
+            );
+            return Ok(());
+        }
         let registration_request = requests
             .iter()
             .find(|request| {
@@ -300,6 +337,7 @@ async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> 
                 .features
                 .enable(Feature::SkillMcpDependencyInstall)
                 .expect("test config should allow skill MCP dependency installation");
+            config.mcp_oauth_credentials_store_mode = store_mode;
             config.mcp_oauth_callback_port = Some(global_callback_port);
             if cfg!(target_os = "linux") {
                 config
@@ -361,6 +399,7 @@ async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> 
         turn_permission_fields(PermissionProfile::Disabled, fixture.config.cwd.as_path());
     let mut environments = local_selections(fixture.config.cwd.clone());
     environments.environments[0].config = EnvironmentConfigState::Ready(EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell: fixture.config.permissions.allow_login_shell,
         workspace_roots: environments.environments[0].workspace_roots.clone(),
         permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
@@ -369,6 +408,7 @@ async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> 
         windows_sandbox_type: fixture.config.permissions.windows_sandbox_type,
         use_legacy_landlock: fixture.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: Some(EnvironmentMcpPolicy {
             servers: Some(BTreeMap::from([(
                 SERVER_NAME.to_string(),
@@ -397,7 +437,7 @@ async fn skill_mcp_dependency_oauth_uses_configured_http_client() -> Result<()> 
                 },
             ])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(environments),
+                environments: Some(environments.into_requests()),
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,

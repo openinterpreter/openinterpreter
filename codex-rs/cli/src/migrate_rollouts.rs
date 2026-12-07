@@ -335,8 +335,7 @@ fn print_human_report(
         );
     }
     if mode == RolloutMigrationMode::DryRun && counts.eligible > 0 {
-        let command = codex_product_info::Product::current().command_name();
-        println!("Run `{command} migrate-rollouts --apply` to migrate eligible sessions.");
+        println!("Run `codex migrate-rollouts --apply` to migrate eligible sessions.");
     }
 
     if verbose {

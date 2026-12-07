@@ -11,6 +11,14 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::ThreadGoal;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::validate_thread_goal_objective;
+use codex_tools::CREATE_GOAL_TOOL_NAME;
+use codex_tools::GET_GOAL_TOOL_NAME;
+use codex_tools::GOALS_NAMESPACE;
+use codex_tools::ToolExposure;
+use codex_tools::UPDATE_GOAL_TOOL_NAME;
+use codex_tools::create_create_goal_tool;
+use codex_tools::create_get_goal_tool;
+use codex_tools::create_update_goal_tool;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -18,23 +26,19 @@ use crate::accounting::BudgetLimitedGoalDisposition;
 use crate::accounting::GoalAccountingState;
 use crate::analytics::GoalAnalytics;
 use crate::analytics::GoalEventAttribution;
-use crate::api::GoalService;
 use crate::events::GoalEventEmitter;
 use crate::metrics::GoalMetrics;
-use crate::spec::CREATE_GOAL_TOOL_NAME;
-use crate::spec::GET_GOAL_TOOL_NAME;
-use crate::spec::UPDATE_GOAL_TOOL_NAME;
-use crate::spec::create_create_goal_tool;
-use crate::spec::create_get_goal_tool;
-use crate::spec::create_update_goal_tool;
+use crate::runtime::GoalDaybreakSelection;
+use crate::runtime::GoalRuntimeHandle;
+use crate::steering::GOAL_OBJECTIVE_CONTEXT;
 
 #[derive(Clone)]
 pub(crate) struct GoalToolExecutor {
     pub(crate) execution_allowed: bool,
+    pub(crate) exposure: ToolExposure,
     kind: GoalToolKind,
     thread_id: ThreadId,
     state_db: Arc<codex_state::StateRuntime>,
-    goal_service: Arc<GoalService>,
     accounting_state: Arc<GoalAccountingState>,
     analytics: GoalAnalytics,
     event_emitter: GoalEventEmitter,
@@ -42,10 +46,10 @@ pub(crate) struct GoalToolExecutor {
     max_goal_token_budget: Option<i64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum GoalToolKind {
     Get,
-    Create,
+    Create(GoalRuntimeHandle),
     Update,
 }
 
@@ -80,7 +84,6 @@ impl GoalToolExecutor {
     pub(crate) fn get(
         thread_id: ThreadId,
         state_db: Arc<codex_state::StateRuntime>,
-        goal_service: Arc<GoalService>,
         accounting_state: Arc<GoalAccountingState>,
         analytics: GoalAnalytics,
         event_emitter: GoalEventEmitter,
@@ -88,10 +91,10 @@ impl GoalToolExecutor {
     ) -> Self {
         Self {
             kind: GoalToolKind::Get,
+            exposure: ToolExposure::Direct,
             execution_allowed: true,
             thread_id,
             state_db,
-            goal_service,
             accounting_state,
             analytics,
             event_emitter,
@@ -101,22 +104,20 @@ impl GoalToolExecutor {
     }
 
     pub(crate) fn create(
-        thread_id: ThreadId,
+        runtime: &GoalRuntimeHandle,
         state_db: Arc<codex_state::StateRuntime>,
-        goal_service: Arc<GoalService>,
-        accounting_state: Arc<GoalAccountingState>,
         analytics: GoalAnalytics,
         event_emitter: GoalEventEmitter,
         metrics: GoalMetrics,
         max_goal_token_budget: Option<i64>,
     ) -> Self {
         Self {
-            kind: GoalToolKind::Create,
+            kind: GoalToolKind::Create(runtime.clone()),
+            exposure: ToolExposure::Direct,
             execution_allowed: true,
-            thread_id,
+            thread_id: runtime.thread_id(),
             state_db,
-            goal_service,
-            accounting_state,
+            accounting_state: runtime.accounting_state(),
             analytics,
             event_emitter,
             metrics,
@@ -127,7 +128,6 @@ impl GoalToolExecutor {
     pub(crate) fn update(
         thread_id: ThreadId,
         state_db: Arc<codex_state::StateRuntime>,
-        goal_service: Arc<GoalService>,
         accounting_state: Arc<GoalAccountingState>,
         analytics: GoalAnalytics,
         event_emitter: GoalEventEmitter,
@@ -135,10 +135,10 @@ impl GoalToolExecutor {
     ) -> Self {
         Self {
             kind: GoalToolKind::Update,
+            exposure: ToolExposure::Direct,
             execution_allowed: true,
             thread_id,
             state_db,
-            goal_service,
             accounting_state,
             analytics,
             event_emitter,
@@ -148,39 +148,45 @@ impl GoalToolExecutor {
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for GoalToolExecutor {
+impl ToolExecutor for GoalToolExecutor {
+    fn exposure(&self) -> ToolExposure {
+        self.exposure
+    }
+
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(match self.kind {
+        let name = match self.kind {
             GoalToolKind::Get => GET_GOAL_TOOL_NAME,
-            GoalToolKind::Create => CREATE_GOAL_TOOL_NAME,
+            GoalToolKind::Create(_) => CREATE_GOAL_TOOL_NAME,
             GoalToolKind::Update => UPDATE_GOAL_TOOL_NAME,
-        })
+        };
+        ToolName::namespaced(GOALS_NAMESPACE, name)
+    }
+
+    fn supports_parallel_tool_calls(&self) -> bool {
+        matches!(self.kind, GoalToolKind::Get)
     }
 
     fn spec(&self) -> ToolSpec {
         match self.kind {
             GoalToolKind::Get => create_get_goal_tool(),
-            GoalToolKind::Create => create_create_goal_tool(),
+            GoalToolKind::Create(_) => create_create_goal_tool(),
             GoalToolKind::Update => create_update_goal_tool(),
         }
     }
 
     fn handle<'a>(
         &'a self,
-        invocation: ToolCall<'call>,
-    ) -> codex_extension_api::ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+        invocation: ToolCall<'a>,
+    ) -> codex_extension_api::ToolExecutorFuture<'a> {
         Box::pin(async move {
             if !self.execution_allowed {
                 return Err(FunctionCallError::RespondToModel(
                     "Goal tools require a persistent thread.".to_string(),
                 ));
             }
-            match self.kind {
+            match &self.kind {
                 GoalToolKind::Get => self.handle_get(invocation).await,
-                GoalToolKind::Create => self.handle_create(invocation).await,
+                GoalToolKind::Create(runtime) => self.handle_create(invocation, runtime).await,
                 GoalToolKind::Update => self.handle_update(invocation).await,
             }
         })
@@ -208,6 +214,7 @@ impl GoalToolExecutor {
     async fn handle_create(
         &self,
         invocation: ToolCall<'_>,
+        runtime: &GoalRuntimeHandle,
     ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
         let mut request: CreateGoalRequest = parse_arguments(invocation.function_arguments()?)?;
         request.objective = request.objective.trim().to_string();
@@ -217,6 +224,11 @@ impl GoalToolExecutor {
         validate_goal_budget(request.token_budget, self.max_goal_token_budget)
             .map_err(FunctionCallError::RespondToModel)?;
 
+        let _goal_state_permit = runtime
+            .goal_state_permit()
+            .await
+            .map_err(FunctionCallError::RespondToModel)?;
+        let thread = runtime.live_thread().await;
         let goal = self
             .state_db
             .thread_goals()
@@ -238,14 +250,35 @@ impl GoalToolExecutor {
         let turn_id = self
             .accounting_state
             .mark_current_turn_goal_active(goal.goal_id.clone());
-        self.metrics.record_created();
+        if let Some(thread) = thread {
+            let snapshot = if let Some(program) = thread
+                .active_turn_continuation_program(&invocation.turn_id)
+                .await
+            {
+                Some(GoalDaybreakSelection::Explicit(program))
+            } else {
+                thread
+                    .capture_originating_saved_goal_daybreak(&invocation.turn_id)
+                    .await
+                    .map(GoalDaybreakSelection::Saved)
+            };
+            runtime.set_daybreak_snapshot(&goal.goal_id, snapshot);
+            thread
+                .inject_untrusted_context_for_turn(
+                    &invocation.turn_id,
+                    GOAL_OBJECTIVE_CONTEXT,
+                    goal.objective.clone(),
+                )
+                .await;
+        }
+        self.metrics
+            .record_tool_created(invocation.codex_turn_metadata.as_deref());
         self.analytics.created(
             &goal,
             GoalEventAttribution::Turn(invocation.turn_id.as_str()),
         );
-        let goal_id = goal.goal_id.clone();
         let goal = protocol_goal_from_state(goal);
-        self.emit_goal_updated_from_tool_call(&invocation, turn_id, goal_id, goal.clone());
+        self.emit_goal_updated_from_tool_call(&invocation, turn_id, goal.clone());
         goal_response(Some(goal), CompletionBudgetReport::Omit)
     }
 
@@ -302,7 +335,6 @@ impl GoalToolExecutor {
                     "cannot update goal because this thread has no goal".to_string(),
                 )
             })?;
-        self.goal_service.observe_goal_completion(&goal).await;
         self.metrics
             .record_terminal_if_status_changed(previous_status, &goal);
         self.analytics.status_changed(
@@ -310,10 +342,9 @@ impl GoalToolExecutor {
             previous_status,
             GoalEventAttribution::Turn(invocation.turn_id.as_str()),
         );
-        let goal_id = goal.goal_id.clone();
         let goal = protocol_goal_from_state(goal);
         let turn_id = self.accounting_state.clear_current_turn_goal();
-        self.emit_goal_updated_from_tool_call(&invocation, turn_id, goal_id, goal.clone());
+        self.emit_goal_updated_from_tool_call(&invocation, turn_id, goal.clone());
         goal_response(
             Some(goal),
             if args.status == ThreadGoalStatus::Complete {
@@ -328,11 +359,10 @@ impl GoalToolExecutor {
         &self,
         invocation: &ToolCall<'_>,
         turn_id: Option<String>,
-        goal_id: String,
         goal: ThreadGoal,
     ) {
         self.event_emitter
-            .thread_goal_updated(invocation.call_id.clone(), turn_id, goal_id, goal);
+            .thread_goal_updated(invocation.call_id.clone(), turn_id, goal);
     }
 
     async fn account_active_goal_progress(
@@ -390,12 +420,10 @@ impl GoalToolExecutor {
                     goal.status,
                     budget_limited_goal_disposition,
                 );
-                let goal_id = goal.goal_id.clone();
                 let goal = protocol_goal_from_state(goal);
                 self.event_emitter.thread_goal_updated(
                     event_id.to_string(),
                     Some(turn_id),
-                    goal_id,
                     goal.clone(),
                 );
                 Some(goal)

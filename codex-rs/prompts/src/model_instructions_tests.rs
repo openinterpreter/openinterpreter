@@ -2,7 +2,6 @@
 
 use super::*;
 use codex_protocol::openai_models::ConfigShellToolType;
-use codex_protocol::openai_models::ModelInstructionsVariables;
 use codex_protocol::openai_models::ModelMessages;
 use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::TruncationPolicyConfig;
@@ -15,8 +14,6 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         description: None,
         default_reasoning_level: None,
         supported_reasoning_levels: vec![],
-        reasoning_control: Default::default(),
-        supports_reasoning_summaries: false,
         shell_type: ConfigShellToolType::UnifiedExec,
         visibility: ModelVisibility::List,
         supported_in_api: true,
@@ -46,8 +43,8 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         effective_context_window_percent: 95,
         experimental_supported_tools: vec![],
         input_modalities: vec![],
-        used_fallback_model_metadata: false,
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -59,19 +56,16 @@ fn test_model(model_messages: Option<ModelMessages>) -> ModelInfo {
         tool_mode: None,
         multi_agent_version: None,
         multi_agent_reasoning_effort: None,
+        multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
     }
 }
 
 #[test]
-fn renders_literal_templates_with_legacy_personality_inputs() {
+fn renders_literal_templates() {
     let template = "Hello {{ personality }}\n\n# Personality\n\nFixed instructions";
     let model = test_model(Some(ModelMessages {
-        instructions_template: Some(template.to_string()),
-        instructions_variables: Some(ModelInstructionsVariables {
-            personality_default: Some("default".to_string()),
-            personality_friendly: Some("friendly".to_string()),
-            personality_pragmatic: Some("pragmatic".to_string()),
-        }),
+        instructions_template: Some(template.into()),
         ..Default::default()
     }));
     assert_eq!(
@@ -90,7 +84,7 @@ fn missing_and_empty_templates_render_empty_but_retain_presence() {
         (Some(ModelMessages::default()), None),
         (
             Some(ModelMessages {
-                instructions_template: Some(String::new()),
+                instructions_template: Some("".into()),
                 ..Default::default()
             }),
             Some(""),

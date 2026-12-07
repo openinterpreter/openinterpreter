@@ -4,16 +4,27 @@
 //! and the ChatWidget copy of session settings, keeping persistence-heavy code out of the main app
 //! loop.
 
+use super::resume_preparation::RuntimeOverrides;
 use super::*;
+#[cfg(test)]
 use codex_config::ConfigLayerSource;
+use futures::TryFutureExt;
 
 async fn build_config_on_runtime_worker(
     builder: ConfigBuilder,
+    application_network_policy: codex_http_client::NetworkPolicy,
     error_context: String,
 ) -> Result<Config> {
     // Tokio stores the task output inline even when it boxes the future. Keep the large
     // Config off the caller's stack while Tokio allocates the task during session switches.
-    match tokio::spawn(async move { builder.build().await.map(Box::new) }).await {
+    match tokio::spawn(async move {
+        builder.build().await.map(|mut config| {
+            config.application_network_policy = application_network_policy;
+            Box::new(config)
+        })
+    })
+    .await
+    {
         Ok(build_result) => build_result.map(|config| *config).wrap_err(error_context),
         Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
         Err(err) => Err(err).wrap_err_with(|| format!("{error_context} task failed")),
@@ -23,24 +34,26 @@ async fn build_config_on_runtime_worker(
 pub(super) fn resume_model_settings_for_overrides(
     config: &Config,
     harness_overrides: &ConfigOverrides,
+    launch: Option<&crate::app_server_session::StartupLaunchChoices>,
 ) -> crate::app_server_session::ResumeModelSettings {
-    let has_layer_override = config.config_layer_stack.layers_high_to_low().any(|layer| {
-        matches!(
-            &layer.name,
-            ConfigLayerSource::SessionFlags
-                | ConfigLayerSource::User {
-                    profile: Some(_),
-                    ..
-                }
-        ) && ["model", "model_provider", "model_reasoning_effort"]
-            .iter()
-            .any(|key| layer.config.get(*key).is_some())
-    });
-    if harness_overrides.model.is_some()
+    if let Some(launch) = launch.filter(|choices| choices.accepted_model_migration) {
+        return crate::app_server_session::ResumeModelSettings::Launch {
+            model: launch.model.clone(),
+            effort: launch.effort.clone(),
+        };
+    }
+    let selected = |key| crate::app_server_session::launch_value(&config.config_layer_stack, key);
+    let model = harness_overrides
+        .model
+        .clone()
+        .or_else(|| selected("model")?.as_str().map(str::to_owned));
+    let effort = selected("model_reasoning_effort").map(|value| serde_json::json!(value));
+    if model.is_some()
+        || effort.is_some()
         || harness_overrides.model_provider.is_some()
-        || has_layer_override
+        || selected("model_provider").is_some()
     {
-        crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig
+        crate::app_server_session::ResumeModelSettings::Launch { model, effort }
     } else {
         crate::app_server_session::ResumeModelSettings::RestoreFromThread
     }
@@ -50,53 +63,110 @@ pub(super) fn has_explicit_resume_permission_override(
     config: &Config,
     overrides: &ConfigOverrides,
 ) -> bool {
-    overrides.approval_policy.is_some()
-        || overrides.approvals_reviewer.is_some()
-        || overrides.sandbox_mode.is_some()
-        || overrides.permission_profile.is_some()
-        || overrides.default_permissions.is_some()
-        || !overrides.additional_writable_roots.is_empty()
-        || overrides.workspace_roots.is_some()
-        || config.config_layer_stack.layers_high_to_low().any(|layer| {
-            matches!(
-                &layer.name,
-                ConfigLayerSource::SessionFlags
-                    | ConfigLayerSource::User {
-                        profile: Some(_),
-                        ..
-                    }
-            ) && [
-                "approval_policy",
-                "approvals_reviewer",
-                "sandbox_mode",
-                "default_permissions",
-                "permissions",
-                "network",
-                "sandbox_workspace_write",
-            ]
-            .iter()
-            .any(|key| layer.config.get(*key).is_some())
-        })
+    // A directory choice is supported remotely even when permission overrides are not.
+    let selected = crate::resume_permissions::ResumePermissions::from_overrides(
+        config,
+        &ConfigOverrides {
+            cwd: None,
+            ..overrides.clone()
+        },
+    );
+    selected.approval_policy
+        || selected.approvals_reviewer
+        || selected.profile
+        || selected.workspace_roots
+}
+
+impl RuntimeOverrides {
+    fn explicit_permissions(&self) -> crate::resume_permissions::ResumePermissions {
+        crate::resume_permissions::ResumePermissions {
+            approvals_reviewer: self.approvals_reviewer.is_some(),
+            approval_policy: matches!(
+                self.approval_policy,
+                Some(RuntimeApprovalPolicyOverride::Explicit(_))
+            ),
+            profile: self.permission_profile.as_ref().is_some_and(|profile| {
+                profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
+            }),
+            workspace_roots: false,
+            confirm_preset: false,
+        }
+    }
+
+    pub(super) fn resume_permissions(
+        &self,
+        config: &Config,
+        harness: &ConfigOverrides,
+    ) -> crate::resume_permissions::ResumePermissions {
+        let mut selected =
+            crate::resume_permissions::ResumePermissions::from_overrides(config, harness);
+        let explicit = self.explicit_permissions();
+        selected.approvals_reviewer |= explicit.approvals_reviewer;
+        selected.approval_policy |= explicit.approval_policy;
+        selected.profile |= explicit.profile;
+        selected
+    }
 }
 
 impl App {
+    pub(super) fn resume_permission_overrides(
+        &self,
+        config: &Config,
+    ) -> crate::resume_permissions::ResumePermissions {
+        self.runtime_overrides()
+            .resume_permissions(config, &self.harness_overrides)
+    }
+
     pub(super) async fn rebuild_config_for_cwd(&self, cwd: PathBuf) -> Result<Config> {
-        let mut overrides = self.harness_overrides.clone();
-        overrides.cwd = Some(cwd.clone());
-        let cwd_display = cwd.display().to_string();
-        let builder = ConfigBuilder::default()
-            .codex_home(self.config.codex_home.to_path_buf())
-            .cli_overrides(self.cli_kv_overrides.clone())
-            .harness_overrides(overrides)
-            .loader_overrides(self.loader_overrides.clone())
-            .cloud_config_bundle(self.cloud_config_bundle.clone());
-        build_config_on_runtime_worker(
-            builder,
-            format!("Failed to rebuild config for cwd {cwd_display}"),
+        self.rebuild_config_for_cwd_from(
+            &self.config,
+            &self.local_settings,
+            &self.app_server_target,
+            cwd,
         )
         .await
     }
 
+    pub(super) fn rebuild_config_for_cwd_from(
+        &self,
+        base: &Config,
+        local: &crate::local_settings::LocalSettings,
+        target: &AppServerTarget,
+        cwd: PathBuf,
+    ) -> impl std::future::Future<Output = Result<Config>> + use<> {
+        let mut overrides = self.harness_overrides.clone();
+        overrides.cwd = Some(cwd.clone());
+        let cwd_display = cwd.display().to_string();
+        // A remote app server's execution config can name a home on another machine.
+        let codex_home = if target.uses_remote_workspace() {
+            &local.codex_home
+        } else {
+            &base.codex_home
+        };
+        let builder = ConfigBuilder::default()
+            .codex_home(codex_home.to_path_buf())
+            .cli_overrides(self.cli_kv_overrides.clone())
+            .harness_overrides(overrides)
+            .loader_overrides(self.loader_overrides.clone())
+            .cloud_config_bundle(self.cloud_config_bundle.clone());
+        // Reloading client preferences must not replace the remote server's provider definitions.
+        let remote_providers = target
+            .uses_remote_workspace()
+            .then(|| base.model_providers.clone());
+        build_config_on_runtime_worker(
+            builder,
+            base.application_network_policy.clone(),
+            format!("Failed to rebuild config for cwd {cwd_display}"),
+        )
+        .map_ok(move |mut config| {
+            if let Some(providers) = remote_providers {
+                config.model_providers = providers;
+            }
+            config
+        })
+    }
+
+    #[cfg(test)]
     pub(super) async fn rebuild_config_for_permission_profile(
         &self,
         profile_id: &str,
@@ -114,11 +184,14 @@ impl App {
             .cloud_config_bundle(self.cloud_config_bundle.clone());
         build_config_on_runtime_worker(
             builder,
+            self.config.application_network_policy.clone(),
             format!("Failed to rebuild config for permission profile {profile_id}"),
         )
         .await
     }
 
+    // Local setup for startup fixtures; connected selections always use the server below.
+    #[cfg(test)]
     pub(super) async fn apply_permission_profile_selection(
         &mut self,
         selection: PermissionProfileSelection,
@@ -213,10 +286,13 @@ impl App {
         }
         self.chat_widget.set_permission_network(network);
         if let Some(thread_id) = self.chat_widget.thread_id() {
-            self.agents_overview
+            self.threads
+                .overview
                 .selected_permission_profiles
                 .insert(thread_id, profile_id.clone());
         }
+        self.runtime_approvals_reviewer_override =
+            approvals_reviewer.or(self.runtime_approvals_reviewer_override);
         self.runtime_permission_profile_override =
             Some(RuntimePermissionProfileOverride::from_config(&self.config));
         self.sync_active_thread_permission_settings_to_cached_session()
@@ -233,7 +309,6 @@ impl App {
                 /*summary*/ None,
                 /*service_tier*/ None,
                 /*collaboration_mode*/ None,
-                /*personality*/ None,
             )));
         self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
             history_cell::new_info_event(
@@ -247,23 +322,11 @@ impl App {
     pub(super) async fn select_permission_profile(
         &mut self,
         app_server: &mut AppServerSession,
-        selection: PermissionProfileSelection,
+        mut selection: PermissionProfileSelection,
     ) {
         if self.reject_pending_permission_change() {
-            return;
-        }
-        if (self.chat_widget.thread_id().is_none() && selection.profile_id.starts_with(':'))
-            || (app_server.thread_params_mode()
-                == crate::app_server_session::ThreadParamsMode::Embedded
-                && self
-                    .config
-                    .custom_permission_profiles
-                    .iter()
-                    .any(|profile| profile.id == selection.profile_id))
-        {
-            if self.apply_permission_profile_selection(selection).await {
-                self.chat_widget.submit_initial_user_message_if_pending();
-            }
+            self.chat_widget
+                .retain_input_after_failed_permission_selection();
             return;
         }
         let Some(thread_id) = self.chat_widget.thread_id() else {
@@ -274,29 +337,25 @@ impl App {
             );
             return;
         };
-        if !selection.profile_id.starts_with(':')
-            && self.chat_widget.is_user_turn_pending_or_running()
-        {
-            self.chat_widget
-                .retain_input_after_failed_permission_selection();
-            self.chat_widget.add_error_message(
-                "Wait for the current turn to finish before changing permissions.".into(),
-            );
-            return;
-        }
         let config = self.chat_widget.config_ref();
-        if config
-            .permissions
-            .active_permission_profile()
-            .is_some_and(|profile| profile.id == selection.profile_id)
-            && selection
-                .approval_policy
-                .is_none_or(|policy| config.permissions.approval_policy.value() == policy.to_core())
+        let already_selected = !self
+            .threads
+            .overview
+            .requested_permission_profiles
+            .contains_key(&thread_id)
+            && config
+                .permissions
+                .active_permission_profile()
+                .is_some_and(|profile| profile.id == selection.profile_id)
+            && selection.approval_policy.is_none_or(|policy| {
+                config.permissions.approval_policy.value() == policy.to_core()
+            })
             && selection
                 .approvals_reviewer
-                .is_none_or(|reviewer| config.approvals_reviewer == reviewer)
-        {
-            self.agents_overview
+                .is_none_or(|reviewer| config.approvals_reviewer == reviewer);
+        if already_selected && selection.profile_id.starts_with(':') {
+            self.threads
+                .overview
                 .selected_permission_profiles
                 .insert(thread_id, selection.profile_id);
             self.chat_widget.submit_initial_user_message_if_pending();
@@ -311,11 +370,33 @@ impl App {
         };
         match app_server.thread_settings_update(params).await {
             Ok(true) => {
-                self.agents_overview
+                // Omission preserves the active value on update, but uses defaults on start.
+                // Retain effective intent across consecutive requests before confirmation.
+                let previous = self
+                    .threads
+                    .overview
+                    .requested_permission_profiles
+                    .get(&thread_id);
+                selection.approval_policy = selection
+                    .approval_policy
+                    .or_else(|| previous.and_then(|profile| profile.approval_policy))
+                    .or(Some(config.permissions.approval_policy.value().into()));
+                selection.approvals_reviewer = selection
+                    .approvals_reviewer
+                    .or_else(|| previous.and_then(|profile| profile.approvals_reviewer))
+                    .or(Some(config.approvals_reviewer));
+                self.threads
+                    .overview
                     .selected_permission_profiles
                     .insert(thread_id, selection.profile_id.clone());
-                self.pending_server_profiles
-                    .insert(thread_id, selection.clone());
+                // Custom profiles still go to the server so edited definitions are reloaded.
+                // An unchanged selection may not emit a settings notification.
+                if !already_selected {
+                    self.threads
+                        .overview
+                        .requested_permission_profiles
+                        .insert(thread_id, selection.clone());
+                }
                 self.chat_widget.add_info_message(
                     format!(
                         "Permission selection requested: {}",
@@ -341,11 +422,11 @@ impl App {
     }
 
     pub(super) fn reject_pending_permission_change(&mut self) -> bool {
-        if self
-            .chat_widget
-            .thread_id()
-            .is_some_and(|thread_id| self.pending_server_profiles.contains_key(&thread_id))
-        {
+        if self.chat_widget.thread_id().is_some_and(|thread_id| {
+            self.threads
+                .pending_server_profiles
+                .contains_key(&thread_id)
+        }) {
             self.chat_widget.add_error_message(
                 "Wait for permissions to update before changing permissions.".into(),
             );
@@ -356,6 +437,7 @@ impl App {
 
     pub(super) fn reject_pending_permission_root_switch(&mut self) -> bool {
         if !self
+            .threads
             .pending_server_profiles
             .keys()
             .any(|thread_id| !self.thread_unavailable(*thread_id))
@@ -367,18 +449,35 @@ impl App {
         true
     }
 
-    pub(super) fn confirmed_server_profile(
+    pub(super) fn selected_server_profile(
         &self,
         thread_id: ThreadId,
     ) -> Option<PermissionProfileSelection> {
         if self.chat_widget.thread_id() != Some(thread_id) {
             return None;
         }
+        if let Some(selection) = self
+            .threads
+            .overview
+            .requested_permission_profiles
+            .get(&thread_id)
+        {
+            return Some(selection.clone());
+        }
+        if self.app_server_target.thread_params_mode()
+            == crate::app_server_session::ThreadParamsMode::Remote
+        {
+            return None;
+        }
         let config = self.chat_widget.config_ref();
         let active = config.permissions.active_permission_profile()?;
         if active.id.starts_with(':')
-            || (self.app_server_target.thread_params_mode()
-                == crate::app_server_session::ThreadParamsMode::Embedded
+            || (self
+                .threads
+                .overview
+                .selected_permission_profiles
+                .get(&thread_id)
+                != Some(&active.id)
                 && self
                     .config
                     .custom_permission_profiles
@@ -395,21 +494,81 @@ impl App {
         })
     }
 
+    /// Adopt authoritative widget settings before deriving overrides for subsequent turns.
+    pub(super) fn adopt_server_permissions(&mut self) {
+        self.chat_widget.set_permission_network(/*network*/ None);
+        self.config.permissions = self.chat_widget.config_ref().permissions.clone();
+        self.config.approvals_reviewer = self.chat_widget.config_ref().approvals_reviewer;
+        self.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
+            self.config.permissions.approval_policy.value().into(),
+        ));
+        self.runtime_approvals_reviewer_override = if self
+            .config
+            .permissions
+            .active_permission_profile()
+            .is_some_and(|profile| profile.id.starts_with(':'))
+        {
+            Some(self.config.approvals_reviewer)
+        } else {
+            self.runtime_approvals_reviewer_override
+                .filter(|reviewer| *reviewer == self.config.approvals_reviewer)
+        };
+        self.runtime_permission_profile_override =
+            Some(RuntimePermissionProfileOverride::from_config(&self.config));
+    }
+
+    pub(super) fn adopt_inherited_server_selection(&mut self) {
+        if let Some(thread_id) = self.chat_widget.thread_id()
+            && let Some(active) = self
+                .chat_widget
+                .config_ref()
+                .permissions
+                .active_permission_profile()
+        {
+            self.threads
+                .overview
+                .selected_permission_profiles
+                .insert(thread_id, active.id);
+        }
+        self.adopt_server_permissions();
+    }
+
     pub(super) async fn refresh_in_memory_config_from_disk(&mut self) -> Result<()> {
         let mut config = self
             .rebuild_config_for_cwd(self.chat_widget.config_ref().cwd.to_path_buf())
             .await?;
-        self.apply_runtime_policy_overrides(&mut config, RuntimePolicyOverrideScope::All);
-        self.local_settings = self.local_settings.reloaded(&config);
+        self.apply_runtime_policy_overrides(&mut config, RuntimePolicyOverrideScope::All)?;
+        self.local_settings = self.local_settings.reloaded(&config.config_layer_stack)?;
         self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
-        // Other preferences have runtime caches and are adopted when the widget is replaced.
+        // Copy preferences read directly by the live widget. Other preferences have runtime
+        // caches and are adopted when the widget is replaced.
+        let terminal_width = self.transcript_reflow.last_observed_width();
+        let previous_width = terminal_width.map(|width| self.chat_widget.history_wrap_width(width));
+        self.chat_widget.local_settings.tui.max_conversation_width =
+            self.local_settings.tui.max_conversation_width;
+        // A config reload can change the wrap width without a terminal resize.
+        if previous_width != terminal_width.map(|width| self.chat_widget.history_wrap_width(width))
+        {
+            self.transcript_reflow.schedule_immediate();
+            self.chat_widget.request_redraw();
+        }
         self.chat_widget
             .local_settings
             .tui
             .terminal_resize_reflow_max_rows =
             self.local_settings.tui.terminal_resize_reflow_max_rows;
+        self.chat_widget.local_settings.tui.session_picker_view =
+            self.local_settings.tui.session_picker_view;
+        self.chat_widget.local_settings.tui.resume_cwd = self.local_settings.tui.resume_cwd;
+        self.chat_widget.local_settings.tui.status_line_provider =
+            self.local_settings.tui.status_line_provider.clone();
         self.config = config;
-        self.chat_widget.sync_plugin_mentions_config(&self.config);
+        self.refresh_transcript_document_links();
+        self.thread_views
+            .current_mut()
+            .chat_widget
+            .sync_plugin_mentions_config(&self.config);
+        self.chat_widget.refresh_status_line();
         Ok(())
     }
 
@@ -437,9 +596,8 @@ impl App {
                     setting,
                     "failed to refresh effective config after an overridden write"
                 );
-                let product_name = codex_product_info::Product::current().short_display_name();
                 self.chat_widget.add_error_message(format!(
-                    "{setting} were saved, but {product_name} could not refresh the effective config: {err}"
+                    "{setting} were saved, but Codex could not refresh the effective config: {err}"
                 ));
                 None
             }
@@ -447,17 +605,21 @@ impl App {
     }
 
     pub(super) async fn rebuild_config_for_resume_or_fallback(
-        &mut self,
-        current_cwd: &Path,
+        &self,
         resume_cwd: PathBuf,
+        fallback: (&Config, &crate::local_settings::LocalSettings),
+        target: &AppServerTarget,
     ) -> Result<(Config, crate::local_settings::LocalSettings)> {
-        match self.rebuild_config_for_cwd(resume_cwd.clone()).await {
+        match self
+            .rebuild_config_for_cwd_from(fallback.0, fallback.1, target, resume_cwd.clone())
+            .await
+        {
             Ok(config) => {
-                let local_settings = self.local_settings.reloaded(&config);
+                let local_settings = fallback.1.reloaded(&config.config_layer_stack)?;
                 Ok((config, local_settings))
             }
             Err(err) => {
-                if crate::session_resume::cwds_differ(current_cwd, &resume_cwd) {
+                if crate::session_resume::cwds_differ(fallback.0.cwd.as_path(), &resume_cwd) {
                     Err(err)
                 } else {
                     let resume_cwd_display = resume_cwd.display().to_string();
@@ -466,7 +628,7 @@ impl App {
                         cwd = %resume_cwd_display,
                         "failed to rebuild config for same-cwd resume; using current in-memory config"
                     );
-                    Ok((self.config.clone(), self.local_settings.clone()))
+                    Ok((fallback.0.clone(), fallback.1.clone()))
                 }
             }
         }
@@ -476,8 +638,23 @@ impl App {
         &mut self,
         config: &mut Config,
         scope: RuntimePolicyOverrideScope,
-    ) {
-        if let Some(policy) = self.runtime_approval_policy_override
+    ) -> Result<()> {
+        self.apply_runtime_policy_overrides_from(
+            config,
+            scope,
+            self.config.approvals_reviewer,
+            &self.runtime_overrides(),
+        )
+    }
+
+    pub(super) fn apply_runtime_policy_overrides_from(
+        &mut self,
+        config: &mut Config,
+        scope: RuntimePolicyOverrideScope,
+        restored_reviewer: ApprovalsReviewer,
+        runtime: &RuntimeOverrides,
+    ) -> Result<()> {
+        if let Some(policy) = runtime.approval_policy
             && (scope == RuntimePolicyOverrideScope::All
                 || matches!(policy, RuntimeApprovalPolicyOverride::Explicit(_)))
             && let Err(err) = config
@@ -485,27 +662,34 @@ impl App {
                 .approval_policy
                 .set(policy.policy().to_core())
         {
+            if scope == RuntimePolicyOverrideScope::ExplicitOnly {
+                return Err(err).wrap_err("Failed to carry forward approval policy override");
+            }
             tracing::warn!(%err, "failed to carry forward approval policy override");
             self.chat_widget.add_error_message(format!(
                 "Failed to carry forward approval policy override: {err}"
             ));
         }
-        if let Some(profile_override) = self.runtime_permission_profile_override.as_ref()
-            && (scope == RuntimePolicyOverrideScope::All
-                || profile_override.turn_override
-                    == RuntimePermissionProfileTurnOverride::LegacySandbox)
-        {
-            match config
+        let profile_override = runtime.permission_profile.as_ref().filter(|profile| {
+            scope == RuntimePolicyOverrideScope::All
+                || profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
+        });
+        if let Some(reviewer) = runtime.approvals_reviewer.or_else(|| {
+            profile_override
+                .filter(|profile| {
+                    profile.turn_override == RuntimePermissionProfileTurnOverride::Preserve
+                })
+                .map(|_| restored_reviewer)
+        }) {
+            config
                 .config_layer_stack
                 .requirements()
                 .approvals_reviewer
-                .can_set(&profile_override.approvals_reviewer)
-            {
-                Ok(()) => config.approvals_reviewer = profile_override.approvals_reviewer,
-                Err(error) => self.chat_widget.add_error_message(format!(
-                    "Failed to carry forward approvals reviewer: {error}"
-                )),
-            }
+                .can_set(&reviewer)
+                .wrap_err("Failed to carry forward approvals reviewer")?;
+            config.approvals_reviewer = reviewer;
+        }
+        if let Some(profile_override) = profile_override {
             match config
                 .permissions
                 .set_permission_profile_from_session_snapshot(
@@ -518,6 +702,10 @@ impl App {
                     config.permissions.network = profile_override.network.clone();
                 }
                 Err(err) => {
+                    if scope == RuntimePolicyOverrideScope::ExplicitOnly {
+                        return Err(err)
+                            .wrap_err("Failed to carry forward permission profile override");
+                    }
                     tracing::warn!(%err, "failed to carry forward permission profile override");
                     self.chat_widget.add_error_message(format!(
                         "Failed to carry forward permission profile override: {err}"
@@ -525,6 +713,7 @@ impl App {
                 }
             }
         }
+        Ok(())
     }
 
     pub(super) fn set_approvals_reviewer_in_app_and_widget(&mut self, reviewer: ApprovalsReviewer) {
@@ -761,12 +950,16 @@ impl App {
             self.chat_widget.add_memories_enable_notice();
         }
         if approvals_reviewer_override.is_some() {
+            self.runtime_approvals_reviewer_override = approvals_reviewer_override;
             self.set_approvals_reviewer_in_app_and_widget(self.config.approvals_reviewer);
         }
         if approval_policy_override.is_some() {
-            self.chat_widget.set_approval_policy(AskForApproval::from(
-                self.config.permissions.approval_policy.value(),
-            ));
+            self.thread_views
+                .current_mut()
+                .chat_widget
+                .set_approval_policy(AskForApproval::from(
+                    self.config.permissions.approval_policy.value(),
+                ));
         }
         let permission_profile_override_value = permission_profile_override
             .is_some()
@@ -789,6 +982,7 @@ impl App {
                 .add_error_message(format!("Failed to enable Approve for me: {err}"));
         }
         if permission_profile_override.is_some() {
+            self.runtime_approvals_reviewer_override = Some(self.config.approvals_reviewer);
             self.runtime_permission_profile_override =
                 Some(RuntimePermissionProfileOverride::from_config(&self.config));
         }
@@ -815,7 +1009,6 @@ impl App {
                 /*summary*/ None,
                 /*service_tier*/ None,
                 /*collaboration_mode*/ None,
-                /*personality*/ None,
             );
             let replay_state_op =
                 ThreadEventStore::op_can_change_pending_replay_state(&op).then(|| op.clone());
@@ -1038,28 +1231,26 @@ impl App {
             })
     }
 
-    pub(super) fn resume_model_settings(&self) -> crate::app_server_session::ResumeModelSettings {
-        resume_model_settings_for_overrides(&self.config, &self.harness_overrides)
+    pub(super) fn resume_model_settings(
+        &self,
+        config: &Config,
+    ) -> crate::app_server_session::ResumeModelSettings {
+        resume_model_settings_for_overrides(config, &self.harness_overrides, /*launch*/ None)
     }
 
-    pub(super) fn reject_remote_resume_permission_override(&mut self, config: &Config) -> bool {
-        if self.app_server_target.thread_params_mode()
-            != crate::app_server_session::ThreadParamsMode::Remote
-        {
+    pub(super) fn reject_remote_resume_permission_override(
+        &mut self,
+        config: &Config,
+        target: &AppServerTarget,
+        runtime: &RuntimeOverrides,
+    ) -> bool {
+        if target.thread_params_mode() != crate::app_server_session::ThreadParamsMode::Remote {
             return false;
         }
         let explicitly_selected =
             has_explicit_resume_permission_override(config, &self.harness_overrides)
-                || matches!(
-                    self.runtime_approval_policy_override,
-                    Some(RuntimeApprovalPolicyOverride::Explicit(_))
-                )
-                || self
-                    .runtime_permission_profile_override
-                    .as_ref()
-                    .is_some_and(|profile| {
-                        profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
-                    });
+                || runtime.explicit_permissions()
+                    != crate::resume_permissions::ResumePermissions::default();
         if explicitly_selected {
             self.add_agents_overview_error(
                 "Permission overrides are not supported when resuming a remote task.".into(),
@@ -1199,6 +1390,7 @@ impl App {
             return;
         }
 
+        self.runtime_approvals_reviewer_override = Some(self.config.approvals_reviewer);
         self.runtime_permission_profile_override =
             Some(RuntimePermissionProfileOverride::from_config(&self.config));
         self.sync_active_thread_permission_settings_to_cached_session()
@@ -1216,7 +1408,6 @@ impl App {
             /*summary*/ None,
             /*service_tier*/ None,
             /*collaboration_mode*/ None,
-            /*personality*/ None,
         );
         let replay_state_op =
             ThreadEventStore::op_can_change_pending_replay_state(&op).then(|| op.clone());
@@ -1418,7 +1609,10 @@ mod tests {
             effort: ReasoningEffortConfig::Ultra,
             description: "Ultra reasoning".to_string(),
         }];
-        app.model_catalog = Arc::new(ModelCatalog::new(vec![preset]));
+        app.model_catalog = Arc::new(ModelCatalog::new(
+            vec![preset],
+            Some(app.config.model_provider_id.clone()),
+        ));
 
         let default_effort =
             app.on_apply_advanced_reasoning("ultra-only", ReasoningEffortConfig::Ultra);
@@ -1540,7 +1734,7 @@ mod tests {
         let mut app = make_test_app().await;
 
         assert_eq!(
-            app.resume_model_settings(),
+            app.resume_model_settings(&app.config),
             crate::app_server_session::ResumeModelSettings::RestoreFromThread
         );
         let profile_path = test_path_buf("/tmp/work.config.toml").abs();
@@ -1550,15 +1744,24 @@ mod tests {
         for (key, expected) in [
             (
                 "model",
-                crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig,
+                crate::app_server_session::ResumeModelSettings::Launch {
+                    model: Some("value".into()),
+                    effort: None,
+                },
             ),
             (
                 "model_provider",
-                crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig,
+                crate::app_server_session::ResumeModelSettings::Launch {
+                    model: None,
+                    effort: None,
+                },
             ),
             (
                 "model_reasoning_effort",
-                crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig,
+                crate::app_server_session::ResumeModelSettings::Launch {
+                    model: None,
+                    effort: Some("value".into()),
+                },
             ),
             (
                 "sandbox_mode",
@@ -1578,12 +1781,12 @@ mod tests {
                 Default::default(),
             )
             .expect("session flags layer stack");
-            assert_eq!(app.resume_model_settings(), expected);
+            assert_eq!(app.resume_model_settings(&app.config), expected);
 
             app.config.config_layer_stack = ConfigLayerStack::default()
                 .with_user_config_profile(&profile_path, Some(&profile), config)
                 .expect("user config profile layer stack");
-            assert_eq!(app.resume_model_settings(), expected);
+            assert_eq!(app.resume_model_settings(&app.config), expected);
         }
 
         app.config.config_layer_stack = ConfigLayerStack::default()
@@ -1596,14 +1799,54 @@ mod tests {
             )
             .expect("user config layer stack");
         assert_eq!(
-            app.resume_model_settings(),
+            app.resume_model_settings(&app.config),
             crate::app_server_session::ResumeModelSettings::RestoreFromThread
         );
 
+        let cli = vec![("model_reasoning_effort".to_string(), TomlValue::from("low"))];
+        app.config.config_layer_stack = ConfigLayerStack::new(
+            vec![
+                ConfigLayerEntry::new(
+                    ConfigLayerSource::SessionFlags,
+                    codex_config::build_cli_overrides_layer(&cli),
+                ),
+                ConfigLayerEntry::new(
+                    ConfigLayerSource::LegacyManagedConfigTomlFromMdm,
+                    toml::from_str("model_reasoning_effort = 'high'").unwrap(),
+                ),
+            ],
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let launch = crate::app_server_session::StartupLaunchChoices::from_launch(
+            &cli,
+            &app.harness_overrides,
+            &app.loader_overrides,
+            &app.config.config_layer_stack,
+        );
+        assert_eq!(launch.effort, None);
+        for settings in [
+            super::resume_model_settings_for_overrides(
+                &app.config,
+                &app.harness_overrides,
+                Some(&launch),
+            ),
+            app.resume_model_settings(&app.config),
+        ] {
+            assert_eq!(
+                settings,
+                crate::app_server_session::ResumeModelSettings::RestoreFromThread
+            );
+        }
+
         app.harness_overrides.model_provider = Some("custom-provider".to_string());
         assert_eq!(
-            app.resume_model_settings(),
-            crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig
+            app.resume_model_settings(&app.config),
+            crate::app_server_session::ResumeModelSettings::Launch {
+                model: None,
+                effort: None
+            }
         );
     }
 
@@ -1707,6 +1950,78 @@ enabled = false
     }
 
     #[tokio::test]
+    async fn new_session_and_config_rebuilds_keep_the_live_application_network_policy() -> Result<()>
+    {
+        use codex_http_client::ClientRouteClass;
+        use codex_http_client::DestinationPolicy;
+        use codex_http_client::HttpError;
+        use codex_http_client::NetworkPolicyController;
+        use codex_http_client::NetworkPolicyDenied;
+        use wiremock::Mock;
+        use wiremock::MockServer;
+        use wiremock::ResponseTemplate;
+        use wiremock::matchers::method;
+
+        let mut app = make_test_app().await;
+        let codex_home = tempdir()?;
+        app.config.codex_home = codex_home.path().to_path_buf().abs();
+        let controller = NetworkPolicyController::default();
+        let denied = DestinationPolicy::Restricted {
+            allowed_hosts: Default::default(),
+        };
+        assert!(controller.publish(controller.policy().revision(), denied.clone()));
+        app.config.application_network_policy = controller.policy();
+        let app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        app.refresh_in_memory_config_from_disk().await?;
+        let (new_config, _, _) = app.load_new_session_config(&app_server).await?;
+        let permission_config = app
+            .rebuild_config_for_permission_profile(":workspace")
+            .await?;
+        let pet_url =
+            "https://persistent.oaistatic.com/codex/pets/v1/dewey-spritesheet-v4.webp".parse()?;
+        for config in [&app.config, &new_config, &permission_config] {
+            assert_eq!(config.application_network_policy, controller.policy());
+            assert_eq!(
+                config
+                    .http_client_factory()
+                    .network_policy()
+                    .acquire(&pet_url)
+                    .map(|_| ()),
+                Err(NetworkPolicyDenied::Destination),
+            );
+        }
+        let client = new_config
+            .http_client_factory()
+            .build_client(&server.uri(), ClientRouteClass::Other)?;
+        assert!(matches!(
+            client.get(server.uri()).send().await,
+            Err(HttpError::Policy(NetworkPolicyDenied::Destination))
+        ));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        assert!(controller.publish(
+            controller.policy().revision(),
+            DestinationPolicy::Unrestricted
+        ));
+        assert!(client.get(server.uri()).send().await?.status().is_success());
+        assert!(controller.publish(controller.policy().revision(), denied));
+        assert!(matches!(
+            client.get(server.uri()).send().await,
+            Err(HttpError::Policy(NetworkPolicyDenied::Destination))
+        ));
+        server.verify().await;
+        app_server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn refresh_in_memory_config_from_disk_best_effort_keeps_current_config_on_error()
     -> Result<()> {
         let mut app = make_test_app().await;
@@ -1729,33 +2044,65 @@ enabled = false
         let next_cwd_tmp = tempdir()?;
         let next_cwd = next_cwd_tmp.path().to_path_buf();
 
-        app.chat_widget
-            .handle_thread_session(crate::session_state::ThreadSessionState {
-                windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
-                thread_id: ThreadId::new(),
-                forked_from_id: None,
-                fork_parent_title: None,
-                thread_name: None,
-                model: "gpt-test".to_string(),
-                model_provider_id: "test-provider".to_string(),
-                service_tier: None,
-                approval_policy: AskForApproval::Never,
-                approvals_reviewer: ApprovalsReviewer::User,
-                permission_profile: PermissionProfile::read_only(),
-                active_permission_profile: None,
-                cwd: next_cwd.clone().abs(),
-                runtime_workspace_roots: Vec::new(),
-                instruction_source_paths: Vec::new(),
-                reasoning_effort: None,
-                collaboration_mode: None,
-                personality: None,
-                message_history: None,
-                network_proxy: None,
-                rollout_path: Some(PathBuf::new()),
-            });
+        app.configure_test_session(crate::session_state::ThreadSessionState {
+            read_only_history: false,
+            thread_settings_confirmed: true,
+            confirmed_permissions: None,
+            default_environment_cwd: None,
+            daybreak_enabled: false,
+            windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
+            thread_id: ThreadId::new(),
+            forked_from_id: None,
+            fork_parent_title: None,
+            thread_name: None,
+            model: "gpt-test".to_string(),
+            model_provider_id: "test-provider".to_string(),
+            service_tier: None,
+            approval_policy: AskForApproval::Never,
+            approvals_reviewer: ApprovalsReviewer::User,
+            permission_profile: PermissionProfile::read_only(),
+            active_permission_profile: None,
+            cwd: next_cwd.clone().abs().into(),
+            runtime_workspace_roots: Vec::new(),
+            instruction_source_paths: Vec::new(),
+            reasoning_effort: None,
+            collaboration_mode: None,
+            message_history: None,
+            network_proxy: None,
+            rollout_path: Some(PathBuf::new()),
+        });
 
         assert_eq!(app.chat_widget.config_ref().cwd.to_path_buf(), next_cwd);
         assert_eq!(app.config.cwd, original_cwd);
+
+        std::fs::write(app.config.codex_home.join("config.toml"), "")?;
+        crate::legacy_core::config::set_project_trust_level(
+            &app.config.codex_home,
+            &next_cwd,
+            codex_protocol::config_types::TrustLevel::Trusted,
+        )
+        .map_err(std::io::Error::other)?;
+        let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        let target = SessionTarget {
+            backend_id: server.backend_id(),
+            thread_id: ThreadId::new(),
+            path: None,
+            cwd: None,
+            history_mode: None,
+        };
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let candidate = app
+            .resume_config_for_target(
+                &mut tui,
+                &mut server,
+                &target,
+                super::resume_preparation::ResumeSource::Active,
+            )
+            .await
+            .map_err(|_| color_eyre::eyre::eyre!("resume configuration should succeed"))?;
+        assert_eq!(candidate.0.cwd.to_path_buf(), next_cwd);
+        assert_eq!(app.config.cwd.to_path_buf(), next_cwd);
+        server.shutdown().await?;
 
         app.refresh_in_memory_config_from_disk().await?;
 
@@ -1764,10 +2111,17 @@ enabled = false
     }
 
     #[tokio::test]
-    async fn refresh_in_memory_config_from_disk_updates_resize_reflow_config() -> Result<()> {
+    async fn refresh_in_memory_config_from_disk_updates_live_widget_preferences() -> Result<()> {
         let mut app = make_test_app().await;
         let mut expected_widget_settings = app.chat_widget.local_settings.clone();
         expected_widget_settings.tui.terminal_resize_reflow_max_rows = Some(9000);
+        expected_widget_settings.tui.session_picker_view =
+            Some(codex_config::types::SessionPickerViewMode::Comfortable);
+        expected_widget_settings.tui.resume_cwd = Some(codex_config::types::ResumeCwdMode::Current);
+        expected_widget_settings.tui.status_line_provider =
+            Some(Box::new(codex_config::types::StatusLineSelection::Builtin(
+                codex_config::types::BuiltinStatusLine::Default,
+            )));
         let codex_home = tempdir()?;
         app.config.codex_home = codex_home.path().to_path_buf().abs();
         std::fs::write(
@@ -1775,6 +2129,9 @@ enabled = false
             r#"
 [tui]
 terminal_resize_reflow_max_rows = 9000
+session_picker_view = "comfortable"
+resume_cwd = "current"
+status_line_provider = "default"
 theme = "dracula"
 "#,
         )?;
@@ -1784,6 +2141,10 @@ theme = "dracula"
         assert_eq!(
             app.local_settings.terminal_resize_reflow().max_rows,
             crate::legacy_core::config::TerminalResizeReflowMaxRows::Limit(9000)
+        );
+        assert_eq!(
+            app.local_settings.tui.session_picker_view,
+            Some(codex_config::types::SessionPickerViewMode::Comfortable)
         );
         assert_eq!(app.local_settings.tui.theme.as_deref(), Some("dracula"));
         assert_eq!(app.chat_widget.local_settings, expected_widget_settings);
@@ -1831,6 +2192,25 @@ theme = "dracula"
     }
 
     #[tokio::test]
+    async fn new_thread_keeps_live_settings_after_failed_reload() -> Result<()> {
+        let mut app = make_test_app().await;
+        let server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        let home = tempdir()?;
+        app.config.codex_home = home.path().to_path_buf().abs();
+        let config_path = home.path().join("config.toml");
+        std::fs::write(&config_path, "[tui]\ntheme = 'dracula'\n")?;
+        app.refresh_in_memory_config_from_disk().await?;
+        // A live setting can be newer than the last successful disk load.
+        app.local_settings.tui.rendering.math = false;
+        std::fs::write(config_path, "[broken")?;
+
+        let (_, settings, _) = app.load_new_session_config(&server).await?;
+        assert_eq!(settings, app.local_settings);
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn rebuild_config_for_resume_or_fallback_uses_current_config_on_same_cwd_error()
     -> Result<()> {
         let mut app = make_test_app().await;
@@ -1839,10 +2219,13 @@ theme = "dracula"
         app.config.codex_home = codex_home.path().to_path_buf().abs();
         std::fs::write(codex_home.path().join("config.toml"), "[broken")?;
         let current_config = app.config.clone();
-        let current_cwd = current_config.cwd.clone();
 
         let resume_config = app
-            .rebuild_config_for_resume_or_fallback(&current_cwd, current_cwd.to_path_buf())
+            .rebuild_config_for_resume_or_fallback(
+                current_config.cwd.to_path_buf(),
+                (&app.config, &app.local_settings),
+                &app.app_server_target,
+            )
             .await?;
 
         assert_eq!(resume_config, (current_config, app.local_settings.clone()));
@@ -1855,12 +2238,15 @@ theme = "dracula"
         let codex_home = tempdir()?;
         app.config.codex_home = codex_home.path().to_path_buf().abs();
         std::fs::write(codex_home.path().join("config.toml"), "[broken")?;
-        let current_cwd = app.config.cwd.clone();
         let next_cwd_tmp = tempdir()?;
         let next_cwd = next_cwd_tmp.path().to_path_buf();
 
         let result = app
-            .rebuild_config_for_resume_or_fallback(&current_cwd, next_cwd)
+            .rebuild_config_for_resume_or_fallback(
+                next_cwd,
+                (&app.config, &app.local_settings),
+                &app.app_server_target,
+            )
             .await;
 
         assert!(result.is_err());
@@ -1876,6 +2262,10 @@ theme = "dracula"
         assert_eq!(app.local_settings.tui.theme.as_deref(), Some("dracula"));
         assert_eq!(
             app.chat_widget.local_settings.tui.theme.as_deref(),
+            Some("dracula")
+        );
+        assert_eq!(
+            app.chat_widget.config_panel_tui.theme.as_deref(),
             Some("dracula")
         );
     }

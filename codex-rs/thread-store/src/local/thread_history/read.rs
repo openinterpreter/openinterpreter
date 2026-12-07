@@ -5,12 +5,12 @@ use serde::Serialize;
 use sqlx::Row;
 
 use super::super::LocalThreadStore;
-use super::super::rollout_lineage::RolloutLineage;
+use super::super::rollout_lineage::LineageWalk;
 use super::segment_paging::page_item_rows;
 use super::segment_paging::page_turn_rows;
 use super::segment_paging::validate_page_size;
 use super::sqlite_integer;
-use super::turn_lookup::find_source_turn;
+use super::turn_lookup::find_turn;
 use crate::ItemPage;
 use crate::ListItemsParams;
 use crate::ListTurnsParams;
@@ -52,6 +52,7 @@ pub(super) struct RolloutHistoryPosition {
 pub(super) struct StoredTurnRow {
     pub position: RolloutHistoryPosition,
     pub turn_id: String,
+    pub root_turn_id: Option<String>,
     pub status: StoredTurnStatus,
     pub error: Option<StoredTurnError>,
     pub started_at: Option<i64>,
@@ -62,19 +63,23 @@ pub(super) struct StoredTurnRow {
     pub summary_items: Vec<StoredThreadItem>,
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx_macros::FromRow)]
 pub(super) struct StoredSummaryColumns {
     summary_first_user_turn_id: Option<String>,
     summary_first_user_item_id: Option<String>,
     summary_first_user_rollout_ordinal: Option<i64>,
     summary_first_user_updated_at_ordinal: Option<i64>,
     summary_first_user_created_at_ms: Option<i64>,
+    summary_first_user_started_at_ms: Option<i64>,
+    summary_first_user_completed_at_ms: Option<i64>,
     summary_first_user_item_json: Option<String>,
     summary_final_agent_turn_id: Option<String>,
     summary_final_agent_item_id: Option<String>,
     summary_final_agent_rollout_ordinal: Option<i64>,
     summary_final_agent_updated_at_ordinal: Option<i64>,
     summary_final_agent_created_at_ms: Option<i64>,
+    summary_final_agent_started_at_ms: Option<i64>,
+    summary_final_agent_completed_at_ms: Option<i64>,
     summary_final_agent_item_json: Option<String>,
 }
 
@@ -84,6 +89,8 @@ struct StoredSummaryItemColumns {
     rollout_ordinal: Option<i64>,
     updated_at_ordinal: Option<i64>,
     created_at_ms: Option<i64>,
+    started_at_ms: Option<i64>,
+    completed_at_ms: Option<i64>,
     item_json: Option<String>,
 }
 
@@ -104,12 +111,12 @@ pub(in crate::local) async fn list_turns(
     )
     .await?;
     validate_page_size(params.page_size)?;
-    let lineage = store.resolve_rollout_lineage(params.thread_id).await?;
     let pool = store.thread_history_db().await?;
+    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
     let page = page_turn_rows(
         pool,
         params.thread_id,
-        &lineage,
+        &mut lineage,
         params.cursor.as_deref(),
         params.page_size,
         params.sort_direction,
@@ -127,12 +134,13 @@ pub(in crate::local) async fn list_turns(
             {
                 // Synthetic fork-boundary rows are interrupted without local summary IDs.
                 // Load their summary from the earliest visible source turn.
-                load_inherited_summary_items(pool, &lineage, &turn).await?
+                load_inherited_summary_items(pool, &mut lineage, &turn).await?
             }
             StoredTurnItemsView::Summary => turn.summary_items,
         };
         turns.push(StoredTurn {
             turn_id: turn.turn_id,
+            root_turn_id: turn.root_turn_id,
             items,
             items_view: params.items_view,
             status: turn.status,
@@ -152,7 +160,7 @@ pub(in crate::local) async fn list_turns(
 
 pub(in crate::local) async fn list_items(
     store: &LocalThreadStore,
-    params: ListItemsParams,
+    mut params: ListItemsParams,
 ) -> ThreadStoreResult<ItemPage> {
     validate_thread_for_paginated_reads(
         store,
@@ -161,10 +169,26 @@ pub(in crate::local) async fn list_items(
         "list_items",
     )
     .await?;
+    if let Some(ids) = &params.item_ids {
+        if params.turn_id.is_none()
+            || params.position.is_some()
+            || params.after_updated_at_ordinal.is_some()
+            || params.before_updated_at_ordinal.is_some()
+            || params.sort_key != crate::ItemSortKey::CreatedAtOrdinal
+            || !(1..=100).contains(&ids.len())
+        {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: "itemIds requires turnId, 1 to 100 IDs, and no cursor or update replay"
+                    .to_string(),
+            });
+        }
+        params.page_size = ids.len();
+        params.sort_direction = crate::SortDirection::Asc;
+    }
     validate_page_size(params.page_size)?;
-    let lineage = store.resolve_rollout_lineage(params.thread_id).await?;
     let pool = store.thread_history_db().await?;
-    let page = page_item_rows(pool, &lineage, &params).await?;
+    let mut lineage = LineageWalk::for_history_page(store, params.thread_id);
+    let page = page_item_rows(pool, &mut lineage, &params).await?;
 
     Ok(ItemPage {
         items: page.rows.into_iter().map(|row| row.item).collect(),
@@ -205,12 +229,12 @@ pub(super) async fn validate_thread_for_paginated_reads(
 
 async fn load_inherited_summary_items(
     pool: &sqlx::SqlitePool,
-    lineage: &RolloutLineage,
+    lineage: &mut LineageWalk<'_>,
     turn: &StoredTurnRow,
 ) -> ThreadStoreResult<Vec<StoredThreadItem>> {
-    let source = find_source_turn(pool, lineage, turn.turn_id.as_str()).await?;
+    let lineage = lineage.resolve_all().await?;
+    let source = find_turn(pool, lineage.iter().rev(), turn.turn_id.as_str()).await?;
     let Some(segment) = lineage
-        .segments()
         .iter()
         .find(|segment| segment.rollout_id() == source.rollout_id)
     else {
@@ -223,7 +247,7 @@ async fn load_inherited_summary_items(
         .transpose()?;
     let rows = sqlx::query(
         r#"
-SELECT turn_id, item_id, updated_at_ordinal, created_at_ms, item_json
+SELECT turn_id, item_id, updated_at_ordinal, created_at_ms, started_at_ms, completed_at_ms, item_json
 FROM thread_items
 WHERE thread_id = ?
   AND turn_id = ?
@@ -302,6 +326,7 @@ pub(super) fn stored_turn_row(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult
             rollout_ordinal: row.try_get("rollout_ordinal")?,
         },
         turn_id: row.try_get("turn_id")?,
+        root_turn_id: row.try_get("root_turn_id")?,
         status,
         error,
         started_at: row.try_get("started_at")?,
@@ -322,6 +347,8 @@ impl StoredSummaryColumns {
                 rollout_ordinal: self.summary_first_user_rollout_ordinal,
                 updated_at_ordinal: self.summary_first_user_updated_at_ordinal,
                 created_at_ms: self.summary_first_user_created_at_ms,
+                started_at_ms: self.summary_first_user_started_at_ms,
+                completed_at_ms: self.summary_first_user_completed_at_ms,
                 item_json: self.summary_first_user_item_json,
             }
             .into_stored_item()?,
@@ -331,6 +358,8 @@ impl StoredSummaryColumns {
                 rollout_ordinal: self.summary_final_agent_rollout_ordinal,
                 updated_at_ordinal: self.summary_final_agent_updated_at_ordinal,
                 created_at_ms: self.summary_final_agent_created_at_ms,
+                started_at_ms: self.summary_final_agent_started_at_ms,
+                completed_at_ms: self.summary_final_agent_completed_at_ms,
                 item_json: self.summary_final_agent_item_json,
             }
             .into_stored_item()?,
@@ -373,6 +402,8 @@ impl StoredSummaryItemColumns {
                 item_id,
                 updated_at_ordinal: stored_updated_at_ordinal(updated_at_ordinal)?,
                 created_at_ms,
+                started_at_ms: self.started_at_ms,
+                completed_at_ms: self.completed_at_ms,
                 item_json: item_json.into_bytes(),
             },
         )))
@@ -401,6 +432,8 @@ fn stored_thread_item(row: sqlx::sqlite::SqliteRow) -> ThreadStoreResult<StoredT
         item_id: row.try_get("item_id")?,
         updated_at_ordinal,
         created_at_ms: row.try_get("created_at_ms")?,
+        started_at_ms: row.try_get("started_at_ms")?,
+        completed_at_ms: row.try_get("completed_at_ms")?,
         item_json: row.try_get::<String, _>("item_json")?.into_bytes(),
     })
 }

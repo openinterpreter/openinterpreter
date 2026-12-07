@@ -1,7 +1,6 @@
 //! Shared welcome header for the existing sign-in and Bedrock onboarding pickers.
 //! The logo occupies a fixed stage so its motion never shifts the choices below it.
 
-use codex_product_info::Product;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use ratatui::buffer::Buffer;
@@ -23,6 +22,7 @@ use crate::onboarding::keys;
 use crate::onboarding::onboarding_screen::KeyboardHandler;
 use crate::onboarding::onboarding_screen::StepStateProvider;
 use crate::tui::FrameRequester;
+use crate::tui::TuiEvent;
 
 use super::onboarding_screen::StepState;
 
@@ -87,7 +87,13 @@ impl WelcomeWidget {
         self.presentation.set(presentation);
     }
 
-    pub(crate) fn set_focused(&self, focused: bool) {
+    pub(super) fn handle_draw_event(&self, event: &TuiEvent, focused: bool) {
+        if matches!(event, TuiEvent::Resize(_) | TuiEvent::Resume) {
+            self.animation.borrow_mut().invalidate_window_size();
+        }
+        if matches!(event, TuiEvent::Resume) {
+            self.set_presentation(Presentation::Hidden);
+        }
         self.focused.set(focused);
     }
 }
@@ -95,14 +101,6 @@ impl WelcomeWidget {
 impl WidgetRef for &WelcomeWidget {
     fn render_ref(&self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
-        let product = Product::current();
-        if product == Product::OpenInterpreter {
-            Paragraph::new(vec!["".into(), welcome_line(product)])
-                .wrap(Wrap { trim: false })
-                .render(area, buf);
-            return;
-        }
-
         let layout_area = self.layout_area.get().unwrap_or(area);
         // Skip the animation entirely when the viewport is too small so we don't clip frames.
         let show_animation = self.animations_enabled
@@ -132,7 +130,12 @@ impl WidgetRef for &WelcomeWidget {
             0
         };
         let mut lines: Vec<Line> = vec![Line::default(); usize::from(logo_rows)];
-        lines.push(welcome_line(product));
+        lines.push(Line::from(vec![
+            "  ".into(),
+            "Welcome to ".into(),
+            "Codex".bold(),
+            ", OpenAI's command-line coding agent".into(),
+        ]));
 
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
@@ -146,22 +149,6 @@ impl StepStateProvider for WelcomeWidget {
             true => StepState::Hidden,
             false => StepState::Complete,
         }
-    }
-}
-
-fn welcome_line(product: Product) -> Line<'static> {
-    match product {
-        Product::Codex => Line::from(vec![
-            "  ".into(),
-            "Welcome to ".into(),
-            "Codex".bold(),
-            ", OpenAI's command-line coding agent".into(),
-        ]),
-        Product::OpenInterpreter => Line::from(vec![
-            "  ".into(),
-            "Welcome to ".into(),
-            "Open Interpreter".bold(),
-        ]),
     }
 }
 
@@ -195,7 +182,7 @@ mod tests {
 
         let welcome_row = row_containing(&buf, "Welcome");
         assert_eq!(welcome_row, Some(ANIMATION_HEIGHT + 1));
-        widget.set_focused(/*focused*/ false);
+        widget.handle_draw_event(&TuiEvent::FocusLost, /*focused*/ false);
         (&widget).render_ref(area, &mut buf);
         assert_eq!(row_containing(&buf, "Welcome"), welcome_row);
     }
@@ -213,29 +200,6 @@ mod tests {
 
         let welcome_row = row_containing(&buf, "Welcome");
         assert_eq!(welcome_row, Some(0));
-    }
-
-    #[test]
-    fn welcome_copy_follows_product() {
-        assert_eq!(
-            welcome_line(Product::Codex).spans,
-            Line::from(vec![
-                "  ".into(),
-                "Welcome to ".into(),
-                "Codex".bold(),
-                ", OpenAI's command-line coding agent".into(),
-            ])
-            .spans
-        );
-        assert_eq!(
-            welcome_line(Product::OpenInterpreter).spans,
-            Line::from(vec![
-                "  ".into(),
-                "Welcome to ".into(),
-                "Open Interpreter".bold()
-            ])
-            .spans
-        );
     }
 
     #[test]

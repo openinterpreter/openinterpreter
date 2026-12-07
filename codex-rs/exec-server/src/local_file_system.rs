@@ -1,3 +1,5 @@
+use bytes::Bytes;
+use codex_file_system::FILE_WRITE_CHUNK_SIZE;
 use codex_file_system::MAX_WALK_DEPTH;
 use codex_file_system::MAX_WALK_DIRECTORIES;
 use codex_file_system::MAX_WALK_ENTRIES;
@@ -5,6 +7,8 @@ use codex_file_system::MAX_WALK_RESPONSE_BYTES;
 use codex_file_system::WALK_RESPONSE_ITEM_OVERHEAD_BYTES;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
+use futures::StreamExt;
+use futures::stream::BoxStream;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -14,13 +18,13 @@ use std::sync::LazyLock;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 use tokio::io;
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
-use crate::ExecServerRuntimePaths;
+use crate::ExecServerRuntimeOptions;
 use crate::ExecutorFileSystem;
 use crate::ExecutorFileSystemFuture;
 use crate::FILE_READ_CHUNK_SIZE;
@@ -39,46 +43,27 @@ use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::WriteFileOptions;
 use crate::no_follow;
+use crate::protocol::FsOpenMode;
 use crate::regular_file;
 use crate::sandboxed_file_system::SandboxedFileSystem;
-
-const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
-
-fn file_too_large_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        format!("file is too large to read: limit is {MAX_READ_FILE_BYTES} bytes"),
-    )
-}
 
 pub static LOCAL_FS: LazyLock<Arc<dyn ExecutorFileSystem>> =
     LazyLock::new(|| -> Arc<dyn ExecutorFileSystem> { Arc::new(LocalFileSystem::unsandboxed()) });
 
-#[derive(Clone, Default)]
 pub(crate) struct DirectFileSystem;
 
 #[derive(Clone, Default)]
-pub(crate) struct UnsandboxedFileSystem {
-    file_system: DirectFileSystem,
-}
-
-#[derive(Clone, Default)]
 pub struct LocalFileSystem {
-    unsandboxed: UnsandboxedFileSystem,
     sandboxed: Option<SandboxedFileSystem>,
 }
 
 impl LocalFileSystem {
     pub fn unsandboxed() -> Self {
-        Self {
-            unsandboxed: UnsandboxedFileSystem::default(),
-            sandboxed: None,
-        }
+        Self { sandboxed: None }
     }
 
-    pub fn with_runtime_paths(runtime_paths: ExecServerRuntimePaths) -> Self {
+    pub fn with_runtime_paths(runtime_paths: ExecServerRuntimeOptions) -> Self {
         Self {
-            unsandboxed: UnsandboxedFileSystem::default(),
             sandboxed: Some(SandboxedFileSystem::new(runtime_paths)),
         }
     }
@@ -105,7 +90,7 @@ impl LocalFileSystem {
         if sandbox.is_some_and(FileSystemSandboxContext::should_read_from_sandbox) {
             Ok((self.sandboxed()?, sandbox))
         } else {
-            Ok((&self.unsandboxed, None))
+            Ok((&DirectFileSystem, None))
         }
     }
 
@@ -122,26 +107,29 @@ impl LocalFileSystem {
         if sandbox.is_some_and(FileSystemSandboxContext::should_write_into_sandbox) {
             Ok((self.sandboxed()?, sandbox))
         } else {
-            Ok((&self.unsandboxed, None))
+            Ok((&DirectFileSystem, None))
         }
     }
 }
 
 impl LocalFileSystem {
-    pub(crate) async fn open_file_for_read(
+    pub(crate) async fn open_file(
         &self,
         path: &PathUri,
+        mode: FsOpenMode,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<tokio::fs::File> {
         if let Some(sandbox) = sandbox {
             sandbox.validate_file_system_paths_for_current_host()?;
+            let needs_sandbox = match mode {
+                FsOpenMode::Read => sandbox.should_read_from_sandbox(),
+                FsOpenMode::Replace => sandbox.should_write_into_sandbox(),
+            };
+            if needs_sandbox {
+                return self.sandboxed()?.open_file(path, mode, Some(sandbox)).await;
+            }
         }
-        if sandbox.is_some_and(FileSystemSandboxContext::should_read_from_sandbox) {
-            return self.sandboxed()?.open_file_for_read(path, sandbox).await;
-        }
-        self.unsandboxed
-            .open_file_for_read(path, /*sandbox*/ None)
-            .await
+        regular_file::open(path.to_abs_path()?.as_path(), mode).await
     }
 
     async fn canonicalize(
@@ -259,6 +247,35 @@ impl LocalFileSystem {
 }
 
 impl ExecutorFileSystem for LocalFileSystem {
+    fn write_file_stream<'a>(
+        &'a self,
+        path: &'a PathUri,
+        mut contents: BoxStream<'a, FileSystemResult<Bytes>>,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, u64> {
+        Box::pin(async move {
+            let mut file = self.open_file(path, FsOpenMode::Replace, sandbox).await?;
+            let mut written = 0_u64;
+            while let Some(chunk) = contents.next().await {
+                let chunk = chunk?;
+                if !(1..=FILE_WRITE_CHUNK_SIZE).contains(&chunk.len()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid file stream block length",
+                    ));
+                }
+                let next_offset = written.checked_add(chunk.len() as u64).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "file stream offset overflow")
+                })?;
+                file.write_all(&chunk).await?;
+                // Tokio can return before its blocking write finishes; finish this block before reading another.
+                file.flush().await?;
+                written = next_offset;
+            }
+            Ok(written)
+        })
+    }
+
     fn canonicalize<'a>(
         &'a self,
         path: &'a PathUri,
@@ -316,6 +333,18 @@ impl ExecutorFileSystem for LocalFileSystem {
         Box::pin(LocalFileSystem::get_metadata(self, path, options, sandbox))
     }
 
+    fn get_metadata_batch<'a>(
+        &'a self,
+        paths: &'a [PathUri],
+        options: GetMetadataOptions,
+        sandbox: Option<&'a FileSystemSandboxContext>,
+    ) -> ExecutorFileSystemFuture<'a, Vec<io::Result<FileMetadata>>> {
+        Box::pin(async move {
+            let (fs, sandbox) = self.file_system_for_reads(sandbox)?;
+            fs.get_metadata_batch(paths, options, sandbox).await
+        })
+    }
+
     fn read_directory<'a>(
         &'a self,
         path: &'a PathUri,
@@ -359,246 +388,15 @@ impl ExecutorFileSystem for LocalFileSystem {
     }
 }
 
-impl UnsandboxedFileSystem {
-    async fn open_file_for_read(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<tokio::fs::File> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .open_file_for_read(path, /*sandbox*/ None)
-            .await
-    }
-
-    async fn canonicalize(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<PathUri> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system.canonicalize(path, /*sandbox*/ None).await
-    }
-
-    async fn read_file(
-        &self,
-        path: &PathUri,
-        options: ReadFileOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<u8>> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .read_file(path, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn read_file_stream(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<FileSystemReadStream> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .read_file_stream(path, /*sandbox*/ None)
-            .await
-    }
-
-    async fn write_file(
-        &self,
-        path: &PathUri,
-        contents: Vec<u8>,
-        options: WriteFileOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .write_file(path, contents, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn create_directory(
-        &self,
-        path: &PathUri,
-        options: CreateDirectoryOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .create_directory(path, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn get_metadata(
-        &self,
-        path: &PathUri,
-        options: GetMetadataOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<FileMetadata> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .get_metadata(path, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn read_directory(
-        &self,
-        path: &PathUri,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<Vec<ReadDirectoryEntry>> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .read_directory(path, /*sandbox*/ None)
-            .await
-    }
-
-    async fn remove(
-        &self,
-        path: &PathUri,
-        options: RemoveOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .remove(path, options, /*sandbox*/ None)
-            .await
-    }
-
-    async fn copy(
-        &self,
-        source_path: &PathUri,
-        destination_path: &PathUri,
-        options: CopyOptions,
-        sandbox: Option<&FileSystemSandboxContext>,
-    ) -> FileSystemResult<()> {
-        reject_platform_sandbox_context(sandbox)?;
-        self.file_system
-            .copy(
-                source_path,
-                destination_path,
-                options,
-                /*sandbox*/ None,
-            )
-            .await
-    }
-}
-
-impl ExecutorFileSystem for UnsandboxedFileSystem {
-    fn canonicalize<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, PathUri> {
-        Box::pin(UnsandboxedFileSystem::canonicalize(self, path, sandbox))
-    }
-
-    fn read_file<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: ReadFileOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Vec<u8>> {
-        Box::pin(UnsandboxedFileSystem::read_file(
-            self, path, options, sandbox,
-        ))
-    }
-
-    fn read_file_stream<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, FileSystemReadStream> {
-        Box::pin(UnsandboxedFileSystem::read_file_stream(self, path, sandbox))
-    }
-
-    fn write_file<'a>(
-        &'a self,
-        path: &'a PathUri,
-        contents: Vec<u8>,
-        options: WriteFileOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::write_file(
-            self, path, contents, options, sandbox,
-        ))
-    }
-
-    fn create_directory<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: CreateDirectoryOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::create_directory(
-            self, path, options, sandbox,
-        ))
-    }
-
-    fn get_metadata<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: GetMetadataOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, FileMetadata> {
-        Box::pin(UnsandboxedFileSystem::get_metadata(
-            self, path, options, sandbox,
-        ))
-    }
-
-    fn read_directory<'a>(
-        &'a self,
-        path: &'a PathUri,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, Vec<ReadDirectoryEntry>> {
-        Box::pin(UnsandboxedFileSystem::read_directory(self, path, sandbox))
-    }
-
-    fn walk<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: WalkOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, WalkOutcome> {
-        Box::pin(async move {
-            reject_platform_sandbox_context(sandbox)?;
-            self.file_system.walk(path, options, /*sandbox*/ None).await
-        })
-    }
-
-    fn remove<'a>(
-        &'a self,
-        path: &'a PathUri,
-        options: RemoveOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::remove(self, path, options, sandbox))
-    }
-
-    fn copy<'a>(
-        &'a self,
-        source_path: &'a PathUri,
-        destination_path: &'a PathUri,
-        options: CopyOptions,
-        sandbox: Option<&'a FileSystemSandboxContext>,
-    ) -> ExecutorFileSystemFuture<'a, ()> {
-        Box::pin(UnsandboxedFileSystem::copy(
-            self,
-            source_path,
-            destination_path,
-            options,
-            sandbox,
-        ))
-    }
-}
-
 impl DirectFileSystem {
-    async fn open_file_for_read(
+    async fn open_file(
         &self,
         path: &PathUri,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<tokio::fs::File> {
         reject_sandbox_context(sandbox)?;
         let path = path.to_abs_path()?;
-        regular_file::open(path.as_path()).await
+        regular_file::open(path.as_path(), FsOpenMode::Read).await
     }
 
     async fn canonicalize(
@@ -620,23 +418,8 @@ impl DirectFileSystem {
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<Vec<u8>> {
         reject_sandbox_context(sandbox)?;
-        let file = if options.follow_symlinks {
-            self.open_file_for_read(path, /*sandbox*/ None).await?
-        } else {
-            no_follow::open_file(path.to_abs_path()?.as_path()).await?
-        };
-        let metadata = file.metadata().await?;
-        if metadata.len() > MAX_READ_FILE_BYTES {
-            return Err(file_too_large_error());
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(MAX_READ_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > MAX_READ_FILE_BYTES {
-            return Err(file_too_large_error());
-        }
-        Ok(bytes)
+        let path = path.to_abs_path()?;
+        crate::local_file_system_read::read_file(path, options).await
     }
 
     async fn read_file_stream(
@@ -644,7 +427,7 @@ impl DirectFileSystem {
         path: &PathUri,
         sandbox: Option<&FileSystemSandboxContext>,
     ) -> FileSystemResult<FileSystemReadStream> {
-        let file = self.open_file_for_read(path, sandbox).await?;
+        let file = self.open_file(path, sandbox).await?;
         Ok(FileSystemReadStream::new(ReaderStream::with_capacity(
             file,
             FILE_READ_CHUNK_SIZE,
@@ -1191,18 +974,6 @@ fn file_metadata(metadata: std::fs::Metadata, is_symlink: bool) -> FileMetadata 
     }
 }
 
-fn reject_platform_sandbox_context(sandbox: Option<&FileSystemSandboxContext>) -> io::Result<()> {
-    if sandbox.is_some_and(|context| {
-        context.should_read_from_sandbox() || context.should_write_into_sandbox()
-    }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "sandboxed filesystem operations require configured runtime paths",
-        ));
-    }
-    Ok(())
-}
-
 fn copy_dir_recursive(source: &Path, target: &Path) -> io::Result<()> {
     std::fs::create_dir_all(target)?;
     for entry in std::fs::read_dir(source)? {
@@ -1383,12 +1154,12 @@ mod walk_tests {
             .walk(&root, options, Some(&sandbox))
             .await
             .expect_err("direct walk must reject sandbox contexts");
-        let wrapper_error = UnsandboxedFileSystem::default()
+        let local_error = LocalFileSystem::unsandboxed()
             .walk(&root, options, Some(&sandbox))
             .await
-            .expect_err("unsandboxed walk must reject restricted contexts");
+            .expect_err("restricted walk requires a sandbox helper");
         assert_eq!(direct_error.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(wrapper_error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(local_error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
 

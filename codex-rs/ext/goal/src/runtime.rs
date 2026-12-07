@@ -1,23 +1,18 @@
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
-use chrono::Utc;
+use codex_core::CodexThread;
+use codex_core::GoalDaybreakSnapshot;
 use codex_core::StartIfIdleSubmission;
 use codex_core::ThreadManager;
-use codex_core::TurnInput;
-use codex_core::TurnInputRequest;
 use codex_core::TurnStartOptions;
+use codex_core::cyber_access_program::ContinuationCyberAccessProgram;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ThreadGoal;
-use sha2::Digest;
-use sha2::Sha256;
-use tokio::fs;
 
 use crate::accounting::BudgetLimitedGoalDisposition;
 use crate::accounting::GoalAccountingState;
@@ -25,13 +20,11 @@ use crate::analytics::GoalAnalytics;
 use crate::analytics::GoalEventAttribution;
 use crate::events::GoalEventEmitter;
 use crate::metrics::GoalMetrics;
-use crate::steering::continuation_steering_item;
+use crate::steering::continuation_request;
 use crate::steering::objective_updated_steering_item;
 use crate::tool::protocol_goal_from_state;
 use tokio::sync::Semaphore;
 use tokio::sync::SemaphorePermit;
-
-const MANAGED_GOAL_POINTER_PREFIX: &str = "managed Goal document: ";
 
 #[derive(Clone)]
 pub struct GoalRuntimeHandle {
@@ -53,8 +46,6 @@ pub(crate) enum ActiveGoalStopReason {
     EmptyResponse,
 }
 
-const MAX_OVERLOAD_RETRIES: i64 = 5;
-
 struct GoalRuntimeInner {
     thread_id: ThreadId,
     state_dbs: Arc<codex_state::StateRuntime>,
@@ -68,7 +59,19 @@ struct GoalRuntimeInner {
     tools_available_for_thread: bool,
     tools_visible_for_thread: bool,
     goal_state_lock: Semaphore,
-    overload_timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    daybreak: Mutex<Option<(String, GoalDaybreakPreference)>>,
+}
+
+enum GoalDaybreakPreference {
+    AwaitingActivation,
+    Captured(Option<GoalDaybreakSelection>),
+}
+
+/// The source of a Goal's live choice determines how it is resolved.
+#[derive(Clone)]
+pub(crate) enum GoalDaybreakSelection {
+    Explicit(Arc<ContinuationCyberAccessProgram>),
+    Saved(GoalDaybreakSnapshot),
 }
 
 pub(crate) struct AccountedGoalProgress {
@@ -123,204 +126,13 @@ impl GoalRuntimeHandle {
                 tools_available_for_thread: config.tools_available_for_thread,
                 tools_visible_for_thread: config.tools_visible_for_thread,
                 goal_state_lock: Semaphore::new(/*permits*/ 1),
-                overload_timer: Mutex::new(None),
+                daybreak: Mutex::new(None),
             }),
         }
     }
 
     pub(crate) fn set_enabled(&self, enabled: bool) {
         self.inner.enabled.store(enabled, Ordering::Relaxed);
-        if !enabled {
-            self.cancel_overload_timer();
-        }
-    }
-
-    fn cancel_overload_timer(&self) {
-        if let Some(timer) = self
-            .inner
-            .overload_timer
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .take()
-        {
-            timer.abort();
-        }
-    }
-
-    pub(crate) fn stop_overload_timer(&self) {
-        self.cancel_overload_timer();
-    }
-
-    fn arm_overload_timer(&self, retry: &codex_state::GoalOverloadRetry) {
-        self.cancel_overload_timer();
-        let delay = (retry.due_at - Utc::now())
-            .to_std()
-            .unwrap_or(Duration::ZERO);
-        let weak = Arc::downgrade(&self.inner);
-        let expected = retry.clone();
-        let timer = tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let Some(inner) = weak.upgrade() else { return };
-            let runtime = GoalRuntimeHandle { inner };
-            let current = runtime
-                .inner
-                .state_dbs
-                .thread_goals()
-                .get_thread_goal_overload_retry(runtime.thread_id())
-                .await;
-            if matches!(current, Ok(Some(retry)) if retry == expected) {
-                if let Err(err) = runtime.continue_if_idle().await {
-                    tracing::warn!(thread_id = %runtime.thread_id(), %err, "overload retry was not admitted");
-                }
-            }
-        });
-        *self
-            .inner
-            .overload_timer
-            .lock()
-            .unwrap_or_else(|err| err.into_inner()) = Some(timer);
-    }
-
-    /// Error callback owns the old turn; persist first, then let the existing
-    /// idle admission submit a fresh Goal continuation (never the old turn).
-    pub(crate) async fn schedule_overload_retry_for_turn(
-        &self,
-        turn_id: &str,
-    ) -> Result<bool, String> {
-        if !self.tools_available() {
-            return Ok(false);
-        }
-        let _permit = self.goal_state_permit().await?;
-        let Some((expected_goal_id, expected_mission, expected_lifecycle)) =
-            self.inner.accounting_state.overload_retry_goal(turn_id)
-        else {
-            return Ok(false);
-        };
-        self.account_active_goal_progress(
-            turn_id,
-            &format!("{turn_id}:overload-progress"),
-            codex_state::GoalAccountingMode::ActiveOnly,
-            BudgetLimitedGoalDisposition::ClearActive,
-        )
-        .await?;
-        let store = self.inner.state_dbs.thread_goals();
-        let Some(goal) = store
-            .get_thread_goal(self.thread_id())
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(false);
-        };
-        if goal.status != codex_state::ThreadGoalStatus::Active || goal.goal_id != expected_goal_id
-        {
-            return Ok(false);
-        }
-        if goal.mission_revision != expected_mission
-            || goal.lifecycle_revision != expected_lifecycle
-        {
-            // A newer Goal version superseded this failed turn. Do not block
-            // the newer version, and do not admit a retry for its old prompt.
-            return Ok(true);
-        }
-        let previous = store
-            .get_thread_goal_overload_retry(self.thread_id())
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(previous) = previous.as_ref()
-            && previous.failed_turn_id == turn_id
-        {
-            self.arm_overload_timer(previous);
-            return Ok(true);
-        }
-        let attempt = previous.as_ref().map_or(1, |old| old.attempt_count + 1);
-        if attempt > MAX_OVERLOAD_RETRIES {
-            return Ok(false);
-        }
-        let delay_seconds = 2_i64.pow(attempt as u32).min(32);
-        let retry = codex_state::GoalOverloadRetry {
-            thread_id: self.thread_id(),
-            goal_id: goal.goal_id,
-            mission_revision: goal.mission_revision,
-            lifecycle_revision: goal.lifecycle_revision,
-            failed_turn_id: turn_id.to_owned(),
-            attempt_count: attempt,
-            due_at: Utc::now() + chrono::Duration::seconds(delay_seconds),
-        };
-        if !store
-            .schedule_thread_goal_overload_retry(&retry, previous.as_ref())
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            if let Some(current) = store
-                .get_thread_goal_overload_retry(self.thread_id())
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                // Another exact-version writer won; use the durable winner.
-                self.arm_overload_timer(&current);
-                return Ok(true);
-            }
-            let current_goal = store
-                .get_thread_goal(self.thread_id())
-                .await
-                .map_err(|e| e.to_string())?;
-            if current_goal.as_ref().is_some_and(|current| {
-                current.goal_id != expected_goal_id
-                    || current.mission_revision != expected_mission
-                    || current.lifecycle_revision != expected_lifecycle
-                    || current.status != codex_state::ThreadGoalStatus::Active
-            }) {
-                return Ok(true);
-            }
-            return Ok(false);
-        }
-        // Read back the millisecond-normalized persisted snapshot for timer CAS.
-        if let Some(persisted) = store
-            .get_thread_goal_overload_retry(self.thread_id())
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            self.arm_overload_timer(&persisted);
-        }
-        Ok(true)
-    }
-
-    pub(crate) async fn clear_overload_retry_after_success(
-        &self,
-        turn_id: &str,
-    ) -> Result<(), String> {
-        let store = self.inner.state_dbs.thread_goals();
-        if let Some(retry) = store
-            .get_thread_goal_overload_retry(self.thread_id())
-            .await
-            .map_err(|e| e.to_string())?
-            && retry.failed_turn_id != turn_id
-        {
-            store
-                .clear_thread_goal_overload_retry(&retry)
-                .await
-                .map_err(|e| e.to_string())?;
-            self.cancel_overload_timer();
-        }
-        Ok(())
-    }
-
-    /// A host abort is not another overload. Disarm the old failed-turn timer
-    /// so a cancellation cannot be mistaken for an authorized retry attempt.
-    pub(crate) async fn disarm_overload_retry_after_abort(&self) -> Result<(), String> {
-        let store = self.inner.state_dbs.thread_goals();
-        if let Some(retry) = store
-            .get_thread_goal_overload_retry(self.thread_id())
-            .await
-            .map_err(|err| err.to_string())?
-        {
-            store
-                .clear_thread_goal_overload_retry(&retry)
-                .await
-                .map_err(|err| err.to_string())?;
-        }
-        self.cancel_overload_timer();
-        Ok(())
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -343,22 +155,79 @@ impl GoalRuntimeHandle {
         Arc::clone(&self.inner.accounting_state)
     }
 
-    pub(crate) fn current_turn_id(&self) -> Option<String> {
-        self.inner.accounting_state.current_turn_id()
-    }
-
     pub(crate) fn root_accounting_state(&self) -> Option<Arc<GoalAccountingState>> {
         self.inner.root_accounting_state.clone()
     }
 
+    pub(crate) async fn live_thread(&self) -> Option<Arc<CodexThread>> {
+        self.inner
+            .thread_manager
+            .upgrade()?
+            .get_thread(self.thread_id())
+            .await
+            .ok()
+    }
+
+    /// Called under the goal mutation permit when a live goal is first accepted.
+    pub(crate) fn set_daybreak_snapshot(
+        &self,
+        goal_id: &str,
+        snapshot: Option<GoalDaybreakSelection>,
+    ) {
+        self.set_daybreak(goal_id, GoalDaybreakPreference::Captured(snapshot));
+    }
+
+    pub(crate) fn defer_daybreak_until_activation(&self, goal_id: &str) {
+        self.set_daybreak(goal_id, GoalDaybreakPreference::AwaitingActivation);
+    }
+
+    fn set_daybreak(&self, goal_id: &str, preference: GoalDaybreakPreference) {
+        *self
+            .inner
+            .daybreak
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((goal_id.to_owned(), preference));
+    }
+
+    pub(crate) fn clear_daybreak_snapshot(&self, goal_id: &str) {
+        let mut daybreak = self
+            .inner
+            .daybreak
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if daybreak.as_ref().is_some_and(|(id, _)| id == goal_id) {
+            *daybreak = None;
+        }
+    }
+
+    pub(crate) fn daybreak_awaits_activation(&self, goal_id: &str) -> bool {
+        self.inner
+            .daybreak
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|(id, preference)| {
+                id == goal_id && matches!(preference, GoalDaybreakPreference::AwaitingActivation)
+            })
+    }
+
+    fn daybreak_for_goal(&self, goal_id: &str) -> Option<GoalDaybreakSelection> {
+        let daybreak = self
+            .inner
+            .daybreak
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match daybreak.as_ref()? {
+            (id, GoalDaybreakPreference::Captured(snapshot)) if id == goal_id => snapshot.clone(),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn clear_pending_turn_start_options(&self) {
-        let Some(thread_manager) = self.inner.thread_manager.upgrade() else {
-            return;
-        };
-        let Ok(thread) = thread_manager.get_thread(self.inner.thread_id).await else {
-            return;
-        };
-        thread.thread_extension_data().remove::<TurnStartOptions>();
+        if let Some(thread) = self.live_thread().await {
+            thread.thread_extension_data().remove::<TurnStartOptions>();
+        }
     }
 
     pub(crate) async fn goal_state_permit(&self) -> Result<SemaphorePermit<'_>, String> {
@@ -410,7 +279,10 @@ impl GoalRuntimeHandle {
             .as_ref()
             .is_some_and(|previous_goal| previous_goal.goal_id != goal.goal_id);
         if previous_goal.is_none() || replaced_existing_goal {
-            self.inner.metrics.record_created();
+            self.inner
+                .metrics
+                .record_external_created(&self.inner.thread_manager, self.inner.thread_id)
+                .await;
             self.inner
                 .analytics
                 .created(&goal, GoalEventAttribution::NoTurn);
@@ -443,19 +315,8 @@ impl GoalRuntimeHandle {
                         .mark_idle_goal_active(goal.goal_id.clone());
                 }
                 if objective_changed {
-                    match self.goal_for_prompt(&goal).await {
-                        Ok(goal) => {
-                            let item = objective_updated_steering_item(&goal);
-                            self.inject_active_turn_steering(item).await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                thread_id = %self.inner.thread_id,
-                                %err,
-                                "skipping managed Goal objective steering"
-                            );
-                        }
-                    }
+                    let item = objective_updated_steering_item(&protocol_goal_from_state(goal));
+                    self.inject_active_turn_steering(item).await;
                 }
                 self.continue_if_idle().await?;
             }
@@ -505,6 +366,19 @@ impl GoalRuntimeHandle {
         // Hold this through accounting and the status update so external goal
         // mutations and idle continuation cannot interleave between them.
         let _goal_state_permit = self.goal_state_permit().await?;
+        let accounting = &self.inner.accounting_state;
+        let _turn_start_permit = if matches!(reason, ActiveGoalStopReason::EmptyResponse)
+            && accounting.interrupted_turn_id().as_deref() == Some(turn_id)
+        {
+            Some(
+                accounting
+                    .turn_start_permit()
+                    .await
+                    .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
+        };
         let Some(accounting_goal_id) = self
             .inner
             .accounting_state
@@ -528,9 +402,7 @@ impl GoalRuntimeHandle {
                 None,
             ),
             ActiveGoalStopReason::EmptyResponse => {
-                let Some(expected_goal_id) =
-                    self.inner.accounting_state.empty_response_goal(turn_id)
-                else {
+                let Some(expected_goal_id) = accounting.empty_response_goal(turn_id) else {
                     return Ok(());
                 };
                 if accounting_goal_id != expected_goal_id {
@@ -608,12 +480,10 @@ impl GoalRuntimeHandle {
             GoalEventAttribution::Turn(turn_id),
         );
         self.inner.accounting_state.clear_active_goal();
-        let goal_id = goal.goal_id.clone();
         let goal = protocol_goal_from_state(goal);
         self.inner.event_emitter.thread_goal_updated(
             format!("{turn_id}:{event_name}"),
             Some(turn_id.to_string()),
-            goal_id,
             goal,
         );
         Ok(())
@@ -633,21 +503,10 @@ impl GoalRuntimeHandle {
             .map_err(|err| err.to_string())?;
         match goal {
             Some(goal) if goal.status == codex_state::ThreadGoalStatus::Active => {
-                self.goal_for_prompt(&goal).await?;
                 self.inner
                     .accounting_state
                     .mark_idle_goal_active(goal.goal_id);
                 self.inner.metrics.record_resumed();
-                if let Some(retry) = self
-                    .inner
-                    .state_dbs
-                    .thread_goals()
-                    .get_thread_goal_overload_retry(self.thread_id())
-                    .await
-                    .map_err(|err| err.to_string())?
-                {
-                    self.arm_overload_timer(&retry);
-                }
             }
             Some(_) | None => self.inner.accounting_state.clear_active_goal(),
         }
@@ -662,18 +521,6 @@ impl GoalRuntimeHandle {
         // Hold this through the read/start window so external set/clear cannot
         // change the goal after we read it but before the continuation launches.
         let _goal_state_permit = self.goal_state_permit().await?;
-
-        if let Some(retry) = self
-            .inner
-            .state_dbs
-            .thread_goals()
-            .get_thread_goal_overload_retry(self.thread_id())
-            .await
-            .map_err(|err| err.to_string())?
-            && retry.due_at > Utc::now()
-        {
-            return Ok(());
-        }
 
         if self
             .inner
@@ -710,25 +557,37 @@ impl GoalRuntimeHandle {
             self.inner.accounting_state.clear_active_goal();
             return Ok(());
         }
-        let start_options = thread
+        let mut start_options = thread
             .thread_extension_data()
             .get::<TurnStartOptions>()
             .map(|options| options.as_ref().clone())
             .unwrap_or_default();
-        let prompt_goal = self.goal_for_prompt(&goal).await?;
-        let item =
-            continuation_steering_item(&prompt_goal, thread.config().await.update_plan_enabled);
+        let selection = self.daybreak_for_goal(&goal.goal_id);
+        let request = continuation_request(
+            &protocol_goal_from_state(goal),
+            thread.config().await.update_plan_enabled,
+        );
 
+        let snapshot = match selection {
+            Some(GoalDaybreakSelection::Explicit(captured)) => {
+                // Keep the existing explicit-program route and its model/provider/owner checks.
+                start_options.cyber_access_program = captured.for_thread(&thread).await;
+                None
+            }
+            Some(GoalDaybreakSelection::Saved(snapshot)) => Some(snapshot),
+            None => None,
+        };
         match thread
-            .start_turn_if_idle(
-                TurnInputRequest::new(TurnInput::ResponseItem(item)).on_start(TurnStartOptions {
+            .start_goal_turn_if_idle(
+                request.on_start(TurnStartOptions {
                     turn_trigger: Some("goal".to_string()),
                     ..start_options
                 }),
+                snapshot,
             )
             .await
         {
-            Ok(StartIfIdleSubmission::Started { turn_id }) => {
+            Ok(StartIfIdleSubmission::Started { turn_id, .. }) => {
                 // Turn-stop evaluation takes the same permit, so even a fast response
                 // cannot finish before this host-admitted continuation is identified.
                 self.inner.accounting_state.mark_goal_continuation(turn_id);
@@ -751,6 +610,7 @@ impl GoalRuntimeHandle {
             .inner
             .accounting_state
             .current_turn_id()
+            .or_else(|| self.inner.accounting_state.interrupted_turn_id())
             .is_some_and(|turn_id| {
                 self.inner
                     .accounting_state
@@ -777,69 +637,6 @@ impl GoalRuntimeHandle {
         if thread.inject_if_running(vec![item]).await.is_err() {
             tracing::debug!("skipping goal steering because no turn is active");
         }
-    }
-
-    /// Validates a managed document without mutating the turn.  A Goal created
-    /// through the legacy text API has no managed-document row and remains
-    /// governed by its existing objective; once a managed row exists, any
-    /// missing, drifted, or unverifiable bytes are a typed admission failure.
-    pub(crate) async fn validate_managed_goal_document_for_turn(&self) -> Result<(), String> {
-        let Ok(Some(goal)) = self
-            .inner
-            .state_dbs
-            .thread_goals()
-            .get_thread_goal(self.thread_id())
-            .await
-        else {
-            return Ok(());
-        };
-        if goal.status != codex_state::ThreadGoalStatus::Active {
-            return Ok(());
-        }
-        let Ok(Some(_)) = self
-            .inner
-            .state_dbs
-            .thread_goals()
-            .get_thread_goal_document(self.thread_id())
-            .await
-        else {
-            if goal.objective.starts_with(MANAGED_GOAL_POINTER_PREFIX) {
-                return Err("managed Goal document metadata is missing".to_string());
-            }
-            return Ok(());
-        };
-        self.goal_for_prompt(&goal).await.map(|_| ())
-    }
-
-    pub(crate) async fn inject_managed_goal_document_for_active_turn(&self) -> Result<(), String> {
-        let Ok(Some(goal)) = self
-            .inner
-            .state_dbs
-            .thread_goals()
-            .get_thread_goal(self.thread_id())
-            .await
-        else {
-            return Ok(());
-        };
-        if goal.status != codex_state::ThreadGoalStatus::Active {
-            return Ok(());
-        }
-        let Ok(Some(_)) = self
-            .inner
-            .state_dbs
-            .thread_goals()
-            .get_thread_goal_document(self.thread_id())
-            .await
-        else {
-            if goal.objective.starts_with(MANAGED_GOAL_POINTER_PREFIX) {
-                return Err("managed Goal document metadata is missing".to_string());
-            }
-            return Ok(());
-        };
-        let goal = self.goal_for_prompt(&goal).await?;
-        self.inject_active_turn_steering(objective_updated_steering_item(&goal))
-            .await;
-        Ok(())
     }
 
     pub(crate) async fn account_active_goal_progress(
@@ -897,7 +694,6 @@ impl GoalRuntimeHandle {
                 self.inner.event_emitter.thread_goal_updated(
                     event_id.to_string(),
                     Some(turn_id.to_string()),
-                    goal_id.clone(),
                     goal.clone(),
                 );
                 Some(AccountedGoalProgress { goal, goal_id })
@@ -959,7 +755,6 @@ impl GoalRuntimeHandle {
                 self.inner.event_emitter.thread_goal_updated(
                     event_id.to_string(),
                     /*turn_id*/ None,
-                    goal_id.clone(),
                     goal.clone(),
                 );
                 Some(AccountedGoalProgress { goal, goal_id })
@@ -987,49 +782,5 @@ impl GoalRuntimeHandle {
                 .is_none_or(|expected_goal_id| goal.goal_id == expected_goal_id)
                 .then_some(goal.status)
         }))
-    }
-
-    async fn goal_for_prompt(&self, goal: &codex_state::ThreadGoal) -> Result<ThreadGoal, String> {
-        let Some(document) = self
-            .inner
-            .state_dbs
-            .thread_goals()
-            .get_thread_goal_document(self.thread_id())
-            .await
-            .map_err(|err| err.to_string())?
-        else {
-            if goal.objective.starts_with(MANAGED_GOAL_POINTER_PREFIX) {
-                return Err("managed Goal document metadata is missing".to_string());
-            }
-            return Ok(protocol_goal_from_state(goal.clone()));
-        };
-        if document.mission_revision != goal.mission_revision {
-            return Err(
-                "managed Goal document mission revision does not match the current Goal"
-                    .to_string(),
-            );
-        }
-        let relative_path = Path::new(document.path.as_str());
-        if relative_path.is_absolute()
-            || relative_path
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
-            return Err("managed Goal document path is outside the state directory".to_string());
-        }
-        let path = self.inner.state_dbs.sqlite().home().join(relative_path);
-        let bytes = fs::read(path)
-            .await
-            .map_err(|err| format!("managed Goal document read failed: {err}"))?;
-        if bytes.len() as i64 != document.byte_length
-            || format!("{:x}", Sha256::digest(&bytes)) != document.sha256
-        {
-            return Err("managed Goal document digest or byte length mismatch".to_string());
-        }
-        let objective = String::from_utf8(bytes)
-            .map_err(|_| "managed Goal document is not valid UTF-8".to_string())?;
-        let mut prompt_goal = protocol_goal_from_state(goal.clone());
-        prompt_goal.objective = objective;
-        Ok(prompt_goal)
     }
 }

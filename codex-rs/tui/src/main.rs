@@ -1,3 +1,7 @@
+// Release builds exceed rustc's default query depth when laying out the async
+// MessageProcessor::handle_initialized_client_request future.
+#![recursion_limit = "256"]
+
 use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_arg0::arg0_dispatch_or_else;
@@ -7,7 +11,6 @@ use codex_tui::ExitReason;
 use codex_tui::run_main;
 use codex_utils_cli::CliConfigOverrides;
 use std::io::Write;
-use supports_color::Stream;
 
 #[derive(Parser, Debug)]
 struct TopCli {
@@ -23,6 +26,9 @@ fn main() -> anyhow::Result<()> {
     arg0_dispatch_or_else(|arg0_paths: Arg0DispatchPaths| async move {
         let top_cli = TopCli::parse();
         let mut inner = top_cli.inner;
+        inner.shared.override_usage =
+            codex_utils_cli::OverrideUsage::capture(&top_cli.config_overrides)
+                .map_err(anyhow::Error::msg)?;
         inner
             .config_overrides
             .raw_overrides
@@ -39,16 +45,10 @@ fn main() -> anyhow::Result<()> {
                 eprintln!("ERROR: {message}");
                 true
             }
-            ExitReason::UserRequested
-            | ExitReason::Archived(_)
-            | ExitReason::TurnInterrupted
-            | ExitReason::ThreadRemoved => false,
+            ExitReason::UserRequested | ExitReason::TurnInterrupted => false,
         };
 
-        let color_enabled = supports_color::on(Stream::Stdout).is_some();
-        for line in exit_info.format_exit_messages(color_enabled) {
-            println!("{line}");
-        }
+        exit_info.print_exit_messages();
         if is_fatal {
             std::io::stdout().flush()?;
             std::process::exit(1);

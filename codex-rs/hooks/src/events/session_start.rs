@@ -84,7 +84,7 @@ pub struct SessionStartOutcome {
     pub hook_events: Vec<HookCompletedEvent>,
     pub should_stop: bool,
     pub stop_reason: Option<String>,
-    pub additional_contexts: Vec<String>,
+    pub additional_contexts: Vec<crate::HookContext>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -127,9 +127,9 @@ pub(crate) async fn run(
         };
     }
 
-    let (input_json, turn_id) = match request.target {
+    let (input, turn_id) = match request.target {
         StartHookTarget::SessionStart { source } => {
-            let input_json = match serde_json::to_string(&SessionStartCommandInput::new(
+            let input = match serde_json::to_value(SessionStartCommandInput::new(
                 request.session_id.to_string(),
                 request.transcript_path.clone(),
                 request.cwd.display().to_string(),
@@ -137,7 +137,7 @@ pub(crate) async fn run(
                 request.permission_mode.clone(),
                 source.as_str().to_string(),
             )) {
-                Ok(input_json) => input_json,
+                Ok(input) => input,
                 Err(error) => {
                     return serialization_failure_outcome(
                         common::serialization_failure_hook_events(
@@ -148,7 +148,7 @@ pub(crate) async fn run(
                     );
                 }
             };
-            (input_json, turn_id)
+            (input, turn_id)
         }
         StartHookTarget::SubagentStart {
             turn_id: subagent_turn_id,
@@ -166,8 +166,8 @@ pub(crate) async fn run(
                 agent_id,
                 agent_type,
             };
-            let input_json = match serde_json::to_string(&input) {
-                Ok(input_json) => input_json,
+            let input = match serde_json::to_value(input) {
+                Ok(input) => input,
                 Err(error) => {
                     return serialization_failure_outcome(
                         common::serialization_failure_hook_events(
@@ -178,14 +178,14 @@ pub(crate) async fn run(
                     );
                 }
             };
-            (input_json, Some(subagent_turn_id))
+            (input, Some(subagent_turn_id))
         }
     };
 
     let results = dispatcher::execute_handlers(
         engine,
         matched,
-        input_json,
+        &input,
         request.cwd.as_path(),
         turn_id,
         parse_completed,
@@ -223,7 +223,7 @@ pub(crate) async fn run(
 /// `continue:false`; `SubagentStart` stays context-injection-only.
 fn parse_completed(
     handler: &ConfiguredHandler,
-    run_result: HandlerRunResult,
+    mut run_result: HandlerRunResult,
     turn_id: Option<String>,
 ) -> dispatcher::ParsedHandler<SessionStartHandlerData> {
     let mut entries = Vec::new();
@@ -267,6 +267,7 @@ fn parse_completed(
                             &mut additional_contexts_for_model,
                             handler,
                             additional_context,
+                            &run_result.context_metadata,
                         );
                     }
                     let _ = parsed.universal.suppress_output;
@@ -308,6 +309,7 @@ fn parse_completed(
                         &mut additional_contexts_for_model,
                         handler,
                         additional_context,
+                        &run_result.context_metadata,
                     );
                 }
             }
@@ -328,6 +330,23 @@ fn parse_completed(
         },
     }
 
+    if status != HookRunStatus::Failed {
+        additional_contexts_for_model.extend(run_result.encrypted_context.drain(..).map(
+            |payload| AdditionalContext {
+                context: crate::HookContext {
+                    payload,
+                    metadata: run_result.context_metadata.clone(),
+                },
+                limit: handler.additional_context_limit,
+            },
+        ));
+    }
+
+    if let Some(reason) = common::apply_failure_policy(handler, &mut status, &mut entries) {
+        should_stop = true;
+        stop_reason = Some(reason);
+    }
+
     let completed = HookCompletedEvent {
         turn_id,
         run: dispatcher::completed_summary(handler, &run_result, status, entries),
@@ -345,16 +364,18 @@ fn parse_completed(
 }
 
 fn serialization_failure_outcome(hook_events: Vec<HookCompletedEvent>) -> SessionStartOutcome {
+    let stop_reason = common::failure_block_reason(&hook_events);
     SessionStartOutcome {
         hook_events,
-        should_stop: false,
-        stop_reason: None,
+        should_stop: stop_reason.is_some(),
+        stop_reason,
         additional_contexts: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use codex_config::HookFailurePolicy;
     use codex_protocol::protocol::HookEventName;
     use codex_protocol::protocol::HookOutputEntry;
     use codex_protocol::protocol::HookOutputEntryKind;
@@ -386,7 +407,7 @@ mod tests {
                 should_stop: false,
                 stop_reason: None,
                 additional_contexts_for_model: vec![AdditionalContext {
-                    text: "hello from hook".to_string(),
+                    context: crate::HookContext::harness("hello from hook".to_string()),
                     limit: AdditionalContextLimit::from_config(Some(7)),
                 }],
             }
@@ -419,7 +440,7 @@ mod tests {
                 should_stop: true,
                 stop_reason: Some("pause".to_string()),
                 additional_contexts_for_model: vec![AdditionalContext {
-                    text: "do not inject".to_string(),
+                    context: crate::HookContext::harness("do not inject".to_string()),
                     limit: Default::default(),
                 }],
             }
@@ -442,32 +463,49 @@ mod tests {
 
     #[test]
     fn invalid_json_like_stdout_fails_instead_of_becoming_model_context() {
-        let parsed = parse_completed(
-            &handler(),
-            run_result(
+        for (on_failure, expected_status, stop_reason) in [
+            (HookFailurePolicy::Continue, HookRunStatus::Failed, None),
+            (
+                HookFailurePolicy::Block,
+                HookRunStatus::Blocked,
+                Some("SessionStart hook failed. This hook is configured to block continuation on failure.".to_string()),
+            ),
+        ] {
+            let mut handler = handler();
+            handler.on_failure = on_failure;
+            let mut result = run_result(
                 Some(0),
                 r#"{"hookSpecificOutput":{"hookEventName":"SessionStart""#,
                 "",
-            ),
-            /*turn_id*/ None,
-        );
+            );
+            result.encrypted_context.push(crate::HookContextPayload::EncryptedToolOutput {
+                name: "encrypted_output".to_string(),
+                namespace: Some("mcp__memory".to_string()),
+                encrypted_content: "sealed-memory".to_string(),
+            });
+            let parsed = parse_completed(&handler, result, /*turn_id*/ None);
 
-        assert_eq!(
-            parsed.data,
-            SessionStartHandlerData {
-                should_stop: false,
-                stop_reason: None,
-                additional_contexts_for_model: Vec::new(),
-            }
-        );
-        assert_eq!(parsed.completed.run.status, HookRunStatus::Failed);
-        assert_eq!(
-            parsed.completed.run.entries,
-            vec![HookOutputEntry {
+            let mut entries = vec![HookOutputEntry {
                 kind: HookOutputEntryKind::Error,
                 text: "hook returned invalid session start JSON output".to_string(),
-            }]
-        );
+            }];
+            if let Some(reason) = &stop_reason {
+                entries.push(HookOutputEntry {
+                    kind: HookOutputEntryKind::Feedback,
+                    text: reason.clone(),
+                });
+            }
+            assert_eq!(
+                parsed.data,
+                SessionStartHandlerData {
+                    should_stop: stop_reason.is_some(),
+                    stop_reason,
+                    additional_contexts_for_model: Vec::new(),
+                }
+            );
+            assert_eq!(parsed.completed.run.status, expected_status);
+            assert_eq!(parsed.completed.run.entries, entries);
+        }
     }
 
     #[test]
@@ -486,7 +524,7 @@ mod tests {
                 should_stop: false,
                 stop_reason: None,
                 additional_contexts_for_model: vec![AdditionalContext {
-                    text: "hello from subagent hook".to_string(),
+                    context: crate::HookContext::harness("hello from subagent hook".to_string()),
                     limit: AdditionalContextLimit::from_config(Some(4_096)),
                 }],
             }
@@ -520,7 +558,7 @@ mod tests {
                 should_stop: false,
                 stop_reason: None,
                 additional_contexts_for_model: vec![AdditionalContext {
-                    text: "child context".to_string(),
+                    context: crate::HookContext::harness("child context".to_string()),
                     limit: Default::default(),
                 }],
             }
@@ -543,10 +581,12 @@ mod tests {
     fn handler_for(event_name: HookEventName) -> ConfiguredHandler {
         ConfiguredHandler {
             builtin: false,
+            plugin_trust: None,
             event_name,
             matcher: None,
             timeout_sec: 600,
             status_message: None,
+            on_failure: Default::default(),
             additional_context_limit: Default::default(),
             source_path: test_path_buf("/tmp/hooks.json").abs().into(),
             source: codex_protocol::protocol::HookSource::User,
@@ -561,6 +601,9 @@ mod tests {
 
     fn run_result(exit_code: Option<i32>, stdout: &str, stderr: &str) -> HandlerRunResult {
         HandlerRunResult {
+            encrypted_context: Vec::new(),
+            structured_content: None,
+            context_metadata: codex_protocol::models::ContentItemMetadata::harness(),
             started_at: 1,
             completed_at: 2,
             duration_ms: 1,

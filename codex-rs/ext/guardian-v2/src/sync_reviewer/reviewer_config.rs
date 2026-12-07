@@ -36,18 +36,31 @@ pub(crate) fn build_reviewer_config(parent_config: &Config) -> anyhow::Result<Co
     config.mcp_servers.set(HashMap::new()).map_err(|err| {
         anyhow::anyhow!("guardian review session could not clear MCP servers: {err}")
     })?;
+    let conversation_history_tools = config
+        .features
+        .enabled(Feature::GuardianConversationHistoryTools);
     for feature in [
         Feature::Collab,
         Feature::MultiAgentV2,
         Feature::GuardianV2,
         Feature::TokenBudget,
         Feature::ContextManagement,
+        Feature::AsyncCompaction,
+        Feature::AsyncCompactionRootOnly,
         Feature::CodexHooks,
         Feature::Apps,
         Feature::Plugins,
         Feature::WebSearchRequest,
         Feature::WebSearchCached,
     ] {
+        if (feature == Feature::Apps && conversation_history_tools)
+            || (matches!(
+                feature,
+                Feature::AsyncCompaction | Feature::AsyncCompactionRootOnly
+            ) && parent_config.guardian_model_provider.is_none())
+        {
+            continue;
+        }
         config.features.disable(feature).map_err(|err| {
             anyhow::anyhow!(
                 "guardian review session could not disable `features.{}`: {err}",

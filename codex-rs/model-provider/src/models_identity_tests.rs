@@ -3,43 +3,7 @@
 use super::*;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use codex_model_provider_info::WireApi;
 use pretty_assertions::assert_eq;
-use std::path::Path;
-use tempfile::tempdir;
-
-fn kimi_code_provider() -> ModelProviderInfo {
-    ModelProviderInfo {
-        name: "Kimi For Coding".to_string(),
-        base_url: Some("https://api.kimi.com/coding/v1".to_string()),
-        wire_api: WireApi::Chat,
-        requires_openai_auth: false,
-        ..Default::default()
-    }
-}
-
-fn write_kimi_credentials(
-    codex_home: &Path,
-    access_token: &str,
-    refresh_token: &str,
-    expires_at: u64,
-) {
-    let credentials_dir = codex_home.join("credentials");
-    std::fs::create_dir_all(&credentials_dir).expect("create credentials directory");
-    let credentials = serde_json::json!({
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "expires_at": expires_at,
-        "scope": "scope",
-        "token_type": "Bearer",
-        "expires_in": 600,
-    });
-    std::fs::write(
-        credentials_dir.join("kimi-code.json"),
-        serde_json::to_vec(&credentials).expect("serialize credentials"),
-    )
-    .expect("write credentials");
-}
 
 fn chatgpt_auth(email: &str, user: &str, account: &str, plan: &str, signature: &str) -> CodexAuth {
     let claims = serde_json::json!({
@@ -81,10 +45,10 @@ fn cache_identity_tracks_account_email_user_plan_and_auth_mode_but_not_token_ref
 
 #[test]
 fn cache_identity_tracks_provider_routing_and_effective_api_credentials() {
-    let auth = CodexAuth::from_api_key("first-key");
+    let auth = CodexAuth::from_api_key("sk-proj-fedramp-synthetic-test-key");
     let provider = ModelProviderInfo::create_openai_provider(Some("https://one.example/v1".into()));
     let key = identity(&provider, Some(&auth)).unwrap();
-    let other_key = CodexAuth::from_api_key("second-key");
+    let other_key = CodexAuth::from_api_key("sk-proj-fedramp-rotated-test-key");
     assert_ne!(identity(&provider, Some(&other_key)).unwrap(), key);
     let mut other_provider = provider.clone();
     other_provider.base_url = Some("https://two.example/v1".into());
@@ -98,6 +62,18 @@ fn cache_identity_tracks_provider_routing_and_effective_api_credentials() {
         "another-project".into(),
     )]));
     assert_ne!(identity(&other_provider, Some(&auth)).unwrap(), key);
+
+    let mut provider = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+    // Keep identities stable while the endpoint residency test runs in parallel.
+    provider.http_headers = Some(std::collections::HashMap::from([(
+        codex_login::default_client::RESIDENCY_HEADER_NAME.to_string(),
+        "us".into(),
+    )]));
+    let key = identity(&provider, Some(&auth)).unwrap();
+    provider.base_url = Some("https://gov.api.openai.com/v1".into());
+    assert_eq!(identity(&provider, Some(&auth)).unwrap(), key);
+    provider.base_url = Some("https://api.openai.com/v1".into());
+    assert_ne!(identity(&provider, Some(&auth)).unwrap(), key);
 }
 
 #[test]
@@ -139,65 +115,28 @@ fn cache_identity_tracks_catalog_url() {
 }
 
 #[test]
-fn cache_identity_distinguishes_provider_credential_fingerprints() {
-    let provider = kimi_code_provider();
-    let first = identity_with_credential_fingerprint(&provider, None, Some("account-one"))
-        .expect("first identity");
-    let second = identity_with_credential_fingerprint(&provider, None, Some("account-two"))
-        .expect("second identity");
-
-    assert_ne!(first, second);
-}
-
-#[test]
-fn cache_identity_does_not_reuse_saved_kimi_credentials_when_file_is_missing() {
-    let provider = kimi_code_provider();
-    let codex_home = tempdir().expect("tempdir");
-    let missing = identity_with_codex_home(&provider, None, Some(codex_home.path()))
-        .expect("identity without saved credentials");
-
-    write_kimi_credentials(
-        codex_home.path(),
-        "saved-access-token",
-        "saved-refresh-token",
-        123,
-    );
-    let saved = identity_with_codex_home(&provider, None, Some(codex_home.path()))
-        .expect("identity with saved credentials");
-
-    assert_ne!(missing, saved);
-}
-
-#[test]
-fn cache_identity_changes_after_kimi_token_file_refresh_without_exposing_tokens() {
-    let provider = kimi_code_provider();
-    let codex_home = tempdir().expect("tempdir");
-    write_kimi_credentials(
-        codex_home.path(),
-        "access-token-before-refresh",
-        "refresh-token-before-refresh",
-        123,
-    );
-    let before_refresh = identity_with_codex_home(&provider, None, Some(codex_home.path()))
-        .expect("identity before refresh");
-
-    write_kimi_credentials(
-        codex_home.path(),
-        "access-token-after-refresh",
-        "refresh-token-after-refresh",
-        456,
-    );
-    let after_refresh = identity_with_codex_home(&provider, None, Some(codex_home.path()))
-        .expect("identity after refresh");
-
-    assert_ne!(before_refresh, after_refresh);
-    for secret in [
-        "access-token-before-refresh",
-        "refresh-token-before-refresh",
-        "access-token-after-refresh",
-        "refresh-token-after-refresh",
-    ] {
-        assert!(!before_refresh.contains(secret));
-        assert!(!after_refresh.contains(secret));
+fn provider_key_catalog_identity_does_not_depend_on_unused_login() {
+    let mut provider =
+        ModelProviderInfo::create_openai_provider(Some("https://api.openai.com/v1".into()));
+    // Keep this input stable while the residency test changes the process default.
+    provider.http_headers = Some(std::collections::HashMap::from([(
+        codex_login::default_client::RESIDENCY_HEADER_NAME.to_string(),
+        "us".into(),
+    )]));
+    provider.requires_openai_auth = false;
+    provider.experimental_bearer_token = Some("provider-key".into());
+    let identity_without_login = identity(&provider, /*auth*/ None).unwrap();
+    let selected_key = CodexAuth::from_api_key("provider-key");
+    let unused_login = chatgpt_auth("user@example.com", "user", "workspace", "team", "token");
+    for auth in [&selected_key, &unused_login] {
+        assert_eq!(
+            identity(&provider, Some(auth)).unwrap(),
+            identity_without_login
+        );
     }
+    provider.experimental_bearer_token = Some("different-provider-key".into());
+    assert_ne!(
+        identity(&provider, /*auth*/ None).unwrap(),
+        identity_without_login
+    );
 }

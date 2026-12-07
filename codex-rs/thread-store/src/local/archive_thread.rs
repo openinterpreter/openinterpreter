@@ -283,6 +283,7 @@ mod tests {
 
         let archived = store
             .list_threads(ListThreadsParams {
+                included_thread_ids: None,
                 page_size: 10,
                 cursor: None,
                 sort_key: ThreadSortKey::CreatedAt,
@@ -296,7 +297,6 @@ mod tests {
                 search_term: None,
                 relation_filter: None,
                 use_state_db_only: false,
-                include_empty_preview: false,
             })
             .await
             .expect("archived listing");
@@ -336,15 +336,15 @@ mod tests {
             .mark_backfill_complete(/*last_watermark*/ None)
             .await
             .expect("backfill should be complete");
-        let mut builder = codex_state::ThreadMetadataBuilder::new(
+        let builder = codex_state::ThreadMetadataBuilder::new(
             thread_id,
             selected_rollout_path,
             Utc::now(),
             SessionSource::Cli,
-        );
-        builder.model_provider = Some(config.default_model_provider_id.clone());
-        builder.cwd = home.path().to_path_buf();
-        builder.cli_version = Some("test_version".to_string());
+        )
+        .with_model_provider(Some(config.default_model_provider_id.clone()))
+        .with_cwd(home.path().to_path_buf())
+        .with_cli_version("test_version".to_string());
         let metadata = builder.build(config.default_model_provider_id.as_str());
         runtime
             .upsert_thread(&metadata)
@@ -368,5 +368,60 @@ mod tests {
         assert_eq!(updated.rollout_path, archived_path);
         assert!(updated.archived_at.is_some());
         assert_eq!(updated.recency_at, metadata.recency_at);
+        let contents = std::fs::read_to_string(&archived_path).expect("archived rollout");
+        let (header, _) = contents.split_once('\n').expect("header and history");
+        let mut header: serde_json::Value = serde_json::from_str(header).expect("header");
+        let mut metadata = metadata;
+        for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+            metadata.history_mode = mode;
+            header["payload"]["history_mode"] = serde_json::to_value(mode).expect("history mode");
+            // A moved rollout's header must remain readable even if its history cannot be decoded.
+            let mut contents = serde_json::to_vec(&header).expect("serialize header");
+            contents.extend_from_slice(b"\n\xff");
+            std::fs::write(&archived_path, contents).expect("update rollout");
+            // The file moved, but SQLite still points to its old location.
+            runtime
+                .upsert_thread(&metadata)
+                .await
+                .expect("stale SQLite path");
+            let meta = store
+                .read_session_meta(crate::LoadThreadHistoryParams {
+                    thread_id,
+                    include_archived: true,
+                })
+                .await
+                .expect("metadata before SQLite update");
+            let expected = codex_rollout::read_session_meta_line(&archived_path)
+                .await
+                .expect("archived header")
+                .meta;
+            assert_eq!(
+                serde_json::to_value(meta).expect("metadata"),
+                serde_json::to_value(&expected).expect("header")
+            );
+            let params = crate::LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            };
+            assert!(matches!(
+                store.read_session_meta(params.clone()).await,
+                Err(ThreadStoreError::ThreadNotFound { .. })
+            ));
+            runtime
+                .mark_archived(thread_id, &archived_path, Utc::now())
+                .await
+                .expect("archived SQLite path");
+            std::fs::rename(&archived_path, &active_path)
+                .expect("move before unarchive SQLite update");
+            let meta = store
+                .read_session_meta(params)
+                .await
+                .expect("visible unarchived metadata");
+            assert_eq!(
+                serde_json::to_value(meta).expect("metadata"),
+                serde_json::to_value(expected).expect("header")
+            );
+            std::fs::rename(&active_path, &archived_path).expect("restore archived rollout");
+        }
     }
 }

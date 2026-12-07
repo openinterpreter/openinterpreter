@@ -12,16 +12,15 @@ use uuid::Uuid;
 
 use crate::exec::ExecCapturePolicy;
 use crate::exec::StdoutStream;
-use crate::exec::execute_exec_request;
 use crate::exec_env::create_env;
 use crate::exec_env::inject_apply_patch_env;
 use crate::exec_env::inject_session_env;
 use crate::sandboxing::ExecRequest;
+use crate::sandboxing::execute_env;
 use crate::session::TurnInput;
 use crate::session::turn_context::TurnContext;
 use crate::shell::Shell;
 use crate::state::TaskKind;
-use crate::tools::format_exec_output_str;
 use crate::tools::runtimes::RuntimePathPrepends;
 #[cfg(unix)]
 use crate::tools::runtimes::apply_package_path_prepend;
@@ -122,7 +121,9 @@ pub(crate) async fn execute_user_shell_command(
         // standalone lifecycle tasks (for example /shell, and review once it emits TurnStarted).
         // `/compact` is an intentional exception because compaction requests should not include
         // freshly reinjected context before the summary/replacement history is applied.
-        session.emit_turn_started(&turn_context).await;
+        session
+            .emit_turn_started(&turn_context, TaskKind::Regular)
+            .await;
     }
 
     let Some((turn_environment, environment_shell)) = turn_context
@@ -168,7 +169,7 @@ pub(crate) async fn execute_user_shell_command(
     let shell_environment_policy = turn_environment.shell_environment_policy();
     let mut exec_env_map = create_env(shell_environment_policy, Some(session.thread_id));
     inject_session_env(&mut exec_env_map, session.session_id());
-    inject_apply_patch_env(&mut exec_env_map, &turn_context.config.features);
+    inject_apply_patch_env(&mut exec_env_map);
     if exec_env_map.contains_key(PROXY_ACTIVE_ENV_KEY) {
         strip_managed_proxy_env(&mut exec_env_map);
     }
@@ -189,6 +190,7 @@ pub(crate) async fn execute_user_shell_command(
             turn_context.as_ref(),
             &TurnItem::CommandExecution(CommandExecutionItem {
                 model_context: None,
+                sandbox_type: None,
                 id: call_id.clone(),
                 plugin_id: None,
                 script_path: None,
@@ -199,41 +201,27 @@ pub(crate) async fn execute_user_shell_command(
                 source: ExecCommandSource::UserShell,
                 interaction_input: None,
                 status: CommandExecutionStatus::InProgress,
-                stdout: None,
-                stderr: None,
                 aggregated_output: None,
                 exit_code: None,
                 duration: None,
-                formatted_output: None,
             }),
         )
         .await;
 
     let permission_profile = PermissionProfile::Disabled;
-    let exec_env = ExecRequest {
-        command: exec_command.clone(),
-        cwd: cwd.clone().into(),
-        env: exec_env_map,
-        exec_server_env_config: None,
-        exec_server_shell_snapshot: None,
-        // `/shell` is the explicit full-access escape hatch, so it must not
-        // inherit a managed proxy from the surrounding session or turn.
-        network: None,
-        network_environment_id: None,
-        expiration: timeout_ms.unwrap_or(USER_SHELL_TIMEOUT_MS).into(),
-        capture_policy: ExecCapturePolicy::ShellTool,
-        sandbox: SandboxType::None,
-        windows_sandbox_policy_cwd: cwd.clone().into(),
-        windows_sandbox_workspace_roots: Vec::new(),
-        windows_sandbox_level: turn_context.windows_sandbox_level,
+    // `/shell` is the explicit full-access escape hatch, so it must not inherit a managed proxy.
+    let exec_env = ExecRequest::new(
+        exec_command,
+        cwd.clone(),
+        exec_env_map,
+        timeout_ms.unwrap_or(USER_SHELL_TIMEOUT_MS).into(),
+        ExecCapturePolicy::ShellTool,
+        SandboxType::None,
+        Vec::new(),
+        turn_context.windows_sandbox_level,
         permission_profile,
-        windows_sandbox_filesystem_overrides: None,
-        arg0: None,
-        exec_server_sandbox: None,
-        exec_server_enforce_managed_network: false,
-        exec_server_managed_network: None,
-        exec_server_network_proxy: None,
-    };
+        /*arg0*/ None,
+    );
 
     let stdout_stream = Some(StdoutStream {
         sub_id: turn_context.sub_id.clone(),
@@ -241,7 +229,7 @@ pub(crate) async fn execute_user_shell_command(
         tx_event: session.get_tx_event(),
     });
 
-    let exec_result = execute_exec_request(exec_env, stdout_stream, /*after_spawn*/ None)
+    let exec_result = execute_env(exec_env, stdout_stream)
         .or_cancel(&cancellation_token)
         .await;
 
@@ -269,6 +257,7 @@ pub(crate) async fn execute_user_shell_command(
                     turn_context.as_ref(),
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
+                        sandbox_type: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,
@@ -279,12 +268,9 @@ pub(crate) async fn execute_user_shell_command(
                         source: ExecCommandSource::UserShell,
                         interaction_input: None,
                         status: CommandExecutionStatus::Failed,
-                        stdout: Some(String::new()),
-                        stderr: Some(aborted_message.clone()),
                         aggregated_output: Some(aborted_message.clone()),
                         exit_code: Some(-1),
                         duration: Some(Duration::ZERO),
-                        formatted_output: Some(aborted_message),
                     }),
                 )
                 .await;
@@ -295,6 +281,7 @@ pub(crate) async fn execute_user_shell_command(
                     turn_context.as_ref(),
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
+                        sandbox_type: Some(SandboxType::None),
                         id: call_id.clone(),
                         plugin_id: None,
                         script_path: None,
@@ -309,15 +296,9 @@ pub(crate) async fn execute_user_shell_command(
                         } else {
                             CommandExecutionStatus::Failed
                         },
-                        stdout: Some(output.stdout.text.clone()),
-                        stderr: Some(output.stderr.text.clone()),
                         aggregated_output: Some(output.aggregated_output.text.clone()),
                         exit_code: Some(output.exit_code),
                         duration: Some(output.duration),
-                        formatted_output: Some(format_exec_output_str(
-                            &output,
-                            turn_context.model_info().truncation_policy.into(),
-                        )),
                     }),
                 )
                 .await;
@@ -341,6 +322,7 @@ pub(crate) async fn execute_user_shell_command(
                     turn_context.as_ref(),
                     TurnItem::CommandExecution(CommandExecutionItem {
                         model_context: None,
+                        sandbox_type: None,
                         id: call_id,
                         plugin_id: None,
                         script_path: None,
@@ -351,15 +333,9 @@ pub(crate) async fn execute_user_shell_command(
                         source: ExecCommandSource::UserShell,
                         interaction_input: None,
                         status: CommandExecutionStatus::Failed,
-                        stdout: Some(exec_output.stdout.text.clone()),
-                        stderr: Some(exec_output.stderr.text.clone()),
                         aggregated_output: Some(exec_output.aggregated_output.text.clone()),
                         exit_code: Some(exec_output.exit_code),
                         duration: Some(exec_output.duration),
-                        formatted_output: Some(format_exec_output_str(
-                            &exec_output,
-                            turn_context.model_info().truncation_policy.into(),
-                        )),
                     }),
                 )
                 .await;

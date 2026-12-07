@@ -15,14 +15,15 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::AuthProviderResolver;
 use bytes::Bytes;
-use codex_api::SharedAuthProvider;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::HttpClient;
 use codex_exec_server::HttpHeader;
 use codex_exec_server::HttpRedirectPolicy;
 use codex_exec_server::HttpRequestParams;
 use codex_exec_server::HttpResponseBodyStream;
+use codex_protocol::protocol::W3cTraceContext;
 use futures::StreamExt;
 use futures::stream;
 use futures::stream::BoxStream;
@@ -40,6 +41,7 @@ use rmcp::model::ConstString;
 use rmcp::model::DiscoverRequestMethod;
 use rmcp::model::ErrorCode;
 use rmcp::model::ErrorData;
+use rmcp::model::JsonRpcError;
 use rmcp::model::JsonRpcMessage;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::RequestId;
@@ -54,12 +56,23 @@ use rmcp::transport::streamable_http_client::StreamableHttpPostResponse;
 use sse_stream::Sse;
 use sse_stream::SseStream;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::bounded_stdio_transport::MAX_MCP_STDIO_LINE_BYTES;
 use crate::event_notification_transport::MAX_EVENT_NOTIFICATION_BYTES;
 use crate::http_client_redirect::SameOriginRedirectHttpClient;
+use crate::oauth::OAuthRuntime;
+use crate::protocol_mode::matches_response_id;
 
 use crate::www_authenticate::insufficient_scope_challenge;
+
+#[path = "recovery_handshake_cleanup.rs"]
+mod recovery_handshake_cleanup;
+
+pub(crate) use recovery_handshake_cleanup::RecoveryHandshakeCleanup;
+pub(crate) use recovery_handshake_cleanup::RecoveryHandshakeGuard;
+use recovery_handshake_cleanup::SdkDeleteClaim;
 
 const EVENT_STREAM_MIME_TYPE: &str = "text/event-stream";
 const JSON_MIME_TYPE: &str = "application/json";
@@ -67,22 +80,43 @@ const HEADER_SESSION_ID: &str = "Mcp-Session-Id";
 const NON_JSON_RESPONSE_BODY_PREVIEW_BYTES: usize = 8_192;
 const LEGACY_HTTP_PREVALIDATION_ERROR_CODE: ErrorCode = ErrorCode(-32000);
 const EVENT_STREAM_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+// A coordinated OAuth refresh can hold the manager through a 60s credential-lock
+// wait and a 45s provider request. Leave time for persistence before DELETE.
+const RECOVERY_CLEANUP_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+const RECOVERY_HANDSHAKE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamableHttpRedirectMode {
     Legacy,
     AgentPluginV1,
+    Disabled,
+}
+
+/// Shared by the transports for a single handshake, including its retries.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HttpHandshake {
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) final_attempt: bool,
+    // rmcp can turn an HTTP failure into a JSON-RPC error, dropping the status.
+    pub(crate) last_error_status: Option<u16>,
+    modern_version_offered: bool,
 }
 
 #[derive(Clone)]
 pub(crate) struct StreamableHttpClientAdapter {
+    request_hook: Option<crate::McpRequestHookProvider>,
+    handshake_rejection: Option<Arc<std::sync::OnceLock<String>>>,
     http_client: Arc<dyn HttpClient>,
     default_headers: HeaderMap,
-    auth_provider: Option<SharedAuthProvider>,
+    auth_provider: Option<Arc<dyn AuthProviderResolver>>,
     event_stream_cancellations: Arc<Mutex<HashMap<RequestId, oneshot::Sender<()>>>>,
     has_configured_headers: bool,
     redirect_mode: StreamableHttpRedirectMode,
-    initialize_deadline: Arc<Mutex<Option<Instant>>>,
+    handshake: Arc<Mutex<HttpHandshake>>,
+    initialize_cancellation: Option<CancellationToken>,
+    handshake_cleanup: Option<RecoveryHandshakeCleanup>,
+    // The SDK sends handshakes on its worker without request metadata.
+    handshake_trace: Option<W3cTraceContext>,
 }
 
 struct EventStreamCancellation {
@@ -101,10 +135,22 @@ impl Drop for EventStreamCancellation {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StreamableHttpClientAdapterError {
+    #[error(transparent)]
+    Auth(#[from] codex_api::AuthError),
     #[error("streamable HTTP session expired with 404 Not Found")]
     SessionExpired404,
     #[error(transparent)]
     HttpRequest(#[from] ExecServerError),
+    #[error(transparent)]
+    HandshakeHttpRequest(ExecServerError),
+    #[error("MCP request hook rejected the message: {0}")]
+    RequestHook(String),
+    #[error("unexpected server response: HTTP {status}: {body}")]
+    HttpStatus {
+        status: u16,
+        body: String,
+        retryable: bool,
+    },
     #[error("invalid HTTP header: {0}")]
     Header(String),
     #[error("MCP response body exceeds {maximum_bytes} bytes")]
@@ -115,20 +161,143 @@ impl StreamableHttpClientAdapter {
     pub(crate) fn new(
         http_client: Arc<dyn HttpClient>,
         default_headers: HeaderMap,
-        auth_provider: Option<SharedAuthProvider>,
+        auth_provider: Option<Arc<dyn AuthProviderResolver>>,
         has_configured_headers: bool,
         redirect_mode: StreamableHttpRedirectMode,
-        initialize_deadline: Arc<Mutex<Option<Instant>>>,
+        handshake: Arc<Mutex<HttpHandshake>>,
     ) -> Self {
         Self {
+            request_hook: None,
+            handshake_rejection: None,
             http_client: Arc::new(SameOriginRedirectHttpClient::new(http_client)),
             default_headers,
             auth_provider,
             event_stream_cancellations: Arc::default(),
             has_configured_headers,
             redirect_mode,
-            initialize_deadline,
+            handshake,
+            initialize_cancellation: None,
+            handshake_cleanup: None,
+            handshake_trace: crate::trace_context::current_w3c_trace_context(),
         }
+    }
+
+    pub(crate) fn set_request_hook(
+        &mut self,
+        hook: Option<crate::McpRequestHookProvider>,
+    ) -> Option<Arc<std::sync::OnceLock<String>>> {
+        self.handshake_rejection = hook.as_ref().map(|_| Arc::default());
+        self.request_hook = hook;
+        self.handshake_rejection.clone()
+    }
+
+    pub(crate) fn enable_recovery_cancellation(
+        &mut self,
+        cleanup: RecoveryHandshakeCleanup,
+    ) -> CancellationToken {
+        self.handshake_cleanup = Some(cleanup);
+        self.initialize_cancellation
+            .insert(CancellationToken::new())
+            .clone()
+    }
+
+    pub(crate) fn set_recovery_cleanup_oauth(&self, oauth: &OAuthRuntime) {
+        if let Some(cleanup) = &self.handshake_cleanup {
+            cleanup.set_oauth(oauth.clone());
+        }
+    }
+
+    pub(crate) fn recovery_cleanup(&self) -> Option<&RecoveryHandshakeCleanup> {
+        self.handshake_cleanup.as_ref()
+    }
+
+    async fn cleanup_session(
+        &self,
+        uri: Arc<str>,
+        session: Arc<str>,
+        auth: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+        cleanup: RecoveryHandshakeCleanup,
+    ) -> std::result::Result<(), StreamableHttpError<StreamableHttpClientAdapterError>> {
+        let auth =
+            match tokio::time::timeout(RECOVERY_CLEANUP_AUTH_TIMEOUT, cleanup.resolve_token(auth))
+                .await
+            {
+                Ok(auth) => auth,
+                Err(_) => {
+                    tracing::warn!("timed out waiting for MCP cleanup credentials");
+                    return Err(StreamableHttpError::UnexpectedServerResponse(
+                        "timed out waiting for MCP cleanup credentials".into(),
+                    ));
+                }
+            };
+        let result = tokio::time::timeout(
+            RECOVERY_HANDSHAKE_CLEANUP_TIMEOUT,
+            self.delete_session_inner(uri, session, auth, headers),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(StreamableHttpError::UnexpectedServerResponse(
+                "timed out deleting cancelled MCP initialization session".into(),
+            ))
+        });
+        if result.is_err() {
+            tracing::warn!("failed to clean up cancelled MCP initialization session");
+        }
+        result
+    }
+
+    async fn delete_session_inner(
+        &self,
+        uri: Arc<str>,
+        session: Arc<str>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> std::result::Result<(), StreamableHttpError<StreamableHttpClientAdapterError>> {
+        let mut headers = self.default_headers.clone();
+        headers.extend(custom_headers);
+        self.add_auth_headers(&mut headers).await?;
+        if let Some(auth_token) = auth_token {
+            insert_header(
+                &mut headers,
+                AUTHORIZATION,
+                format!("Bearer {auth_token}"),
+                StreamableHttpClientAdapterError::Header,
+            )?;
+        }
+        insert_header(
+            &mut headers,
+            HeaderName::from_static("mcp-session-id"),
+            session.to_string(),
+            StreamableHttpClientAdapterError::Header,
+        )?;
+        let redirect_policy = self.redirect_policy(&headers);
+
+        let response = self
+            .http_client
+            .http_request(HttpRequestParams {
+                method: "DELETE".to_string(),
+                url: uri.to_string(),
+                headers: protocol_headers(&headers),
+                body: None,
+                timeout_ms: None,
+                redirect_policy,
+                request_id: "buffered-request".to_string(),
+                stream_response: false,
+            })
+            .await
+            .map_err(StreamableHttpClientAdapterError::from)
+            .map_err(StreamableHttpError::Client)?;
+
+        if response.status == StatusCode::METHOD_NOT_ALLOWED.as_u16() {
+            return Ok(());
+        }
+        if !status_is_success(response.status) {
+            return Err(StreamableHttpError::UnexpectedServerResponse(
+                format!("DELETE returned HTTP {}", response.status).into(),
+            ));
+        }
+        Ok(())
     }
 
     fn redirect_policy(&self, headers: &HeaderMap) -> HttpRedirectPolicy {
@@ -136,22 +305,89 @@ impl StreamableHttpClientAdapter {
     }
 }
 
-impl StreamableHttpClient for StreamableHttpClientAdapter {
-    type Error = StreamableHttpClientAdapterError;
-
-    async fn post_message(
+impl StreamableHttpClientAdapter {
+    async fn post_message_inner(
         &self,
         uri: Arc<str>,
         message: ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+    ) -> std::result::Result<
+        StreamableHttpPostResponse,
+        StreamableHttpError<StreamableHttpClientAdapterError>,
+    > {
+        if let JsonRpcMessage::Notification(notification) = &message
+            && let ClientNotification::CancelledNotification(cancelled) = &notification.notification
+            && let Some(request_id) = cancelled.params.request_id.as_ref()
+            && let Some(cancellation) = self
+                .event_stream_cancellations
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(request_id)
+        {
+            let _ = cancellation.send(());
+            return Ok(StreamableHttpPostResponse::Accepted);
+        }
+
         let (mcp_method, mcp_request_id) = client_jsonrpc_message_fields(&message);
+        let is_discovery_request = mcp_method.as_deref() == Some(DiscoverRequestMethod::VALUE);
+        let is_handshake_request = matches!(
+            mcp_method.as_deref(),
+            Some("initialize" | "notifications/initialized")
+        ) || is_discovery_request;
+        // Only the current POST's status can describe a terminal handshake failure.
+        // Clear it before auth and I/O, either of which can fail without a response.
+        let handshake = if is_handshake_request {
+            let mut state = self
+                .handshake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.last_error_status = None;
+            *state
+        } else {
+            HttpHandshake::default()
+        };
+        let recovery_allocation = self
+            .handshake_cleanup
+            .as_ref()
+            .filter(|_| mcp_method.as_deref() == Some("initialize"))
+            .map(|cleanup| {
+                (
+                    cleanup.clone(),
+                    Arc::clone(&uri),
+                    auth_token.clone(),
+                    custom_headers.clone(),
+                )
+            });
+        let mut body = serde_json::to_value(&message).map_err(StreamableHttpError::Deserialize)?;
+        let hook_error = |error: anyhow::Error| {
+            // RMCP can surface a failed notification as a retryable channel close.
+            if mcp_method.as_deref() == Some("notifications/initialized")
+                && let Some(rejection) = &self.handshake_rejection
+            {
+                let _ = rejection.set(error.to_string());
+            }
+            StreamableHttpError::Client(StreamableHttpClientAdapterError::RequestHook(
+                error.to_string(),
+            ))
+        };
+        // Tools carry edits prepared before admission and reused on recovery.
+        // RMCP constructs other messages (including the handshake) inside its worker.
+        let prepared = if let JsonRpcMessage::Request(request) = &message
+            && let Some(edits) = rmcp::model::GetExtensions::extensions(&request.request)
+                .get::<Arc<crate::McpRequestEdits>>()
+        {
+            Some(Arc::clone(edits))
+        } else if let Some(hook) = &self.request_hook {
+            hook.prepare_message(&mut body).await.map_err(hook_error)?
+        } else {
+            None
+        };
         let has_session_id = session_id.is_some();
         let mut headers = self.default_headers.clone();
         headers.extend(custom_headers);
-        self.add_auth_headers(&mut headers);
+        self.add_auth_headers(&mut headers).await?;
         insert_header(
             &mut headers,
             ACCEPT,
@@ -164,7 +400,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             JSON_MIME_TYPE.to_string(),
             StreamableHttpClientAdapterError::Header,
         )?;
-        if let Some(auth_token) = auth_token {
+        if let Some(auth_token) = auth_token.as_ref() {
             insert_header(
                 &mut headers,
                 AUTHORIZATION,
@@ -181,7 +417,10 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             )?;
         }
 
-        let is_discovery_request = mcp_method.as_deref() == Some(DiscoverRequestMethod::VALUE);
+        if let Some(prepared) = prepared {
+            prepared.apply_headers(&mut headers).map_err(hook_error)?;
+        }
+
         let is_event_stream_request = mcp_method.as_deref() == Some("events/stream");
         let uses_modern_protocol = headers
             .get(HEADER_MCP_PROTOCOL_VERSION)
@@ -197,52 +436,47 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         } else {
             self.redirect_policy(&headers)
         };
-        let timeout_ms = if matches!(
-            mcp_method.as_deref(),
-            Some("initialize" | "notifications/initialized")
-        ) || mcp_method.as_deref() == Some(DiscoverRequestMethod::VALUE)
+        let handshake_trace = if is_discovery_request || mcp_method.as_deref() == Some("initialize")
         {
-            self.initialize_deadline
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .map(|deadline| {
-                    u64::try_from(
-                        deadline
-                            .saturating_duration_since(Instant::now())
-                            .as_millis(),
-                    )
-                    .unwrap_or(u64::MAX)
-                    .max(1)
-                })
+            self.handshake_trace.as_ref()
+        } else {
+            None
+        };
+        let request_span = crate::trace_context::request_span_and_trace_headers(
+            &body,
+            &mut headers,
+            handshake_trace,
+        );
+        let body = serde_json::to_vec(&body).map_err(StreamableHttpError::Deserialize)?;
+        let has_authorization_header = headers.contains_key(AUTHORIZATION);
+        let timeout_ms = if let Some(deadline) = handshake.deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let millis = if self.initialize_cancellation.is_some() {
+                if remaining.is_zero() {
+                    return Err(StreamableHttpError::TransportChannelClosed);
+                }
+                remaining.as_nanos().div_ceil(/*rhs*/ 1_000_000)
+            } else {
+                remaining.as_millis().max(1)
+            };
+            Some(u64::try_from(millis).unwrap_or(u64::MAX))
         } else {
             None
         };
 
-        let body = serde_json::to_vec(&message).map_err(StreamableHttpError::Deserialize)?;
-        let has_authorization_header = headers.contains_key(AUTHORIZATION);
-        if let JsonRpcMessage::Notification(notification) = &message
-            && let ClientNotification::CancelledNotification(cancelled) = &notification.notification
-            && let Some(request_id) = cancelled.params.request_id.as_ref()
-            && let Some(cancellation) = self
-                .event_stream_cancellations
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(request_id)
-        {
-            let _ = cancellation.send(());
-            return Ok(StreamableHttpPostResponse::Accepted);
-        }
-
-        let request = self.http_client.http_request_stream(HttpRequestParams {
-            method: "POST".to_string(),
-            url: uri.to_string(),
-            headers: protocol_headers(&headers),
-            body: Some(body.into()),
-            timeout_ms,
-            redirect_policy,
-            request_id: "buffered-request".to_string(),
-            stream_response: true,
-        });
+        let request = self
+            .http_client
+            .http_request_stream(HttpRequestParams {
+                method: "POST".to_string(),
+                url: uri.to_string(),
+                headers: protocol_headers(&headers),
+                body: Some(body.into()),
+                timeout_ms,
+                redirect_policy,
+                request_id: "buffered-request".to_string(),
+                stream_response: true,
+            })
+            .instrument(request_span);
         let response = if is_event_stream_request {
             tokio::time::timeout(EVENT_STREAM_RESPONSE_TIMEOUT, request)
                 .await
@@ -264,11 +498,27 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                     has_session_id,
                     has_authorization_header,
                 );
-                return Err(StreamableHttpError::Client(
-                    StreamableHttpClientAdapterError::from(error),
-                ));
+                let error = if is_handshake_request {
+                    StreamableHttpClientAdapterError::HandshakeHttpRequest(error)
+                } else {
+                    StreamableHttpClientAdapterError::HttpRequest(error)
+                };
+                return Err(StreamableHttpError::Client(error));
             }
         };
+
+        if is_handshake_request && !status_is_success(response.status) {
+            self.handshake
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_error_status = Some(response.status);
+        }
+        if status_is_success(response.status)
+            && let Some((cleanup, uri, auth, headers)) = recovery_allocation
+            && let Some(session) = response_header(&response.headers, HEADER_SESSION_ID)
+        {
+            cleanup.register(self.clone(), uri, Arc::from(session), auth, headers);
+        }
 
         if response.status == StatusCode::NOT_FOUND.as_u16() && session_id.is_some() {
             return Err(StreamableHttpError::Client(
@@ -276,6 +526,13 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             ));
         }
         if response.status == StatusCode::UNAUTHORIZED.as_u16() {
+            if let (Some(cleanup), Some(session), Some(token)) = (
+                &self.handshake_cleanup,
+                session_id.as_ref(),
+                auth_token.as_deref(),
+            ) {
+                cleanup.reject(session, token);
+            }
             let challenges = response
                 .headers
                 .iter()
@@ -306,57 +563,172 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             return Ok(StreamableHttpPostResponse::Accepted);
         }
 
-        let content_type = response_header(&response.headers, CONTENT_TYPE);
-        let session_id = response_header(&response.headers, HEADER_SESSION_ID);
-        if !status_is_success(response.status) {
-            let body = collect_body(&mut body_stream, maximum_response_bytes).await?;
-            if !retryable_post_response_status(mcp_method.as_deref(), response.status)
-                && (content_type
-                    .as_deref()
-                    .is_some_and(|content_type| content_type.starts_with(JSON_MIME_TYPE))
-                    || (mcp_method.as_deref() == Some(DiscoverRequestMethod::VALUE)
-                        && response.status == StatusCode::BAD_REQUEST.as_u16()
-                        && !has_session_id))
-                && let Some(response_message) = parse_json_rpc_error(&body)
-            {
-                return Ok(StreamableHttpPostResponse::Json(
-                    legacy_discovery_fallback_response(
-                        &message,
-                        response_message,
-                        response.status == StatusCode::BAD_REQUEST.as_u16() && !has_session_id,
-                    ),
-                    session_id,
-                ));
-            }
-            if mcp_method.as_deref() == Some(DiscoverRequestMethod::VALUE)
-                && !has_session_id
-                && matches!(
-                    StatusCode::from_u16(response.status).ok(),
-                    Some(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
-                )
-                && content_type
-                    .as_deref()
-                    .is_none_or(|content_type| !content_type.starts_with(JSON_MIME_TYPE))
-                && let JsonRpcMessage::Request(request) = &message
-            {
-                let legacy_error = ServerJsonRpcMessage::error(
-                    ErrorData::new(
-                        ErrorCode::METHOD_NOT_FOUND,
-                        "legacy MCP endpoint does not support server/discover",
-                        None,
-                    ),
-                    Some(request.id.clone()),
-                );
-                return Ok(StreamableHttpPostResponse::Json(legacy_error, session_id));
-            }
+        // A reply answers the peer's request. A body returned to that POST
+        // must never resolve one of our own pending requests with the same ID.
+        if matches!(
+            message,
+            JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_)
+        ) {
             return Err(StreamableHttpError::UnexpectedServerResponse(
                 format!(
-                    "HTTP {}: {}",
-                    response.status,
-                    body_preview(String::from_utf8_lossy(&body).to_string())
+                    "expected acknowledgement for MCP reply, got HTTP {}",
+                    response.status
                 )
                 .into(),
             ));
+        }
+
+        let content_type = response_header(&response.headers, CONTENT_TYPE);
+        let session_id = response_header(&response.headers, HEADER_SESSION_ID);
+        // A version offer rules out a downgrade, even if a retry rebuilt the transport.
+        let is_reoffer = is_discovery_request && handshake.modern_version_offered;
+        let remember_version_offer = |reply: &ServerJsonRpcMessage| {
+            if is_discovery_request
+                && let JsonRpcMessage::Error(error) = reply
+                && error.error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+            {
+                self.handshake
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .modern_version_offered = true;
+            }
+        };
+        let classify = |reply, allow_uncorrelated_http_rejection| {
+            let reply = legacy_discovery_fallback_response(
+                &message,
+                reply,
+                allow_uncorrelated_http_rejection,
+            )?;
+            remember_version_offer(&reply);
+            if is_discovery_request && let JsonRpcMessage::Error(error) = &reply {
+                // A version offer already established that the server speaks modern MCP.
+                if is_reoffer && !is_modern_discovery_error(error.error.code) {
+                    return Err(StreamableHttpError::UnexpectedServerResponse(
+                        format!(
+                            "server rejected discovery after offering a modern protocol: {}",
+                            error.error
+                        )
+                        .into(),
+                    ));
+                }
+            }
+            Ok(reply)
+        };
+        if !status_is_success(response.status) {
+            let body = collect_body(&mut body_stream, maximum_response_bytes).await?;
+            let is_json = content_type
+                .as_deref()
+                .is_some_and(|value| value.starts_with(JSON_MIME_TYPE));
+            let sessionless_discovery =
+                is_discovery_request && !headers.contains_key(HEADER_SESSION_ID);
+            let initial_discovery = sessionless_discovery && !is_reoffer;
+            let status = response.status;
+            let discovery_bad_request = sessionless_discovery && status == 400;
+            let challenge = response_header(&response.headers, WWW_AUTHENTICATE.as_str());
+            let preview = || body_preview(String::from_utf8_lossy(&body).into_owned());
+            let http_error = || {
+                let auth = challenge
+                    .as_deref()
+                    .filter(|_| discovery_bad_request)
+                    .map(|value| format!(" (WWW-Authenticate: {})", body_preview(value)))
+                    .unwrap_or_default();
+                StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
+                    status,
+                    body: format!("{}{auth}", preview()),
+                    retryable: false,
+                })
+            };
+            let retry = || {
+                // The status still requires a retry, but a correlated version offer
+                // must survive it. Apply the same ID and legacy-version checks.
+                if is_discovery_request
+                    && let HttpRejection::RpcError(error) = classify_http_rejection(status, &body)
+                    && let Ok(reply) = legacy_discovery_fallback_response(
+                        &message,
+                        JsonRpcMessage::Error(error),
+                        /*allow_uncorrelated_http_rejection*/ false,
+                    )
+                {
+                    remember_version_offer(&reply);
+                }
+                StreamableHttpError::Client(StreamableHttpClientAdapterError::HttpStatus {
+                    status,
+                    body: preview(),
+                    retryable: true,
+                })
+            };
+
+            // Only a sessionless probe can be rejected before JSON-RPC dispatch.
+            // Retry transient errors first. On the last attempt a 5xx can mean
+            // the server consistently fails to dispatch an unknown method.
+            let can_retry = is_handshake_request || mcp_method.as_deref() == Some("tools/list");
+            let discovery_rejection = match status {
+                408 | 429 if can_retry => return Err(retry()),
+                500 | 502 | 503 | 504 if can_retry => {
+                    if !initial_discovery || !handshake.final_attempt {
+                        return Err(retry());
+                    }
+                    true
+                }
+                300..=399 | 401 | 403 | 407 if is_discovery_request => return Err(http_error()),
+                400..=499 => sessionless_discovery,
+                _ => false,
+            };
+            if !discovery_rejection && !is_json {
+                return Err(http_error());
+            }
+            let fallback_id = match &message {
+                JsonRpcMessage::Request(request)
+                    if initial_discovery && discovery_rejection && challenge.is_none() =>
+                {
+                    Some(&request.id)
+                }
+                _ => None,
+            };
+            let error = match (classify_http_rejection(status, &body), fallback_id) {
+                (HttpRejection::Http, Some(id)) => {
+                    return Ok(StreamableHttpPostResponse::Json(
+                        ServerJsonRpcMessage::error(
+                            ErrorData::invalid_request(
+                                format!("server/discover rejected with HTTP {status}"),
+                                None,
+                            ),
+                            Some(id.clone()),
+                        ),
+                        None,
+                    ));
+                }
+                // Middleware can reject the request before reading its ID. Python's
+                // HTTP 400 uses "server-error". Keep strict correlation for protocol errors.
+                (HttpRejection::RpcError(error), Some(id))
+                    if !is_modern_discovery_error(error.error.code)
+                        && error.error.code != ErrorCode::METHOD_NOT_FOUND
+                        && (error.id.is_none()
+                            || (discovery_bad_request
+                                && matches!(&error.id, Some(RequestId::String(value)) if value.as_ref() == "server-error"))) =>
+                {
+                    return Ok(StreamableHttpPostResponse::Json(
+                        ServerJsonRpcMessage::error(error.error, Some(id.clone())),
+                        None,
+                    ));
+                }
+                (HttpRejection::RpcError(error), _) => error,
+                (HttpRejection::UnexpectedRpc | HttpRejection::Http, _) => return Err(http_error()),
+            };
+            let reply = classify(
+                JsonRpcMessage::Error(error),
+                initial_discovery && discovery_bad_request,
+            )?;
+            // A challenge alone is ambiguous. An explicit legacy rejection or
+            // modern negotiation response still identifies the protocol.
+            if is_discovery_request
+                && challenge.is_some()
+                && !matches!(&reply, JsonRpcMessage::Error(error)
+                    if error.error.code == ErrorCode::METHOD_NOT_FOUND || is_modern_discovery_error(error.error.code))
+            {
+                return Err(http_error());
+            }
+            return Ok(StreamableHttpPostResponse::Json(reply, session_id));
         }
         match content_type.as_deref() {
             Some(content_type) if content_type.starts_with(EVENT_STREAM_MIME_TYPE) => {
@@ -376,9 +748,8 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
 
                         let response = serde_json::from_slice(data.as_bytes())
                             .map_err(StreamableHttpError::Deserialize)?;
-                        let response = legacy_discovery_fallback_response(
-                            &message, response, /*allow_uncorrelated_http_rejection*/ false,
-                        );
+                        let response =
+                            classify(response, /*allow_uncorrelated_http_rejection*/ false)?;
                         if matches!(
                             &response,
                             JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_)
@@ -427,11 +798,10 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                 let response_message =
                     serde_json::from_slice(&body).map_err(StreamableHttpError::Deserialize)?;
                 Ok(StreamableHttpPostResponse::Json(
-                    legacy_discovery_fallback_response(
-                        &message,
+                    classify(
                         response_message,
                         /*allow_uncorrelated_http_rejection*/ false,
-                    ),
+                    )?,
                     session_id,
                 ))
             }
@@ -445,6 +815,67 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
             }
         }
     }
+}
+
+impl StreamableHttpClient for StreamableHttpClientAdapter {
+    type Error = StreamableHttpClientAdapterError;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_token: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> std::result::Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let Some(initialize_cancellation) = &self.initialize_cancellation else {
+            return self
+                .post_message_inner(uri, message, session_id, auth_token, custom_headers)
+                .await;
+        };
+        let method = match &message {
+            JsonRpcMessage::Request(request) => Some(request.request.method()),
+            JsonRpcMessage::Notification(notification) => match &notification.notification {
+                ClientNotification::InitializedNotification(notification) => {
+                    Some(notification.method.as_str())
+                }
+                ClientNotification::CustomNotification(notification) => {
+                    Some(notification.method.as_str())
+                }
+                _ => None,
+            },
+            JsonRpcMessage::Response(_) | JsonRpcMessage::Error(_) => None,
+        };
+        let handshake = matches!(method, Some("initialize" | "notifications/initialized"))
+            || method == Some(DiscoverRequestMethod::VALUE);
+        if let Some(cleanup) = &self.handshake_cleanup
+            && let Some(session) = &session_id
+        {
+            cleanup.update_auth_and_headers(session, &auth_token, &custom_headers);
+        }
+        let post = self.post_message_inner(uri, message, session_id, auth_token, custom_headers);
+        let result = if handshake {
+            tokio::select! {
+                biased;
+                _ = initialize_cancellation.cancelled() => {
+                    Err(StreamableHttpError::TransportChannelClosed)
+                }
+                result = post => result,
+            }
+        } else {
+            post.await
+        };
+        match result {
+            Ok(StreamableHttpPostResponse::Sse(events, session)) if handshake => {
+                let cancelled = initialize_cancellation.clone().cancelled_owned();
+                Ok(StreamableHttpPostResponse::Sse(
+                    events.take_until(cancelled).boxed(),
+                    session,
+                ))
+            }
+            result => result,
+        }
+    }
 
     async fn delete_session(
         &self,
@@ -453,50 +884,25 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> std::result::Result<(), StreamableHttpError<Self::Error>> {
-        let mut headers = self.default_headers.clone();
-        headers.extend(custom_headers);
-        self.add_auth_headers(&mut headers);
-        if let Some(auth_token) = auth_token {
-            insert_header(
-                &mut headers,
-                AUTHORIZATION,
-                format!("Bearer {auth_token}"),
-                StreamableHttpClientAdapterError::Header,
-            )?;
+        if let Some(cleanup) = &self.handshake_cleanup {
+            cleanup.update_auth_and_headers(&session, &auth_token, &custom_headers);
+            match cleanup.claim_sdk_delete(&session) {
+                SdkDeleteClaim::AlreadyClaimed(done) => {
+                    done.cancelled().await;
+                    return Ok(());
+                }
+                SdkDeleteClaim::Owned(delete) => {
+                    return delete.await.unwrap_or_else(|error| {
+                        Err(StreamableHttpError::UnexpectedServerResponse(
+                            format!("MCP initialization cleanup task failed: {error}").into(),
+                        ))
+                    });
+                }
+                SdkDeleteClaim::Untracked => {}
+            }
         }
-        insert_header(
-            &mut headers,
-            HeaderName::from_static("mcp-session-id"),
-            session.to_string(),
-            StreamableHttpClientAdapterError::Header,
-        )?;
-        let redirect_policy = self.redirect_policy(&headers);
-
-        let response = self
-            .http_client
-            .http_request(HttpRequestParams {
-                method: "DELETE".to_string(),
-                url: uri.to_string(),
-                headers: protocol_headers(&headers),
-                body: None,
-                timeout_ms: None,
-                redirect_policy,
-                request_id: "buffered-request".to_string(),
-                stream_response: false,
-            })
+        self.delete_session_inner(uri, session, auth_token, custom_headers)
             .await
-            .map_err(StreamableHttpClientAdapterError::from)
-            .map_err(StreamableHttpError::Client)?;
-
-        if response.status == StatusCode::METHOD_NOT_ALLOWED.as_u16() {
-            return Ok(());
-        }
-        if !status_is_success(response.status) {
-            return Err(StreamableHttpError::UnexpectedServerResponse(
-                format!("DELETE returned HTTP {}", response.status).into(),
-            ));
-        }
-        Ok(())
     }
 
     async fn get_stream(
@@ -512,7 +918,7 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
     > {
         let mut headers = self.default_headers.clone();
         headers.extend(custom_headers);
-        self.add_auth_headers(&mut headers);
+        self.add_auth_headers(&mut headers).await?;
         insert_header(
             &mut headers,
             ACCEPT,
@@ -597,10 +1003,23 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
 }
 
 impl StreamableHttpClientAdapter {
-    fn add_auth_headers(&self, headers: &mut HeaderMap) {
-        if let Some(auth_provider) = &self.auth_provider {
-            headers.extend(auth_provider.to_auth_headers());
+    async fn add_auth_headers(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), StreamableHttpError<StreamableHttpClientAdapterError>> {
+        if let Some(resolver) = &self.auth_provider {
+            let provider = resolver
+                .resolve(headers)
+                .await
+                .map_err(StreamableHttpClientAdapterError::from)
+                .map_err(StreamableHttpError::Client)?;
+            *headers = provider
+                .apply_auth_headers(std::mem::take(headers))
+                .await
+                .map_err(StreamableHttpClientAdapterError::from)
+                .map_err(StreamableHttpError::Client)?;
         }
+        Ok(())
     }
 }
 
@@ -734,39 +1153,62 @@ fn status_is_success(status: u16) -> bool {
     StatusCode::from_u16(status).is_ok_and(|status| status.is_success())
 }
 
-fn retryable_post_response_status(mcp_method: Option<&str>, status: u16) -> bool {
-    let Ok(status) = StatusCode::from_u16(status) else {
-        return false;
-    };
-    is_retryable_http_status(status)
-        && matches!(
-            mcp_method,
-            Some(
-                DiscoverRequestMethod::VALUE
-                    | "initialize"
-                    | "notifications/initialized"
-                    | "tools/list"
-            )
-        )
+enum HttpRejection {
+    RpcError(JsonRpcError),
+    UnexpectedRpc,
+    Http,
 }
 
-fn is_retryable_http_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT
-    )
-}
-
-fn parse_json_rpc_error(body: &[u8]) -> Option<ServerJsonRpcMessage> {
+// A result, request, notification, or malformed RPC cannot authorize fallback.
+// Ordinary gateway JSON (e.g. {"detail": ...}) is still an HTTP rejection.
+fn classify_http_rejection(status: u16, body: &[u8]) -> HttpRejection {
     match serde_json::from_slice::<ServerJsonRpcMessage>(body) {
-        Ok(message @ JsonRpcMessage::Error(_)) => Some(message),
-        _ => None,
+        Ok(JsonRpcMessage::Error(error)) => return HttpRejection::RpcError(error),
+        Ok(_) => return HttpRejection::UnexpectedRpc,
+        Err(_) => {}
     }
+    let looks_like_rpc = |value: &serde_json::Value| {
+        value.get("jsonrpc").is_some()
+            || value.get("result").is_some()
+            || value.get("method").is_some()
+            // Gateways can repeat the HTTP status in error.code without an RPC envelope.
+            || value.pointer("/error/code").is_some_and(|code| {
+                code.is_number()
+                    && (value.get("id").is_some() || code.as_u64() != Some(u64::from(status)))
+            })
+    };
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(value)
+            if looks_like_rpc(&value)
+                || value
+                    .as_array()
+                    .is_some_and(|batch| batch.iter().any(looks_like_rpc)) =>
+        {
+            HttpRejection::UnexpectedRpc
+        }
+        Err(error) => {
+            let body = body.trim_ascii_start();
+            // Keep truncated batches and batches containing RPC objects distinct from
+            // bracketed plain text such as "[ERROR] Expected initialize".
+            if body.starts_with(b"{")
+                || (body.starts_with(b"[") && (error.is_eof() || body.contains(&b'{')))
+            {
+                HttpRejection::UnexpectedRpc
+            } else {
+                HttpRejection::Http
+            }
+        }
+        _ => HttpRejection::Http,
+    }
+}
+
+fn is_modern_discovery_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::HEADER_MISMATCH
+            | ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
+            | ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+    )
 }
 
 fn mcp_redirect_policy(
@@ -774,10 +1216,16 @@ fn mcp_redirect_policy(
     headers: &HeaderMap,
     has_configured_headers: bool,
 ) -> HttpRedirectPolicy {
-    if headers
-        .get(HEADER_MCP_PROTOCOL_VERSION)
-        .and_then(|value| value.to_str().ok())
-        == Some(ProtocolVersion::V_2026_07_28.as_str())
+    if mode == StreamableHttpRedirectMode::Disabled
+        || headers.contains_key("x-openai-agent-assertion")
+        || headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("AgentAssertion "))
+        || headers
+            .get(HEADER_MCP_PROTOCOL_VERSION)
+            .and_then(|value| value.to_str().ok())
+            == Some(ProtocolVersion::V_2026_07_28.as_str())
         || (mode == StreamableHttpRedirectMode::AgentPluginV1
             && (has_configured_headers || headers.contains_key(AUTHORIZATION)))
     {
@@ -787,59 +1235,58 @@ fn mcp_redirect_policy(
     }
 }
 
-// rmcp's automatic lifecycle does not yet recognize deployed legacy discovery
-// rejection shapes. Remove this compatibility shim once the SDK does:
-// https://github.com/modelcontextprotocol/rust-sdk/issues/1040
-fn legacy_discovery_fallback_response(
+// Translate explicit legacy version offers and pre-dispatch rejections for rmcp.
+// Leave ordinary correlated errors intact so Auto can decide whether to initialize.
+pub(super) fn legacy_discovery_fallback_response(
     request: &ClientJsonRpcMessage,
     response: ServerJsonRpcMessage,
     allow_uncorrelated_http_rejection: bool,
-) -> ServerJsonRpcMessage {
+) -> std::result::Result<ServerJsonRpcMessage, StreamableHttpError<StreamableHttpClientAdapterError>>
+{
     let JsonRpcMessage::Request(request) = request else {
-        return response;
+        return Ok(response);
     };
     if request.request.method() != DiscoverRequestMethod::VALUE {
-        return response;
-    }
-
-    if let JsonRpcMessage::Error(error) = &response
-        && error.error.code == ErrorCode::METHOD_NOT_FOUND
-        && error.id.as_ref() != Some(&request.id)
-    {
-        return ServerJsonRpcMessage::error(
-            ErrorData::new(
-                ErrorCode::HEADER_MISMATCH,
-                "server/discover method-not-found response did not match its request ID",
-                None,
-            ),
-            Some(request.id.clone()),
-        );
+        return Ok(response);
     }
 
     let requires_legacy_initialization = match &response {
-        JsonRpcMessage::Response(response) if response.id == request.id => match &response.result {
-            ServerResult::DiscoverResult(result) => {
-                only_known_legacy_protocol_versions(&result.supported_versions)
+        JsonRpcMessage::Response(response) if matches_response_id(&request.id, &response.id) => {
+            match &response.result {
+                ServerResult::DiscoverResult(result) => {
+                    only_known_legacy_protocol_versions(&result.supported_versions)
+                }
+                _ => false,
             }
-            _ => false,
-        },
-        JsonRpcMessage::Error(error) if error.id.as_ref() == Some(&request.id) => {
-            (error.error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
-                && error
+        }
+        JsonRpcMessage::Error(error)
+            if error
+                .id
+                .as_ref()
+                .is_some_and(|id| matches_response_id(&request.id, id))
+                && error.error.code == ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+                && let Some(supported) = error
                     .error
                     .data
                     .as_ref()
-                    .and_then(|data| data.get("supported"))
-                    .and_then(|supported| {
-                        serde_json::from_value::<Vec<ProtocolVersion>>(supported.clone()).ok()
-                    })
-                    .is_some_and(|supported| only_known_legacy_protocol_versions(&supported)))
-                || matches!(
-                    error.error.code,
-                    ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
-                        | ErrorCode::INVALID_REQUEST
-                        | ErrorCode::INVALID_PARAMS
-                ) && explicitly_rejects_modern_protocol_version(&error.error.message)
+                    .and_then(|data| data.get("supported")) =>
+        {
+            // A structured version offer takes precedence over the human-readable message.
+            serde_json::from_value::<Vec<ProtocolVersion>>(supported.clone())
+                .is_ok_and(|versions| only_known_legacy_protocol_versions(&versions))
+        }
+        JsonRpcMessage::Error(error)
+            if error
+                .id
+                .as_ref()
+                .is_some_and(|id| matches_response_id(&request.id, id)) =>
+        {
+            matches!(
+                error.error.code,
+                ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
+                    | ErrorCode::INVALID_REQUEST
+                    | ErrorCode::INVALID_PARAMS
+            ) && explicitly_rejects_modern_protocol_version(&error.error.message)
         }
         JsonRpcMessage::Error(error)
             if allow_uncorrelated_http_rejection
@@ -852,39 +1299,34 @@ fn legacy_discovery_fallback_response(
     };
 
     if requires_legacy_initialization {
-        ServerJsonRpcMessage::error(
+        return Ok(ServerJsonRpcMessage::error(
             ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 "MCP discovery requires legacy initialization",
                 None,
             ),
             Some(request.id.clone()),
-        )
-    } else {
-        let mut response = response;
-        if let JsonRpcMessage::Error(error) = &mut response
-            && !matches!(
-                error.error.code,
-                ErrorCode::METHOD_NOT_FOUND
-                    | ErrorCode::UNSUPPORTED_PROTOCOL_VERSION
-                    | ErrorCode::HEADER_MISMATCH
-                    | ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY
-            )
-        {
-            // rmcp 3.1.3 falls back on other discovery errors, so mark unproven
-            // rejections as modern failures while preserving their diagnostics.
-            error.error.code = ErrorCode::HEADER_MISMATCH;
-        }
-        response
+        ));
     }
+    if let JsonRpcMessage::Error(error) = &response
+        && !error
+            .id
+            .as_ref()
+            .is_some_and(|id| matches_response_id(&request.id, id))
+    {
+        return Err(StreamableHttpError::UnexpectedServerResponse(
+            "server/discover error response did not match its request ID".into(),
+        ));
+    }
+    Ok(response)
 }
 
 fn only_known_legacy_protocol_versions(versions: &[ProtocolVersion]) -> bool {
-    !versions.is_empty()
-        && versions.iter().all(|version| {
-            ProtocolVersion::KNOWN_VERSIONS.contains(version)
-                && version < &ProtocolVersion::V_2026_07_28
-        })
+    !versions.is_empty() && versions.iter().all(is_known_legacy_protocol_version)
+}
+
+pub(super) fn is_known_legacy_protocol_version(version: &ProtocolVersion) -> bool {
+    ProtocolVersion::KNOWN_VERSIONS.contains(version) && version < &ProtocolVersion::V_2026_07_28
 }
 
 fn explicitly_rejects_modern_protocol_version(message: &str) -> bool {

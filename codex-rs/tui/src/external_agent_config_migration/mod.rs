@@ -100,7 +100,7 @@ pub(crate) async fn run_external_agent_config_migration_prompt(
     }
 
     tui.discard_pending_input_before_interactive_screen()?;
-    let events = tui.event_stream();
+    let events = tui.prompt_event_stream();
     tokio::pin!(events);
 
     while !screen.is_done() {
@@ -868,9 +868,6 @@ mod tests {
         );
 
         let rendered = render_screen(&screen, /*width*/ 80, /*height*/ 24);
-        #[cfg(windows)]
-        assert_snapshot!("external_agent_config_migration_prompt_windows", rendered);
-        #[cfg(not(windows))]
         assert_snapshot!("external_agent_config_migration_prompt", rendered);
     }
 

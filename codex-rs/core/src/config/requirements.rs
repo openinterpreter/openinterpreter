@@ -36,9 +36,6 @@ pub(super) fn apply_to_config(
     apply_exact!(log_dir);
     apply_exact!(model_catalog_json);
     apply_exact!(model_provider);
-    if let Some(providers) = &requirements.model_providers {
-        config.model_providers.extend(providers.value.clone());
-    }
     apply_exact!(check_for_update_on_startup);
     apply_exact!(allow_login_shell);
     if requirements
@@ -70,6 +67,11 @@ pub(super) fn apply_to_config(
                 startup_warnings.push(warning);
             }
         }
+    }
+    if let Some(Sourced { value, source }) = requirements.otel.as_deref() {
+        let conflict =
+            codex_config::apply_otel_requirements(config.otel.get_or_insert_default(), value);
+        push_structured_requirement_override_warning("otel", conflict, source, startup_warnings);
     }
 }
 

@@ -1,210 +1,396 @@
-//! Turn-start MCP reconciliation and cooperative discovery cancellation regressions.
+//! Concurrent catalog discovery retains publication and releases preparation on cancellation.
 
 use super::*;
+use crate::McpRefreshReason;
+use codex_extension_api::CloudCatalogRefreshOutcome;
 use codex_mcp::McpResourceClient;
 use codex_mcp::McpResourceClientCacheKey;
+use codex_protocol::models::ResponseInputItem;
 use pretty_assertions::assert_eq;
 
 struct Recorder {
     client: McpResourceClient,
-    requires_mcp: std::sync::atomic::AtomicBool,
+    ready: Arc<tokio::sync::Barrier>,
+    pause: std::sync::atomic::AtomicBool,
     keys: std::sync::Mutex<Vec<McpResourceClientCacheKey>>,
     discovered: tokio::sync::Notify,
 }
 
 impl codex_extension_api::TurnLifecycleContributor for Recorder {
-    fn turn_start_phase(
-        &self,
-        _thread_store: &codex_extension_api::ExtensionData,
-    ) -> codex_extension_api::TurnStartPhase {
-        codex_extension_api::TurnStartPhase::RegularTaskStart
-    }
-
-    fn requires_mcp_runtime(&self, _thread_store: &codex_extension_api::ExtensionData) -> bool {
-        self.requires_mcp.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    fn on_turn_start<'a>(
+    fn refresh_catalog_for_step<'a>(
         &'a self,
-        _input: codex_extension_api::TurnStartInput<'a>,
-    ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+        _input: codex_extension_api::CatalogRefreshInput<'a>,
+    ) -> codex_extension_api::ExtensionFuture<'a, bool> {
         Box::pin(async move {
             self.keys
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(self.client.cache_key());
+            self.ready.wait().await;
             self.discovered.notify_one();
-            std::future::pending::<()>().await;
+            if self.pause.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                std::future::pending::<()>().await;
+            }
+            false
         })
     }
 }
 
-struct RejectingTurnGate(std::sync::Arc<tokio::sync::Notify>);
-
-impl codex_extension_api::TurnLifecycleContributor for RejectingTurnGate {
-    fn turn_start_gate<'a>(
-        &'a self,
-        _input: codex_extension_api::TurnStartInput<'a>,
-    ) -> codex_extension_api::ExtensionFuture<'a, Result<(), String>> {
-        let called = std::sync::Arc::clone(&self.0);
-        Box::pin(async move {
-            called.notify_one();
-            Err("managed mission document is unavailable".to_string())
-        })
-    }
-}
-
+/// Step discovery overlaps providers on ready connections; cancellation releases the catalog lock.
 #[tokio::test]
-async fn regular_task_rejects_failed_turn_gate_before_turn_started() {
-    let (mut session, turn_context, events) = make_session_and_context_with_rx().await;
-    let called = std::sync::Arc::new(tokio::sync::Notify::new());
+async fn step_discovery_reconciles_mcp_skips_prewarm_and_releases_lock_on_cancellation() {
+    let (mut session, turn_context) = make_session_and_context().await;
+    let ready = Arc::new(tokio::sync::Barrier::new(2));
+    let recorder = Arc::new(Recorder {
+        client: McpResourceClient::new(Arc::clone(&session.services.mcp_runtime)),
+        ready: Arc::clone(&ready),
+        pause: std::sync::atomic::AtomicBool::new(true),
+        keys: Default::default(),
+        discovered: Default::default(),
+    });
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
-    builder.turn_lifecycle_contributor(std::sync::Arc::new(RejectingTurnGate(Arc::clone(&called))));
-    Arc::get_mut(&mut session)
-        .expect("session should be uniquely owned before spawning")
-        .services
-        .extensions = Arc::new(builder.build());
+    builder.turn_lifecycle_contributor(recorder.clone());
+    builder.turn_lifecycle_contributor(Arc::new(Recorder {
+        client: recorder.client.clone(),
+        ready,
+        pause: std::sync::atomic::AtomicBool::new(false),
+        keys: Default::default(),
+        discovered: Default::default(),
+    }));
+    session.services.extensions = Arc::new(builder.build());
+    let session = Arc::new(session);
+    let turn_context = Arc::new(turn_context);
+    let prewarm = session
+        .new_startup_prewarm_turn_with_sub_id(INITIAL_SUBMIT_ID.to_owned())
+        .await;
+    session
+        .mcp_runtime_for_step(
+            &prewarm,
+            &[],
+            /*captured_executor_discovery_v2*/ None,
+            &[],
+            &HashSet::new(),
+        )
+        .await
+        .expect("prepare MCP without cloud callbacks");
+    assert!(recorder.keys.lock().expect("recorded keys").is_empty());
+    let initial_key = recorder.client.cache_key();
 
     session
         .spawn_task(
             Arc::clone(&turn_context),
             Vec::new(),
-            crate::tasks::RegularTask::new(),
+            HeldStepTask {
+                kind: TaskKind::Regular,
+                finish: Arc::new(tokio::sync::Notify::new()),
+            },
         )
         .await;
-    tokio::time::timeout(std::time::Duration::from_secs(5), called.notified())
-        .await
-        .expect("regular task should invoke the turn admission gate");
-
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
-    let mut saw_turn_started = false;
-    while tokio::time::Instant::now() < deadline {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(
-            std::cmp::min(remaining, std::time::Duration::from_millis(25)),
-            events.recv(),
-        )
-        .await
-        {
-            Ok(Ok(event)) => {
-                if matches!(
-                    event.msg,
-                    codex_protocol::protocol::EventMsg::TurnStarted(_)
-                ) {
-                    saw_turn_started = true;
-                    break;
-                }
-            }
-            Ok(Err(_)) | Err(_) => break,
+    session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
+    let cancellation = CancellationToken::new();
+    let capture = session.capture_step_context(Arc::clone(&turn_context), &cancellation);
+    tokio::pin!(capture);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            _ = &mut capture => panic!("step must wait for discovery"),
+            () = recorder.discovered.notified() => {}
         }
-    }
-    assert!(
-        !saw_turn_started,
-        "a rejected admission must not emit TurnStarted or enter model execution"
-    );
+    })
+    .await
+    .expect("regular step should discover catalogs");
+    assert!(!session.mcp_refresh.is_pending());
+    let prepared_key = recorder.client.cache_key();
+    assert!(prepared_key != initial_key);
+    assert!(recorder.keys.lock().expect("recorded keys")[0] == prepared_key);
+
+    // Prewarm also skips discovery while a regular turn is preparing a step.
     session
-        .abort_all_tasks(codex_protocol::protocol::TurnAbortReason::Interrupted)
-        .await;
+        .mcp_runtime_for_step(
+            &prewarm,
+            &[],
+            /*captured_executor_discovery_v2*/ None,
+            &[],
+            &HashSet::new(),
+        )
+        .await
+        .expect("prepare MCP without cloud callbacks");
+    assert_eq!(recorder.keys.lock().expect("recorded keys").len(), 1);
+    cancellation.cancel();
+    assert!(capture.await.is_err());
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.capture_step_context(Arc::clone(&turn_context), &CancellationToken::new()),
+    )
+    .await
+    .expect("cancelled discovery must release the catalog lock")
+    .expect("next step should prepare");
+    assert!(recorder.client.cache_key() == prepared_key);
+
+    session.services.mcp_runtime.reconnect_on_next_refresh();
+    session.request_mcp_runtime_refresh(McpRefreshReason::ExplicitInvalidation);
+    session
+        .capture_step_context(turn_context, &CancellationToken::new())
+        .await
+        .expect("step should consume pending reconnect before discovery");
+    let keys = recorder.keys.lock().expect("recorded keys").clone();
+    assert_eq!(keys.len(), 3);
+    assert!(keys[1] == prepared_key);
+    assert!(keys[2] != prepared_key);
+    assert!(keys[2] == recorder.client.cache_key());
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
+/// A published catalog queues MCP prewarm while a sibling is still holding up the refresh.
 #[tokio::test]
-async fn turn_start_refreshes_dirty_mcp_reuses_clean_runtime_and_cancels_discovery() {
-    let (mut session, turn_context) = make_session_and_context().await;
-    let recorder = Arc::new(Recorder {
-        client: McpResourceClient::new(Arc::clone(&session.services.mcp_runtime)),
-        requires_mcp: Default::default(),
-        keys: Default::default(),
-        discovered: Default::default(),
-    });
-    let initial_key = recorder.client.cache_key();
-    let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
-    builder.turn_lifecycle_contributor(recorder.clone());
-    session.services.extensions = Arc::new(builder.build());
-    let session = Arc::new(session);
-    let turn_context = Arc::new(turn_context);
+async fn explicit_cloud_refresh_runs_concurrently_and_awaits_all_results() {
+    struct CatalogGate {
+        entered: Arc<tokio::sync::Barrier>,
+        finish: tokio::sync::Notify,
+        outcome: CloudCatalogRefreshOutcome,
+    }
 
-    for turn in 0..4 {
-        recorder
-            .requires_mcp
-            .store(turn > 0, std::sync::atomic::Ordering::Relaxed);
-        if turn == 0 {
-            session.mark_mcp_runtime_dirty();
-        } else if turn == 3 {
-            session.services.mcp_runtime.reconnect_on_next_refresh();
-            session.request_mcp_runtime_refresh();
+    impl codex_extension_api::TurnLifecycleContributor for CatalogGate {
+        fn refresh_cloud_catalog<'a>(
+            &'a self,
+            _input: codex_extension_api::CloudCatalogRefreshInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, CloudCatalogRefreshOutcome> {
+            Box::pin(async move {
+                self.entered.wait().await;
+                self.finish.notified().await;
+                self.outcome.clone()
+            })
         }
-        session
-            .spawn_task(
-                Arc::clone(&turn_context),
-                Vec::new(),
-                crate::tasks::RegularTask::new(),
-            )
-            .await;
+    }
+
+    let (mut session, _) = make_session_and_context().await;
+    let entered = Arc::new(tokio::sync::Barrier::new(3));
+    let failing = Arc::new(CatalogGate {
+        entered: Arc::clone(&entered),
+        finish: Default::default(),
+        outcome: CloudCatalogRefreshOutcome {
+            result: Err("skill discovery failed".to_string()),
+            needs_mcp_refresh: false,
+        },
+    });
+    let succeeding = Arc::new(CatalogGate {
+        entered: Arc::clone(&entered),
+        finish: Default::default(),
+        outcome: CloudCatalogRefreshOutcome {
+            result: Ok(()),
+            needs_mcp_refresh: true,
+        },
+    });
+    let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
+    builder.turn_lifecycle_contributor(failing.clone());
+    builder.turn_lifecycle_contributor(succeeding.clone());
+    session.services.extensions = Arc::new(builder.build());
+    let (tx, prewarm_requests) = async_channel::bounded(1);
+    session.mcp_prewarm_tx = tx;
+    let session = Arc::new(session);
+    let mut refresh = Box::pin(session.refresh_cloud_plugins());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            result = &mut refresh => panic!("refresh completed before both providers started: {result:?}"),
+            _ = entered.wait() => {}
+        }
+    })
+    .await
+    .expect("both providers must start before either finishes");
+    assert!(!session.mcp_refresh.is_pending());
+
+    let mut lock = Box::pin(session.lock_cloud_catalogs());
+    assert!(futures::poll!(&mut lock).is_pending());
+    drop(lock);
+
+    assert!(prewarm_requests.is_empty());
+    succeeding.finish.notify_one();
+    assert!(futures::poll!(&mut refresh).is_pending());
+    assert!(session.mcp_refresh.is_pending());
+    prewarm_requests
+        .try_recv()
+        .expect("the worker must be notified before the remaining provider finishes");
+    failing.finish.notify_one();
+    assert_eq!(
+        refresh.await.expect_err("one provider failed").to_string(),
+        "skill discovery failed"
+    );
+    assert!(prewarm_requests.is_empty());
+    drop(
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            recorder.discovered.notified(),
+            session.lock_cloud_catalogs(),
         )
         .await
-        .expect("regular-task contributor should run");
-        assert_eq!(session.mcp_refresh.is_pending(), turn == 0);
-        assert_eq!(
-            recorder
-                .keys
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            turn + 1
-        );
-        if turn > 0 {
-            session.refresh_mcp_if_dirty().await;
-            assert!(
-                recorder.client.cache_key()
-                    == recorder
-                        .keys
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)[turn],
-                "a clean refresh must reuse the published MCP runtime"
-            );
-        }
-        let (cancellation_token, done) = {
-            let active_turn = session.active_turn.lock().await;
-            let task = active_turn
-                .as_ref()
-                .and_then(|turn| turn.task.as_ref())
-                .expect("discovery should run inside the registered task");
-            (task.cancellation_token.clone(), Arc::clone(&task.done))
-        };
-        let completed = done.notified();
-        tokio::pin!(completed);
-        completed.as_mut().enable();
-        cancellation_token.cancel();
-        tokio::time::timeout(std::time::Duration::from_secs(5), completed)
-            .await
-            .expect("discovery cancellation must finish the task without forced abort");
-        assert!(
-            session.mcp_refresh.is_pending(),
-            "cancelled discovery must request an MCP refresh before the task completes"
-        );
-        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+        .expect("completed refresh must release the catalog lock"),
+    );
+}
+
+#[derive(Clone, Copy)]
+enum McpPause {
+    Start,
+    Result,
+}
+
+struct PauseMcpCall {
+    phase: McpPause,
+    entered: Notify,
+    release: Notify,
+    outcome: std::sync::OnceLock<codex_extension_api::ToolCallOutcome>,
+}
+
+impl codex_extension_api::ToolLifecycleContributor for PauseMcpCall {
+    fn on_tool_start<'a>(
+        &'a self,
+        input: codex_extension_api::ToolStartInput<'a>,
+    ) -> codex_extension_api::ToolLifecycleFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(input.mcp_tool.unwrap().tool_info().tool.name, "probe");
+            if matches!(self.phase, McpPause::Start) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        })
     }
-    let keys = recorder
-        .keys
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(
-        keys[0] == initial_key,
-        "unrelated contributors must not reconcile MCP"
+
+    fn on_mcp_tool_result<'a>(
+        &'a self,
+        _input: codex_extension_api::McpToolResultInput<'a>,
+    ) -> codex_extension_api::ToolLifecycleFuture<'a> {
+        Box::pin(async move {
+            if matches!(self.phase, McpPause::Result) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+        })
+    }
+
+    fn on_tool_finish<'a>(
+        &'a self,
+        input: codex_extension_api::ToolFinishInput<'a>,
+    ) -> codex_extension_api::ToolLifecycleFuture<'a> {
+        Box::pin(async move { self.outcome.set(input.outcome).expect("one finish") })
+    }
+}
+
+#[test_case::test_case(McpPause::Start; "stop_before_send")]
+#[test_case::test_case(McpPause::Result; "stop_after_send")]
+#[tokio::test]
+async fn mcp_budget_stop_at_handoff(phase: McpPause) -> anyhow::Result<()> {
+    use crate::tools::parallel::ToolCallRuntime;
+    use crate::tools::router::ToolCall;
+    use codex_extension_api::ToolCallOutcome;
+    use core_test_support::hooks::mount_hook_mcp;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let endpoint = wiremock::MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let received = Arc::clone(&calls);
+    mount_hook_mcp(&endpoint, "handoff", &["probe"], move |_| {
+        received.fetch_add(1, Ordering::Relaxed);
+        json!({"content": [{"type":"text", "text":"peer result"}]})
+    })
+    .await;
+    let observer = Arc::new(PauseMcpCall {
+        phase,
+        entered: Notify::new(),
+        release: Notify::new(),
+        outcome: Default::default(),
+    });
+    let (mut session, _) = make_session_and_context().await;
+    let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+    extensions.tool_lifecycle_contributor(observer.clone());
+    session.services.extensions = Arc::new(extensions.build());
+    session
+        .work_budget()
+        .configure(crate::config::RolloutBudgetConfig {
+            enforce_limit: true,
+            limit_budget: 1.0,
+            reminder_at_context_start: false,
+            reminder_at_remaining_tokens: Vec::new(),
+            sampling_token_weight: 1.0,
+            prefill_token_weight: 1.0,
+        });
+    {
+        let mut state = session.state.lock().await;
+        let config = Arc::make_mut(&mut state.session_configuration.original_config_do_not_use);
+        config
+            .mcp_servers
+            .set(serde_json::from_value(json!({"handoff": {
+                "url": format!("{}/repl", endpoint.uri()),
+                "default_tools_approval_mode": "approve"
+            }}))?)?;
+    }
+    let session = Arc::new(session);
+    session.mark_mcp_runtime_dirty(McpRefreshReason::ExplicitInvalidation);
+    session
+        .wait_for_mcp_server(&codex_mcp::McpServerKey::unscoped("handoff"))
+        .await;
+    let turn = session.new_default_turn().await;
+    let cancel = CancellationToken::new();
+    let step = session
+        .capture_step_context_with_required_mcp_servers(
+            turn,
+            &cancel,
+            &["handoff".to_owned()],
+            &HashSet::new(),
+        )
+        .await?;
+    let tool = step
+        .mcp
+        .tools()
+        .iter()
+        .find(|tool| tool.server_name() == "handoff" && tool.tool.name == "probe")
+        .expect("MCP server advertised probe");
+    let call = ToolCall {
+        tool_name: tool.canonical_tool_name(),
+        call_id: "handoff-probe".into(),
+        payload: ToolPayload::Function {
+            arguments: "{}".into(),
+        },
+        encrypted_function_args: None,
+        native_call: None,
+    };
+    let runtime = ToolCallRuntime::new(
+        session.clone(),
+        step,
+        Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
     );
-    assert!(
-        keys[1] != initial_key,
-        "discovery must observe the reconciled generation"
-    );
-    assert!(
-        keys[2] != keys[1],
-        "cancelled cloud preparation must request reprojection on the next turn"
-    );
-    assert!(
-        keys[3] != keys[2],
-        "the next turn must consume a pending reconnect before discovery"
-    );
+    let response = runtime.handle_tool_call(call, cancel);
+    tokio::pin!(response);
+    tokio::select! {
+        () = observer.entered.notified() => {}
+        reply = &mut response => anyhow::bail!("MCP call finished before the observer paused: {reply:?}"),
+    }
+    let usage = codex_protocol::protocol::TokenUsage {
+        output_tokens: 2,
+        ..Default::default()
+    };
+    session
+        .record_rollout_budget_usage("peer-turn", &usage.into())
+        .await?;
+    observer.release.notify_one();
+    let reply = response.await?;
+    let (count, outcome) = match phase {
+        McpPause::Start => {
+            assert_eq!(
+                reply.item,
+                ResponseInputItem::FunctionCallOutput {
+                    call_id: "handoff-probe".into(),
+                    output: FunctionCallOutputPayload::from_text(
+                        "aborted before MCP handoff: rollout budget exhausted".into()
+                    ),
+                }
+                .into()
+            );
+            (0, ToolCallOutcome::Aborted)
+        }
+        McpPause::Result => (1, ToolCallOutcome::Completed { success: true }),
+    };
+    assert_eq!(calls.load(Ordering::Relaxed), count);
+    assert_eq!(observer.outcome.get(), Some(&outcome));
+    session.services.mcp_runtime.shutdown().await;
+    Ok(())
 }

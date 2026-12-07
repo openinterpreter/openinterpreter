@@ -1,10 +1,12 @@
 ---
 source: tui/src/chatwidget/tests/exec_flow.rs
-expression: normalize_completion_timestamps(& (combined))
+expression: combined
 ---
+$ just fix
+
 ↳ Interacted with background terminal · just fix
   └ pwd
 
 • Waited for background terminal · just fix
 
-  [completion time]
+  Worked for [duration] • [completion time]

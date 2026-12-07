@@ -1,8 +1,9 @@
 //! Pair alternate-screen transitions with that screen's independent keyboard-mode stack.
 //!
-//! Push only on entry and pop before leaving; the main screen keeps its own TUI mode until
-//! terminal handoff. Transcript surfaces retain pointer reporting across overlays and disable it
-//! before yielding to the shell. Promoting an overlay must not push another keyboard frame.
+//! Push only on entry and pop before leaving or yielding input to an editor. The main screen
+//! keeps its own TUI mode until the handoff returns to it. Transcript surfaces retain pointer
+//! reporting across overlays and disable it before yielding. Promoting an overlay must not push
+//! another keyboard frame. A live tmux mouse change only reconfigures pointer input.
 
 use std::io::Result;
 use std::io::Write;
@@ -23,20 +24,36 @@ use super::DisableAlternateScroll;
 use super::EnableAlternateScroll;
 use super::KeyboardRestore;
 use super::keyboard_modes;
+use crate::terminal_capabilities;
 
 // Panic and exit cleanup cannot borrow Tui. Track the actual screen independently of its owner.
 pub(super) static ALTERNATE_SCREEN: AlternateScreen = AlternateScreen {
     active: AtomicBool::new(/*v*/ false),
     mouse_active: AtomicBool::new(/*v*/ false),
+    mouse_capture_disabled: AtomicBool::new(/*v*/ false),
     input_configured: AtomicBool::new(/*v*/ false),
+    initial_scroll_enabled: AtomicBool::new(/*v*/ false),
+    scroll_dirty: AtomicBool::new(/*v*/ false),
+    keyboard_active: AtomicBool::new(/*v*/ false),
+    parent_reports_key_releases: AtomicBool::new(/*v*/ false),
+    link_pointer: super::link_pointer::LinkPointer::new(),
 };
 
 #[derive(Default)]
 pub(super) struct AlternateScreen {
+    link_pointer: super::link_pointer::LinkPointer,
     active: AtomicBool,
     mouse_active: AtomicBool,
+    // Seed on screen entry and refresh independently of the keyboard stack.
+    mouse_capture_disabled: AtomicBool,
     // A cleanup/setup error must not make the next identical request look already applied.
     input_configured: AtomicBool,
+    pub(super) initial_scroll_enabled: AtomicBool,
+    scroll_dirty: AtomicBool,
+    // An editor can take over the screen after Codex has popped its keyboard mode.
+    keyboard_active: AtomicBool,
+    // Restore the main screen's input classification when this screen's keyboard frame is popped.
+    parent_reports_key_releases: AtomicBool,
 }
 
 /// Report pointer motion so the owned transcript can update its return-to-bottom hover state.
@@ -44,7 +61,7 @@ struct EnablePointerCapture;
 
 impl Command for EnablePointerCapture {
     fn write_ansi(&self, writer: &mut impl std::fmt::Write) -> std::fmt::Result {
-        writer.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1003h")
+        writer.write_str("\x1b[?1000h\x1b[?1002h\x1b[?1003h")
     }
 
     #[cfg(windows)]
@@ -59,8 +76,28 @@ impl Command for EnablePointerCapture {
 }
 
 impl AlternateScreen {
+    pub(super) fn set_pointer_shape(
+        &self,
+        writer: &mut impl Write,
+        shape: super::PointerShape,
+    ) -> Result<()> {
+        if self.is_mouse_active() {
+            self.link_pointer.update(writer, shape)
+        } else {
+            self.link_pointer.restore(
+                writer,
+                terminal_capabilities::PointerReset::detect()
+                    .unwrap_or(terminal_capabilities::PointerReset::Text),
+            )
+        }
+    }
+
     pub(super) fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn is_mouse_active(&self) -> bool {
+        self.mouse_active.load(Ordering::Relaxed)
     }
 
     pub(super) fn enter(&self, writer: &mut impl Write, capture_mouse: bool) -> Result<()> {
@@ -68,8 +105,34 @@ impl AlternateScreen {
         // Stdout retains queued bytes on a flush error; cleanup must follow that pending entry.
         self.active.store(/*val*/ true, Ordering::Relaxed);
         writer.flush()?;
-        keyboard_modes::enable_keyboard_enhancement(writer);
+        self.parent_reports_key_releases
+            .store(keyboard_modes::reports_key_releases(), Ordering::Relaxed);
+        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer).mouse_capture;
+        self.keyboard_active.store(
+            !cfg!(windows) && !keyboard_modes::keyboard_enhancement_disabled(),
+            Ordering::Relaxed,
+        );
+        self.set_mouse_policy(mouse_capture);
         self.configure_input(writer, capture_mouse)
+    }
+
+    pub(super) fn mouse_policy(&self) -> terminal_capabilities::MouseCapture {
+        if self.mouse_capture_disabled.load(Ordering::Relaxed) {
+            terminal_capabilities::MouseCapture::Disabled
+        } else {
+            terminal_capabilities::MouseCapture::Enabled
+        }
+    }
+
+    pub(super) fn set_mouse_policy(&self, mouse: terminal_capabilities::MouseCapture) {
+        if self.mouse_policy() != mouse {
+            self.mouse_capture_disabled.store(
+                mouse == terminal_capabilities::MouseCapture::Disabled,
+                Ordering::Relaxed,
+            );
+            self.input_configured
+                .store(/*val*/ false, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn configure_input(
@@ -79,10 +142,16 @@ impl AlternateScreen {
     ) -> Result<()> {
         self.input_configured
             .store(/*val*/ false, Ordering::Relaxed);
-        let result = if capture_mouse {
+        self.scroll_dirty.store(/*val*/ true, Ordering::Relaxed);
+        let result = if capture_mouse && !self.mouse_capture_disabled.load(Ordering::Relaxed) {
             // A partial write can already enable reporting; cleanup must still attempt to stop it.
             self.mouse_active.store(/*val*/ true, Ordering::Relaxed);
-            execute!(writer, DisableAlternateScroll, EnablePointerCapture)
+            execute!(writer, DisableAlternateScroll, EnablePointerCapture).and_then(|()| {
+                // Some Windows terminals send legacy mouse reports as key records. Request SGR
+                // reports so ConPTY can translate them into mouse records instead.
+                writer.write_all(b"\x1b[?1006h")?;
+                writer.flush()
+            })
         } else {
             let mouse_result = self.disable_mouse(writer);
             let scroll_result = execute!(writer, EnableAlternateScroll);
@@ -95,8 +164,21 @@ impl AlternateScreen {
     }
 
     fn disable_mouse(&self, writer: &mut impl Write) -> Result<()> {
-        if self.mouse_active.load(Ordering::Relaxed) {
+        let pointer_result = self.link_pointer.restore(
+            writer,
+            terminal_capabilities::PointerReset::detect()
+                .unwrap_or(terminal_capabilities::PointerReset::Text),
+        );
+        if self.is_mouse_active() {
             let result = execute!(writer, DisableMouseCapture);
+            #[cfg(windows)]
+            let result = {
+                // Attempt this even when restoring the console mode fails.
+                let encoding_result = writer
+                    .write_all(b"\x1b[?1006l")
+                    .and_then(|()| writer.flush());
+                result.and(encoding_result)
+            };
             if result.is_err() {
                 // A partial combined write must not skip the remaining mode resets. Keep the
                 // cleanup flag armed because delivery of these best-effort writes is uncertain.
@@ -115,32 +197,54 @@ impl AlternateScreen {
 
             self.mouse_active.store(/*val*/ false, Ordering::Relaxed);
         }
-        Ok(())
+        pointer_result
     }
 
-    pub(super) fn leave(&self, writer: &mut impl Write) -> Result<()> {
+    /// Release input modes without changing the screen, so an editor can take it over.
+    pub(super) fn release_input(&self, writer: &mut impl Write) -> Result<()> {
         self.input_configured
             .store(/*val*/ false, Ordering::Relaxed);
         let mouse_result = self.disable_mouse(writer);
         // Crossterm never pushes a keyboard stack on native Windows: its input-record API
         // already reports enhanced keys, and its push/pop commands return Unsupported.
-        let keyboard_result = if cfg!(windows) || keyboard_modes::keyboard_enhancement_disabled() {
-            Ok(())
-        } else {
+        let keyboard_result = if self.keyboard_active.load(Ordering::Relaxed) {
             // modifyOtherKeys is not stacked per screen; keep the main screen's fallback enabled
             // until terminal handoff restores its keyboard modes too.
-            execute!(writer, PopKeyboardEnhancementFlags)
+            let result = execute!(writer, PopKeyboardEnhancementFlags);
+            if result.is_ok() {
+                self.keyboard_active.store(/*val*/ false, Ordering::Relaxed);
+                keyboard_modes::set_reports_key_releases(
+                    self.parent_reports_key_releases.load(Ordering::Relaxed),
+                );
+            }
+            result
+        } else {
+            Ok(())
         };
-        let scroll_result = execute!(writer, DisableAlternateScroll);
+        let scroll_result = self.restore_scroll(writer);
+        mouse_result.and(keyboard_result).and(scroll_result)
+    }
+
+    fn restore_scroll(&self, writer: &mut impl Write) -> Result<()> {
+        if self.scroll_dirty.load(Ordering::Relaxed) {
+            if self.initial_scroll_enabled.load(Ordering::Relaxed) {
+                execute!(writer, EnableAlternateScroll)?;
+            } else {
+                execute!(writer, DisableAlternateScroll)?;
+            }
+            self.scroll_dirty.store(/*val*/ false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(super) fn leave(&self, writer: &mut impl Write) -> Result<()> {
+        let input_result = self.release_input(writer);
         // A failed earlier cleanup write must not prevent the actual screen transition.
         let screen_result = execute!(writer, LeaveAlternateScreen);
         if screen_result.is_ok() {
             self.active.store(/*val*/ false, Ordering::Relaxed);
         }
-        mouse_result
-            .and(keyboard_result)
-            .and(scroll_result)
-            .and(screen_result)
+        input_result.and(screen_result)
     }
 
     pub(super) fn restore(
@@ -152,7 +256,9 @@ impl AlternateScreen {
             self.leave(writer)
         } else {
             // A failed mouse cleanup can outlive a successful return to the main screen.
-            self.disable_mouse(writer)
+            let mouse_result = self.disable_mouse(writer);
+            let scroll_result = self.restore_scroll(writer);
+            mouse_result.and(scroll_result)
         };
         if self.active.load(Ordering::Relaxed) {
             // Leave failed: another pop here would still target the alternate stack.
@@ -169,7 +275,7 @@ impl AlternateScreen {
     }
 }
 
-impl super::OverlayInput {
+impl super::MouseCapture {
     /// Roll back a partial overlay setup immediately; callers still receive the original error.
     /// The fallback keeps capture when the session owns the screen, otherwise restores the picker.
     pub(super) fn apply(
@@ -184,7 +290,7 @@ impl super::OverlayInput {
         }
         *self = next;
         if let Err(error) = screen.configure_input(writer, next.captures_mouse(owned)) {
-            *self = Self::Default;
+            *self = Self::Inherit;
             let _ = screen.configure_input(writer, owned);
             return Err(error);
         }

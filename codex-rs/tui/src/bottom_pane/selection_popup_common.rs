@@ -17,12 +17,16 @@ use crate::render::Insets;
 use crate::render::RectExt as _;
 use crate::style::accent_style;
 use crate::style::user_message_style;
-use crate::width::display_width;
 
 use super::scroll_state::ScrollState;
 use super::selection_row_layout::SelectionDescriptionLayout;
 use super::selection_row_layout::build_full_line;
-use super::selection_row_layout::line_to_owned;
+#[path = "selection_row_links.rs"]
+mod hyperlinks;
+use hyperlinks::full_hyperlink_row;
+use hyperlinks::wrap_row_lines;
+#[cfg(test)]
+use hyperlinks::wrap_two_column_row;
 
 /// Render-ready representation of one row in a selection popup.
 ///
@@ -32,6 +36,8 @@ use super::selection_row_layout::line_to_owned;
 #[derive(Default)]
 pub(crate) struct GenericDisplayRow {
     pub name: String,
+    /// Rich label already laid out at the picker width, including its gutter and links.
+    pub wrapped_name: Vec<crate::terminal_hyperlinks::HyperlinkLine>,
     /// Optional full-width selection treatment; other rows use the shared text accent.
     pub selection_style: Option<Style>,
     pub name_prefix_spans: Vec<Span<'static>>,
@@ -172,12 +178,30 @@ fn compute_desc_col(
         .min(max_auto_desc_col);
     if column_width
         .description_layout
-        .should_hide(content_width, desc_col)
+        .should_hide_column(content_width, desc_col)
     {
         0
     } else {
         desc_col
     }
+}
+
+pub(super) fn should_show_selected_description_below(
+    rows_all: &[GenericDisplayRow],
+    state: &ScrollState,
+    max_results: usize,
+    width: u16,
+    column_width: ColumnWidthConfig,
+) -> bool {
+    if rows_all.is_empty() {
+        return false;
+    }
+    let visible_items = max_results.min(rows_all.len());
+    let start_idx = compute_item_window_start(rows_all, state, visible_items);
+    let desc_col = compute_desc_col(rows_all, start_idx, visible_items, width, column_width);
+    column_width
+        .description_layout
+        .should_show_selected_below(width, desc_col)
 }
 
 /// Determine how many spaces to indent wrapped lines for a row.
@@ -205,104 +229,6 @@ fn should_wrap_name_in_column(row: &GenericDisplayRow) -> bool {
         && row.display_shortcut.is_none()
         && row.category_tag.is_none()
         && row.name_prefix_spans.is_empty()
-}
-
-fn wrap_two_column_row(row: &GenericDisplayRow, desc_col: usize, width: u16) -> Vec<Line<'static>> {
-    use crate::wrapping::RtOptions;
-    use crate::wrapping::word_wrap_lines;
-
-    let Some(description) = row.description.as_deref() else {
-        return Vec::new();
-    };
-
-    let width = width.max(1);
-    let max_desc_col = width.saturating_sub(1) as usize;
-    if max_desc_col == 0 {
-        // No valid description column exists at this width; let callers fall
-        // back to single-line wrapping path.
-        return Vec::new();
-    }
-
-    let desc_col = desc_col.clamp(1, max_desc_col);
-    let left_width = desc_col.saturating_sub(2).max(1);
-    let right_width = width.saturating_sub(desc_col as u16).max(1) as usize;
-    let name_wrap_indent = row
-        .wrap_indent
-        .unwrap_or(0)
-        .min(left_width.saturating_sub(1));
-
-    let name_options = RtOptions::new(left_width)
-        .initial_indent(Line::from(""))
-        .subsequent_indent(Line::from(" ".repeat(name_wrap_indent)));
-    let name_lines = word_wrap_lines(row.name.lines(), name_options);
-
-    let desc_options = RtOptions::new(right_width).initial_indent(Line::from(""));
-    let desc_lines = word_wrap_lines(description.lines(), desc_options);
-
-    let rows = name_lines.len().max(desc_lines.len()).max(1);
-    let mut out = Vec::with_capacity(rows);
-    for idx in 0..rows {
-        let mut spans: Vec<Span<'static>> = Vec::new();
-        if let Some(name) = name_lines.get(idx) {
-            spans.push(name.to_string().into());
-        }
-
-        if let Some(desc) = desc_lines.get(idx) {
-            let left_used = spans
-                .iter()
-                .map(|span| display_width(span.content.as_ref()))
-                .sum::<usize>();
-            let gap = if left_used == 0 {
-                desc_col
-            } else {
-                desc_col.saturating_sub(left_used).max(2)
-            };
-            if gap > 0 {
-                spans.push(" ".repeat(gap).into());
-            }
-            spans.push(desc.to_string().dim());
-        }
-
-        out.push(Line::from(spans));
-    }
-
-    out
-}
-
-fn wrap_standard_row(
-    row: &GenericDisplayRow,
-    desc_col: usize,
-    width: u16,
-    description_layout: SelectionDescriptionLayout,
-) -> Vec<Line<'static>> {
-    use crate::wrapping::RtOptions;
-    use crate::wrapping::word_wrap_line;
-
-    let full_line = build_full_line(row, desc_col, width, description_layout);
-    let continuation_indent = wrap_indent(row, desc_col, width);
-    let options = RtOptions::new(width.max(1) as usize)
-        .initial_indent(Line::from(""))
-        .subsequent_indent(Line::from(" ".repeat(continuation_indent)));
-    word_wrap_line(&full_line, options)
-        .into_iter()
-        .map(line_to_owned)
-        .collect()
-}
-
-fn wrap_row_lines(
-    row: &GenericDisplayRow,
-    desc_col: usize,
-    width: u16,
-    description_layout: SelectionDescriptionLayout,
-) -> Vec<Line<'static>> {
-    if desc_col > 0 && should_wrap_name_in_column(row) {
-        let wrapped = wrap_two_column_row(row, desc_col, width);
-        if !wrapped.is_empty() {
-            return wrapped;
-        }
-    }
-
-    wrap_standard_row(row, desc_col, width, description_layout)
 }
 
 fn apply_row_state_style(
@@ -521,15 +447,14 @@ fn render_rows_inner(
             break;
         }
 
-        let mut wrapped =
-            wrap_row_lines(row, desc_col, area.width, column_width.description_layout);
-        clipped |= wrapped.len() > usize::from(area.bottom().saturating_sub(cur_y));
-        apply_row_state_style(
-            &mut wrapped,
-            Some(i) == state.selected_idx && !row.is_disabled,
-            row.is_disabled,
-            row.selection_style,
+        let wrapped = styled_row_lines(
+            row,
+            Some(i) == state.selected_idx,
+            desc_col,
+            area.width,
+            column_width.description_layout,
         );
+        clipped |= wrapped.len() > usize::from(area.bottom().saturating_sub(cur_y));
 
         // Render the wrapped lines.
         let mut rendered_item = false;
@@ -537,7 +462,7 @@ fn render_rows_inner(
             if cur_y >= area.y + area.height {
                 break;
             }
-            line.render(
+            (&line).render(
                 Rect {
                     x: area.x,
                     y: cur_y,
@@ -561,6 +486,26 @@ fn render_rows_inner(
         has_above: start_idx > 0,
         has_below: clipped || start_idx + rendered_items < rows_all.len(),
     }
+}
+
+/// Wrap one row with the same selection styling used by the shared picker renderer.
+pub(crate) fn styled_row_lines(
+    row: &GenericDisplayRow,
+    selected: bool,
+    desc_col: usize,
+    width: u16,
+    description_layout: SelectionDescriptionLayout,
+) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
+    let mut lines = wrap_row_lines(row, desc_col, width, description_layout);
+    for line in &mut lines {
+        apply_row_state_style(
+            std::slice::from_mut(&mut line.line),
+            selected && !row.is_disabled,
+            row.is_disabled,
+            row.selection_style,
+        );
+    }
+    lines
 }
 
 /// Render a list of rows using the provided ScrollState, with shared styling
@@ -680,8 +625,16 @@ pub(crate) fn render_rows_single_line_with_col_width_mode(
             row.selection_style,
         );
 
-        let full_line = truncate_line_with_ellipsis_if_overflow(full_line, area.width as usize);
-        full_line.render(
+        let mut full_line = full_hyperlink_row(row, full_line);
+        let clipped = line_width(&full_line.line) > usize::from(area.width);
+        full_line.line =
+            truncate_line_with_ellipsis_if_overflow(full_line.line, area.width as usize);
+        let visible_width = line_width(&full_line.line).saturating_sub(usize::from(clipped));
+        full_line.hyperlinks.retain_mut(|link| {
+            link.columns.end = link.columns.end.min(visible_width);
+            !link.columns.is_empty()
+        });
+        (&full_line).render(
             Rect {
                 x: area.x,
                 y: cur_y,
@@ -1036,7 +989,7 @@ mod tests {
 
         let rendered = wrap_two_column_row(&row, /*desc_col*/ 8, /*width*/ 24)
             .into_iter()
-            .map(|line| line.to_string())
+            .map(|line| line.line.to_string())
             .collect::<Vec<_>>()
             .join("\n");
 

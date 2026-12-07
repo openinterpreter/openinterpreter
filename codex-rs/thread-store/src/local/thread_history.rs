@@ -1,16 +1,21 @@
+use std::path::Path;
+
 use codex_app_server_protocol::ThreadHistoryChangeSet;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::TurnStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::realtime::RealtimeItem;
+use codex_state::SqlitePoolWriteExt;
 
 use super::LocalThreadStore;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+mod page_segments;
 mod read;
 mod realtime;
+mod realtime_stream;
 mod search;
 mod segment_paging;
 mod turn_lookup;
@@ -18,9 +23,14 @@ mod turn_lookup;
 pub(super) use read::list_items;
 pub(super) use read::list_turns;
 pub(super) use realtime::list_timeline;
+pub(super) use realtime_stream::has_canonical_realtime_session;
+pub(super) use realtime_stream::list_realtime;
+pub(super) use realtime_stream::load_realtime_session;
+pub(super) use realtime_stream::load_realtime_session_head;
 pub(super) use search::search_thread_occurrences;
 pub(super) use turn_lookup::find_source_turn;
 pub(super) use turn_lookup::find_visible_turn;
+pub(super) use turn_lookup::first_user_preview;
 
 /// A valid complete rollout line with its absolute byte span in durable JSONL.
 ///
@@ -103,6 +113,7 @@ WHERE thread_id = ?
 pub(super) async fn apply_projection(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    rollout_path: Option<&Path>,
     start_offset: u64,
     next_offset: u64,
     initial_ordinal: u64,
@@ -112,11 +123,13 @@ pub(super) async fn apply_projection(
     // Write the projected rows and advance the JSONL offset and ordinal in one transaction. If
     // SQLite fails, it stays behind the durable rollout instead of claiming data it did not
     // materialize.
-    let mut transaction = pool
-        .begin_with("BEGIN IMMEDIATE")
+    let _writer = store
+        .thread_history_writer
+        .acquire()
         .await
         .map_err(thread_history_error)?;
-    let thread_id = thread_id.to_string();
+    let mut transaction = pool.begin_immediate().await.map_err(thread_history_error)?;
+    let thread_id_string = thread_id.to_string();
     let projection_state = sqlx::query_as::<_, (i64, i64)>(
         r#"
 SELECT next_rollout_byte_offset, next_rollout_ordinal
@@ -124,22 +137,44 @@ FROM thread_history_projection_state
 WHERE thread_id = ?
         "#,
     )
-    .bind(thread_id.as_str())
+    .bind(thread_id_string.as_str())
     .fetch_optional(&mut *transaction)
     .await
     .map_err(thread_history_error)?;
-    let (expected_offset, mut next_ordinal) =
+    // Deletion removes the rollout before clearing this checkpoint. Once the checkpoint
+    // is gone, a batch already read from the deleted file must not recreate history.
+    if projection_state.is_none()
+        && let Some(rollout_path) = rollout_path
+        && codex_rollout::existing_rollout_path(rollout_path)
+            .await
+            .is_none()
+    {
+        return Err(ThreadStoreError::ThreadNotFound { thread_id });
+    }
+    let thread_id = thread_id_string;
+    let (expected_offset, committed_ordinal) =
         projection_state.unwrap_or((0, sqlite_integer(initial_ordinal, "rollout ordinal")?));
     let start_offset = sqlite_integer(start_offset, "rollout byte offset")?;
-    if expected_offset != start_offset {
+    let next_offset = sqlite_integer(next_offset, "rollout byte offset")?;
+    if expected_offset < start_offset {
         return Err(ThreadStoreError::Internal {
             message: format!("thread history projection for {thread_id} is behind durable rollout"),
         });
     }
 
+    let replaying = expected_offset > start_offset;
+    if replaying && expected_offset >= next_offset {
+        return transaction.rollback().await.map_err(thread_history_error);
+    }
+
+    let mut next_ordinal = committed_ordinal;
     for projection in projections {
         match projection {
             RolloutProjectionStep::Line(projection) => {
+                let line_end = sqlite_integer(projection.end_byte_offset, "rollout byte offset")?;
+                if replaying && line_end <= expected_offset {
+                    continue;
+                }
                 let ordinal = sqlite_integer(projection.ordinal, "rollout ordinal")?;
                 if ordinal != next_ordinal {
                     return Err(ThreadStoreError::Internal {
@@ -153,7 +188,7 @@ WHERE thread_id = ?
                     thread_id.as_str(),
                     ordinal,
                     sqlite_integer(projection.start_byte_offset, "rollout byte offset")?,
-                    sqlite_integer(projection.end_byte_offset, "rollout byte offset")?,
+                    line_end,
                     projection.fallback_created_at_ms,
                     projection.changes,
                 )
@@ -199,6 +234,12 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
                 end_ordinal_exclusive,
             } => {
                 let start_ordinal = sqlite_integer(start_ordinal, "rollout ordinal")?;
+                let end_ordinal_exclusive =
+                    sqlite_integer(end_ordinal_exclusive, "rollout ordinal")?;
+                // skip ranges that the checkpoint already covers
+                if replaying && end_ordinal_exclusive <= committed_ordinal {
+                    continue;
+                }
                 if start_ordinal != next_ordinal {
                     return Err(ThreadStoreError::Internal {
                         message: format!(
@@ -206,8 +247,6 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
                         ),
                     });
                 }
-                let end_ordinal_exclusive =
-                    sqlite_integer(end_ordinal_exclusive, "rollout ordinal")?;
                 if end_ordinal_exclusive <= start_ordinal {
                     return Err(ThreadStoreError::Internal {
                         message: format!(
@@ -233,7 +272,7 @@ ON CONFLICT(thread_id) DO UPDATE SET
         "#,
     )
     .bind(thread_id.as_str())
-    .bind(sqlite_integer(next_offset, "rollout byte offset")?)
+    .bind(next_offset)
     .bind(next_ordinal)
     .execute(&mut *transaction)
     .await
@@ -241,21 +280,33 @@ ON CONFLICT(thread_id) DO UPDATE SET
     transaction.commit().await.map_err(thread_history_error)
 }
 
-pub(super) async fn delete_thread(
+pub(super) async fn history_db_for_delete(
     store: &LocalThreadStore,
-    thread_id: ThreadId,
-) -> ThreadStoreResult<()> {
+) -> ThreadStoreResult<Option<&sqlx::SqlitePool>> {
     let db_path = store.config.sqlite.thread_history_db_path();
     if !tokio::fs::try_exists(db_path.as_path())
         .await
         .map_err(thread_history_delete_error)?
     {
-        return Ok(());
+        return Ok(None);
     }
+    store.thread_history_db().await.map(Some)
+}
 
-    let pool = store.thread_history_db().await?;
+pub(super) async fn delete_thread(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> ThreadStoreResult<()> {
+    let Some(pool) = history_db_for_delete(store).await? else {
+        return Ok(());
+    };
+    let _writer = store
+        .thread_history_writer
+        .acquire()
+        .await
+        .map_err(thread_history_delete_error)?;
     let mut transaction = pool
-        .begin_with("BEGIN IMMEDIATE")
+        .begin_immediate()
         .await
         .map_err(thread_history_delete_error)?;
     let thread_id = thread_id.to_string();
@@ -316,6 +367,7 @@ async fn apply_change_set(
 INSERT INTO thread_turns (
     thread_id,
     turn_id,
+    root_turn_id,
     rollout_ordinal,
     rollout_byte_offset,
     rollout_end_ordinal,
@@ -325,8 +377,9 @@ INSERT INTO thread_turns (
     started_at,
     completed_at,
     duration_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(thread_id, turn_id) DO UPDATE SET
+    root_turn_id = COALESCE(thread_turns.root_turn_id, excluded.root_turn_id),
     rollout_end_ordinal = excluded.rollout_end_ordinal,
     rollout_end_byte_offset = excluded.rollout_end_byte_offset,
     status = excluded.status,
@@ -340,6 +393,7 @@ WHERE thread_turns.rollout_end_ordinal IS NULL
         )
         .bind(thread_id)
         .bind(turn_id.as_str())
+        .bind(turn.root_turn_id)
         .bind(rollout_ordinal)
         .bind(rollout_byte_offset)
         .bind(terminal_ordinal)
@@ -427,7 +481,8 @@ WHERE thread_id = ?
         .map_err(thread_history_error)?;
     }
 
-    for item in changes.changed_items {
+    for change in changes.changed_items {
+        let item = change.item;
         let created_at_ms =
             item.started_at_ms
                 .or(fallback_created_at_ms)
@@ -436,8 +491,8 @@ WHERE thread_id = ?
                         "thread history projection for {thread_id} is missing an item creation timestamp"
                     ),
                 })?;
-        let item_id = item.item.id().to_string();
-        let item_json = serde_json::to_string(&item.item).map_err(thread_history_error)?;
+        let item_id = item.id().to_string();
+        let item_json = serde_json::to_string(&item.payload).map_err(thread_history_error)?;
         // Completed items are immutable: local producers emit ItemCompleted exactly once per
         // item. Tolerate an unexpected duplicate defensively so it cannot poison materialization,
         // preserving the original creation ordinal and timestamp while updating its snapshot.
@@ -450,21 +505,27 @@ INSERT INTO thread_items (
     rollout_ordinal,
     updated_at_ordinal,
     created_at_ms,
+    started_at_ms,
+    completed_at_ms,
     item_type,
     item_json
-) VALUES (?, ?, ?, ?, ?, ?, json_extract(?, '$.type'), ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, json_extract(?, '$.type'), ?)
 ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
     updated_at_ordinal = excluded.updated_at_ordinal,
+    started_at_ms = COALESCE(thread_items.started_at_ms, excluded.started_at_ms),
+    completed_at_ms = COALESCE(thread_items.completed_at_ms, excluded.completed_at_ms),
     item_type = excluded.item_type,
     item_json = excluded.item_json
             "#,
         )
         .bind(thread_id)
-        .bind(item.turn_id.as_str())
+        .bind(change.turn_id.as_str())
         .bind(item_id.as_str())
         .bind(rollout_ordinal)
         .bind(rollout_ordinal)
         .bind(created_at_ms)
+        .bind(item.started_at_ms)
+        .bind(item.completed_at_ms)
         .bind(item_json.as_str())
         .bind(item_json)
         .execute(&mut **transaction)
@@ -473,8 +534,8 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
 
         // Keep summary item IDs on the turn row so reads do not need to scan every item in the
         // turn.
-        match item.item {
-            ThreadItem::UserMessage { .. } => {
+        match item.payload {
+            ThreadItemPayload::UserMessage { .. } => {
                 sqlx::query(
                     r#"
 UPDATE thread_turns
@@ -487,12 +548,12 @@ WHERE thread_id = ?
                 )
                 .bind(item_id.as_str())
                 .bind(thread_id)
-                .bind(item.turn_id.as_str())
+                .bind(change.turn_id.as_str())
                 .execute(&mut **transaction)
                 .await
                 .map_err(thread_history_error)?;
             }
-            ThreadItem::AgentMessage {
+            ThreadItemPayload::AgentMessage {
                 phase: Some(MessagePhase::FinalAnswer),
                 ..
             } => {
@@ -508,32 +569,32 @@ WHERE thread_id = ?
                 )
                 .bind(item_id.as_str())
                 .bind(thread_id)
-                .bind(item.turn_id.as_str())
+                .bind(change.turn_id.as_str())
                 .execute(&mut **transaction)
                 .await
                 .map_err(thread_history_error)?;
             }
-            ThreadItem::AgentMessage {
-                phase: Some(MessagePhase::Commentary) | None,
+            ThreadItemPayload::AgentMessage {
+                phase: Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) | None,
                 ..
             }
-            | ThreadItem::HookPrompt { .. }
-            | ThreadItem::FunctionCallOutput { .. }
-            | ThreadItem::Plan { .. }
-            | ThreadItem::Reasoning { .. }
-            | ThreadItem::CommandExecution { .. }
-            | ThreadItem::FileChange { .. }
-            | ThreadItem::McpToolCall { .. }
-            | ThreadItem::DynamicToolCall { .. }
-            | ThreadItem::CollabAgentToolCall { .. }
-            | ThreadItem::SubAgentActivity { .. }
-            | ThreadItem::WebSearch(_)
-            | ThreadItem::ImageView { .. }
-            | ThreadItem::Sleep(_)
-            | ThreadItem::ImageGeneration(_)
-            | ThreadItem::EnteredReviewMode { .. }
-            | ThreadItem::ExitedReviewMode { .. }
-            | ThreadItem::ContextCompaction { .. } => {}
+            | ThreadItemPayload::HookPrompt { .. }
+            | ThreadItemPayload::FunctionCallOutput { .. }
+            | ThreadItemPayload::Plan { .. }
+            | ThreadItemPayload::Reasoning { .. }
+            | ThreadItemPayload::CommandExecution { .. }
+            | ThreadItemPayload::FileChange { .. }
+            | ThreadItemPayload::McpToolCall { .. }
+            | ThreadItemPayload::DynamicToolCall { .. }
+            | ThreadItemPayload::CollabAgentToolCall { .. }
+            | ThreadItemPayload::SubAgentActivity { .. }
+            | ThreadItemPayload::WebSearch(_)
+            | ThreadItemPayload::ImageView { .. }
+            | ThreadItemPayload::Sleep(_)
+            | ThreadItemPayload::ImageGeneration(_)
+            | ThreadItemPayload::EnteredReviewMode { .. }
+            | ThreadItemPayload::ExitedReviewMode { .. }
+            | ThreadItemPayload::ContextCompaction { .. } => {}
         }
     }
     Ok(())

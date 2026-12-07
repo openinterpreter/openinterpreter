@@ -75,7 +75,7 @@ impl ProcThreadAttributeList {
         unsafe {
             self.update(
                 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-                con as *mut c_void,
+                con,
                 mem::size_of::<HPCON>(),
             )
         }
@@ -105,7 +105,7 @@ impl ProcThreadAttributeList {
                 self.as_mut_ptr(),
                 0,
                 attribute,
-                value as *mut winapi::ctypes::c_void,
+                value,
                 size,
                 ptr::null_mut(),
                 ptr::null_mut(),

@@ -4,9 +4,9 @@
 //! scrolling, wrapped layouts, selection, search and the live tail.
 
 use super::*;
+use crate::custom_terminal::Frame;
 use crate::history_cell::HistoryRenderMode;
-use crate::history_cell::SessionHeaderHistoryCell;
-use crate::history_cell::SessionInfoCell;
+use crate::history_cell::is_session_history_prefix_cell;
 use crate::keymap::RuntimeKeymap;
 use crate::motion::MotionMode;
 use crate::transcript_view::TranscriptBookmark;
@@ -25,9 +25,22 @@ pub(crate) struct TranscriptOverlay {
     content_area: Rect,
     cursor: Option<(u16, u16)>,
     notice: Option<String>,
-    pub(crate) key_chord_hint: Option<Vec<(String, String)>>,
+    pending_notice_id: Option<u64>,
+    pub(crate) pending_thread_link: Option<codex_protocol::ThreadId>,
     pub(crate) browsing_footer: Option<Line<'static>>,
+    find_transcript: Vec<crate::key_hint::KeyBinding>,
+    select_transcript: Vec<crate::key_hint::KeyBinding>,
+    pub(super) pending_follow_close: Option<(u64, bool)>,
+    pending_select_mode: bool,
     is_done: bool,
+}
+
+impl Overlay {
+    pub(crate) fn set_keymap_bindings(&mut self, keymap: &RuntimeKeymap) {
+        if let Self::Transcript(view) = self {
+            view.set_keymap_bindings(keymap);
+        }
+    }
 }
 
 impl TranscriptOverlay {
@@ -62,8 +75,13 @@ impl TranscriptOverlay {
             content_area: Rect::default(),
             cursor: None,
             notice: None,
-            key_chord_hint: None,
+            pending_notice_id: None,
+            pending_thread_link: None,
             browsing_footer: None,
+            find_transcript: Vec::new(),
+            select_transcript: Vec::new(),
+            pending_follow_close: None,
+            pending_select_mode: false,
             is_done: false,
         }
     }
@@ -71,26 +89,32 @@ impl TranscriptOverlay {
     pub(crate) fn render(&mut self, area: Rect, buf: &mut Buffer) {
         Clear.render(area, buf);
         let browsing = self.browsing_footer.is_some()
-            && !self.view.has_active_interaction()
+            && !self.has_active_interaction()
             && self.view.history != TranscriptHistoryState::Failed;
-        let chrome_height = if browsing { 2 } else { 5 };
-        let content_height = area.height.saturating_sub(chrome_height);
-        self.content_area = Rect::new(
-            area.x,
-            area.y.saturating_add(/*rhs*/ 1),
-            area.width,
-            content_height,
-        );
+        let mut body = area;
+        {
+            let header = Rect::new(area.x, area.y, area.width, area.height.min(/*other*/ 1));
+            Span::from("/ ".repeat(area.width as usize / 2))
+                .dim()
+                .render(header, buf);
+            "/ T R A N S C R I P T".dim().render(header, buf);
+            body.y = area.y.saturating_add(/*rhs*/ 1);
+            body.height = area.height.saturating_sub(if browsing { 2 } else { 5 });
+        }
+        self.content_area = body;
         self.view.render(self.content_area, buf, &self.cells);
+        if self.pending_select_mode {
+            self.pending_select_mode = false;
+            if self.view.begin_select_mode(&self.cells) {
+                self.view.render(self.content_area, buf, &self.cells);
+            } else {
+                self.is_done = true;
+            }
+        }
         if let Some(index) = self.pending_highlight.take() {
             self.view.ensure_entry_visible(&self.cells, index);
             self.view.render(self.content_area, buf, &self.cells);
         }
-        let header = Rect::new(area.x, area.y, area.width, area.height.min(/*other*/ 1));
-        Span::from("/ ".repeat(area.width as usize / 2))
-            .dim()
-            .render(header, buf);
-        "/ T R A N S C R I P T".dim().render(header, buf);
         let status = Rect::new(
             area.x,
             self.content_area.bottom(),
@@ -100,11 +124,7 @@ impl TranscriptOverlay {
         .intersection(area);
         self.cursor = None;
         if browsing && let Some(footer) = &self.browsing_footer {
-            if let Some(items) = &self.key_chord_hint {
-                crate::bottom_pane::footer_hint_items_line(items).render(status, buf);
-            } else {
-                Widget::render(footer, status, buf);
-            }
+            Widget::render(footer, status, buf);
             return;
         }
         let hints = Rect::new(area.x, status.bottom(), area.width, /*height*/ 2).intersection(area);
@@ -123,7 +143,7 @@ impl TranscriptOverlay {
                 .map(|column| (status.x + column, status.y));
             if let Some(notice) = &self.notice {
                 let notice = Line::from(notice.clone()).dim();
-                if self.view.is_search_active() {
+                if self.view.is_search_editing() {
                     footer.text.lines.truncate(/*len*/ 1);
                     footer.text.lines.push(notice);
                 } else {
@@ -139,47 +159,86 @@ impl TranscriptOverlay {
                 Line::from(notice.as_str()).dim().render(status, buf);
             } else {
                 self.view
-                    .status_line_with_navigation("Ctrl+Space select", self.motion)
+                    .status_line_with_navigation(
+                        &format!(
+                            "{} select",
+                            crate::keymap::START_TRANSCRIPT_SELECTION.display_label()
+                        ),
+                        self.motion,
+                    )
                     .render(status, buf);
             }
             self.render_hints(hints, buf);
         }
-        if let Some(items) = &self.key_chord_hint {
-            let row = Rect::new(hints.x, hints.y, hints.width, 1).intersection(area);
-            Clear.render(row, buf);
-            crate::bottom_pane::footer_hint_items_line(items).render(row, buf);
+    }
+
+    /// Paint a reader into its host's frame. Return the delay for the next animation or search tick.
+    pub(crate) fn paint(
+        &mut self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+    ) -> Option<std::time::Duration> {
+        self.view.prepare_width(area.width);
+        let scanning = self.view.advance_search(&self.cells);
+        self.render(area, frame.buffer);
+        if let Some(cursor) = self.cursor {
+            frame.set_cursor_position(cursor);
         }
+        let loading = self.view.is_loading_history() && self.motion == MotionMode::Animated;
+        (scanning || loading).then_some(crate::tui::TARGET_FRAME_INTERVAL)
     }
 
     pub(crate) fn draw(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        let mut scanning = false;
+        let mut delay = None;
         tui.draw(u16::MAX, |frame| {
-            self.view.prepare_width(frame.area().width);
-            scanning = self.view.advance_search(&self.cells);
-            self.render(frame.area(), frame.buffer);
-            if let Some(cursor) = self.cursor {
-                frame.set_cursor_position(cursor);
-            }
+            delay = self.paint(frame, frame.area());
         })?;
-        let loading = self.view.is_loading_history() && self.motion == MotionMode::Animated;
-        if scanning || loading {
-            tui.frame_requester()
-                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+        if let Some(delay) = delay {
+            tui.frame_requester().schedule_frame_in(delay);
         }
         Ok(())
     }
 
-    pub(crate) fn handle_event(&mut self, tui: &mut tui::Tui, event: TuiEvent) -> Result<()> {
-        if matches!(event, TuiEvent::Resume) {
-            self.view.end_drag();
-        }
+    pub(crate) fn handle_event(
+        &mut self,
+        tui: &mut tui::Tui,
+        event: TuiEvent,
+    ) -> Result<Option<u64>> {
+        let completed_copy = self.prepare_event(tui, &event);
         // Apply a queued prompt jump before navigation can move away from it.
-        if self.pending_highlight.is_some()
+        if matches!(
+            event,
+            TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::FocusGained | TuiEvent::Resume
+        ) || ((self.pending_select_mode || self.pending_highlight.is_some())
             && (matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
-                || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != MouseEventKind::Moved))
+                || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != MouseEventKind::Moved)))
         {
             self.draw(tui)?;
         }
+        self.handle_input(tui, event);
+        Ok(completed_copy)
+    }
+
+    pub(crate) fn prepare_event(&mut self, tui: &mut tui::Tui, event: &TuiEvent) -> Option<u64> {
+        let completed_copy = if let Some(completion) = tui.clipboard.poll() {
+            let id = completion.0;
+            self.finish_pending_copy(completion);
+            Some(id)
+        } else {
+            None
+        };
+        if matches!(event, TuiEvent::Resume | TuiEvent::FocusLost) {
+            self.view.cancel_primary();
+            self.view.end_drag();
+        }
+        if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
+            tui.frame_requester()
+                .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
+        }
+        completed_copy
+    }
+
+    pub(crate) fn handle_input(&mut self, tui: &mut tui::Tui, event: TuiEvent) {
         let action = match event {
             TuiEvent::Key(key) => self.handle_key(key),
             TuiEvent::Mouse(mut mouse) => {
@@ -190,32 +249,28 @@ impl TranscriptOverlay {
                     mouse.column = self.content_area.x;
                     mouse.row = self.content_area.bottom().saturating_sub(1);
                 }
+                self.view.primary_selection = tui.primary_selection_available();
                 self.view.handle_mouse(mouse, &self.cells)
             }
             TuiEvent::Paste(text) => {
-                if self.view.is_search_active() {
+                if self.view.is_select_mode() && !self.view.is_search_editing() {
+                    return;
+                }
+                if self.view.is_search_editing() {
                     self.view.end_selection(&self.cells);
                 }
                 self.view.paste_search(&text).then_some(ViewAction::Changed)
             }
-            TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::FocusGained | TuiEvent::Resume => {
-                if matches!(event, TuiEvent::Draw) && self.view.tick_selection(&self.cells) {
-                    tui.frame_requester()
-                        .schedule_frame_in(crate::tui::TARGET_FRAME_INTERVAL);
-                }
-                self.draw(tui)?;
-                return Ok(());
-            }
-            TuiEvent::FocusLost => {
-                self.view.end_drag();
-                None
-            }
+            TuiEvent::Draw
+            | TuiEvent::Resize(_)
+            | TuiEvent::FocusGained
+            | TuiEvent::Resume
+            | TuiEvent::FocusLost => None,
         };
         if let Some(action) = action {
             self.apply_action(tui, action);
             tui.frame_requester().schedule_frame();
         }
-        Ok(())
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -227,6 +282,10 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn set_keymap_bindings(&mut self, keymap: &RuntimeKeymap) {
+        self.keymap.clone_from(&keymap.pager);
+        self.find_transcript.clone_from(&keymap.app.find_transcript);
+        self.select_transcript
+            .clone_from(&keymap.app.select_transcript);
         self.view.set_keymap_bindings(keymap);
     }
 
@@ -234,16 +293,28 @@ impl TranscriptOverlay {
         self.view.begin_search();
     }
 
-    pub(crate) fn is_search_active(&self) -> bool {
-        self.view.is_search_active()
+    pub(crate) fn begin_select_mode(&mut self) {
+        self.pending_select_mode = true;
+    }
+
+    pub(crate) fn is_search_editing(&self) -> bool {
+        self.view.is_search_editing()
+    }
+
+    pub(crate) fn is_select_mode(&self) -> bool {
+        self.pending_select_mode || self.view.is_select_mode()
     }
 
     pub(crate) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
-        self.view.owns_interaction_key(key)
+        self.pending_select_mode || self.view.owns_interaction_key(key)
     }
 
     pub(crate) fn has_active_interaction(&self) -> bool {
-        self.view.has_active_interaction()
+        self.pending_select_mode || self.view.has_active_interaction()
+    }
+
+    pub(crate) fn pending_follow_id(&self) -> Option<u64> {
+        self.pending_follow_close.map(|(id, _)| id)
     }
 
     pub(crate) fn needs_history(&mut self) -> bool {
@@ -262,7 +333,11 @@ impl TranscriptOverlay {
         if previous == TranscriptHistoryState::LoadingBeginning
             && state == TranscriptHistoryState::Complete
         {
-            self.view.jump_to_entry(&self.cells, /*index*/ 0);
+            if self.view.is_select_mode() {
+                self.view.finish_jump_to_beginning(&self.cells);
+            } else {
+                self.view.jump_to_entry(&self.cells, /*index*/ 0);
+            }
         }
         previous
     }
@@ -295,11 +370,13 @@ impl TranscriptOverlay {
         let index = self
             .cells
             .iter()
-            .rposition(|cell| {
-                cell.as_any().is::<SessionInfoCell>()
-                    || cell.as_any().is::<SessionHeaderHistoryCell>()
-            })
+            .rposition(|cell| is_session_history_prefix_cell(cell.as_ref()))
             .map_or(/*default*/ 0, |index| index + 1);
+        self.insert_history_page(index, cells);
+        index
+    }
+
+    pub(crate) fn insert_history_page(&mut self, index: usize, cells: Vec<Arc<dyn HistoryCell>>) {
         let added = cells.len();
         self.cells.splice(index..index, cells);
         for highlight in [&mut self.highlight_cell, &mut self.pending_highlight] {
@@ -309,7 +386,6 @@ impl TranscriptOverlay {
         }
         self.view.set_highlight(self.highlight_cell);
         self.view.history_loaded(&self.cells, index..index + added);
-        index
     }
 
     pub(crate) fn replace_cells(&mut self, cells: Vec<Arc<dyn HistoryCell>>) {
@@ -323,6 +399,21 @@ impl TranscriptOverlay {
             .pending_highlight
             .filter(|index| *index < self.cells.len());
         self.view.set_highlight(self.highlight_cell);
+    }
+
+    pub(crate) fn regroup_answer(
+        &mut self,
+        start: usize,
+        ordered: &[Arc<dyn HistoryCell>],
+        fragments: usize,
+        consolidated: Arc<dyn HistoryCell>,
+    ) {
+        if fragments < ordered.len() {
+            let range = start..start + ordered.len();
+            self.view.retain_before_regroup(&self.cells, range.clone());
+            self.cells[range].clone_from_slice(ordered);
+        }
+        self.regroup_cells(start..start + fragments, consolidated);
     }
 
     /// Grouping may change compact previews; retain the reader's revision before replacing cells.
@@ -379,6 +470,15 @@ impl TranscriptOverlay {
         self.view.sync_live_tail(width, key, compute_lines)
     }
 
+    pub(crate) fn sync_search_live_tail(
+        &mut self,
+        width: u16,
+        key: Option<ActiveCellTranscriptKey>,
+        compute_lines: impl FnOnce(u16) -> Option<Vec<HyperlinkLine>>,
+    ) {
+        self.view.sync_search_live_tail(width, key, compute_lines);
+    }
+
     pub(crate) fn set_highlight_cell(&mut self, cell: Option<usize>) {
         self.highlight_cell = cell.filter(|index| *index < self.cells.len());
         self.pending_highlight = self.highlight_cell;
@@ -397,11 +497,39 @@ impl TranscriptOverlay {
         if key.kind == KeyEventKind::Release {
             return None;
         }
-        if !self.view.is_search_active()
+        if !self.view.is_search_editing()
+            && !self.view.is_select_mode()
             && (!self.view.has_active_interaction() || !self.view.owns_interaction_key(key))
             && self.keymap.find.is_pressed(key)
         {
             self.view.begin_search();
+            return Some(ViewAction::Changed);
+        }
+        if !self.view.is_search_editing()
+            && !self.view.is_select_mode()
+            && self.find_transcript.is_pressed(key)
+        {
+            self.view.begin_search();
+            return Some(ViewAction::Changed);
+        }
+        if !self.view.is_search_editing()
+            && !self.view.is_select_mode()
+            && self.select_transcript.is_pressed(key)
+        {
+            self.begin_select_mode();
+            return Some(ViewAction::Changed);
+        }
+        if self.view.is_select_mode() && !self.view.is_search_editing() {
+            if let Some(action) = self.view.handle_select_mode_key(key, &self.cells) {
+                return Some(action);
+            }
+            if self.keymap.find.is_pressed(key) || self.find_transcript.is_pressed(key) {
+                self.view.begin_search();
+                return Some(ViewAction::Changed);
+            }
+            if self.keymap.close.is_pressed(key) || self.keymap.close_transcript.is_pressed(key) {
+                self.is_done = true;
+            }
             return Some(ViewAction::Changed);
         }
         if self.view.has_active_interaction()
@@ -423,33 +551,98 @@ impl TranscriptOverlay {
         self.view.cancel_beginning();
     }
 
+    fn finish_select_follow(&mut self, close_overlay: bool) {
+        self.view.jump_to_latest();
+        if close_overlay {
+            self.is_done = true;
+        }
+    }
+
     fn apply_action(&mut self, tui: &mut tui::Tui, action: ViewAction) {
         self.notice = None;
+        self.pending_notice_id = None;
         let resume_following = matches!(action, ViewAction::CopyAndFollow(_));
-        match action {
-            ViewAction::Changed => {}
-            ViewAction::Copy(text) | ViewAction::CopyAndFollow(text) => {
-                let result = self
-                    .view
-                    .copy_selected_text_with(&self.cells, &text, |text| {
-                        tui.copy_transcript_selection(text)
-                    });
-                if resume_following
-                    && matches!(result, Ok(crate::clipboard_copy::CopyStatus::Confirmed))
-                {
-                    self.view.jump_to_latest();
-                    self.is_done = self.browsing_footer.is_some();
+        let close_overlay = self.view.is_select_mode() || self.browsing_footer.is_some();
+        if matches!(action, ViewAction::ExitSelectMode) {
+            self.is_done = true;
+        } else if let Some((_, result)) = self.view.copy_action(
+            tui,
+            &self.cells,
+            &action,
+            crate::clipboard_copy::CopyFormat::Markdown,
+        ) {
+            if resume_following {
+                match result {
+                    Ok(crate::clipboard_copy::CopyStatus::Confirmed) => {
+                        self.pending_follow_close = None;
+                        self.finish_select_follow(close_overlay);
+                    }
+                    Ok(crate::clipboard_copy::CopyStatus::Pending(id)) => {
+                        self.pending_follow_close = Some((id, close_overlay));
+                    }
+                    Ok(
+                        crate::clipboard_copy::CopyStatus::Unconfirmed
+                        | crate::clipboard_copy::CopyStatus::Busy,
+                    )
+                    | Err(_) => {}
                 }
-                self.notice = Some(match result {
-                    Ok(status) => status.message("selection"),
-                    Err(error) => error,
-                });
             }
-            ViewAction::OpenLink(url) => {
-                if let Err(error) = webbrowser::open(&url) {
-                    self.notice = Some(format!("Could not open link: {error}"));
-                }
+            self.show_copy_notice(result);
+        } else if let ViewAction::OpenLink(url) = action {
+            if let Some(thread_id) = crate::thread_links::thread_id(&url) {
+                self.pending_thread_link = Some(thread_id);
+            } else if let Err(error) = webbrowser::open(&url) {
+                self.notice = Some(format!("Could not open link: {error}"));
             }
+        }
+    }
+
+    pub(super) fn show_copy_notice(&mut self, result: crate::clipboard_copy::worker::CopyResult) {
+        self.pending_notice_id = match &result {
+            Ok(crate::clipboard_copy::CopyStatus::Pending(id)) => Some(*id),
+            _ => None,
+        };
+        self.notice = Some(match result {
+            Ok(status) => status.message("selection"),
+            Err(error) => error,
+        });
+    }
+
+    pub(super) fn finish_pending_copy(
+        &mut self,
+        completion: &(u64, crate::clipboard_copy::worker::CopyResult),
+    ) {
+        let close_overlay = match self.pending_follow_close {
+            Some((id, close_overlay)) if id == completion.0 => {
+                self.pending_follow_close = None;
+                Some(close_overlay)
+            }
+            Some((id, _)) if id < completion.0 => {
+                self.pending_follow_close = None;
+                None
+            }
+            _ => None,
+        };
+        let follow = self
+            .view
+            .finish_copy(&self.cells, completion, /*current*/ true);
+        // Whole-message copies have no selection ticket. Only the request that owns
+        // the displayed notice may replace it, even if the selection has moved.
+        if let Some(id) = self.pending_notice_id {
+            if id == completion.0 {
+                self.show_copy_notice(
+                    completion
+                        .1
+                        .clone()
+                        .map_err(|error| format!("Copy failed: {error}")),
+                );
+            } else if id < completion.0 {
+                self.pending_notice_id = None;
+                self.notice = None;
+            }
+        }
+        if follow == Some(true) {
+            self.finish_select_follow(close_overlay.unwrap_or(false));
         }
     }
 

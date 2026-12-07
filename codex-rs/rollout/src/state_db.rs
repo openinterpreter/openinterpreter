@@ -291,62 +291,6 @@ pub fn normalize_cwd_for_state_db(cwd: &Path) -> PathBuf {
     normalize_for_path_comparison(cwd).unwrap_or_else(|_| cwd.to_path_buf())
 }
 
-/// List thread ids from SQLite for parity checks without rollout scanning.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_thread_ids_db(
-    context: Option<&codex_state::StateRuntime>,
-    sqlite: &codex_state::SqliteConfig,
-    page_size: usize,
-    cursor: Option<&Cursor>,
-    sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    archived_only: bool,
-    stage: &str,
-) -> Option<Vec<ThreadId>> {
-    let ctx = context?;
-    if ctx.sqlite() != sqlite {
-        warn!(
-            "state db SQLite home mismatch: expected {}, got {}",
-            sqlite.home().display(),
-            ctx.sqlite().home().display()
-        );
-        return None;
-    }
-
-    let anchor = cursor_to_anchor(cursor);
-    let allowed_sources: Vec<String> = allowed_sources
-        .iter()
-        .map(|value| match serde_json::to_value(value) {
-            Ok(Value::String(s)) => s,
-            Ok(other) => other.to_string(),
-            Err(_) => String::new(),
-        })
-        .collect();
-    let model_providers = model_providers.map(<[String]>::to_vec);
-    match ctx
-        .list_thread_ids(
-            page_size,
-            anchor.as_ref(),
-            match sort_key {
-                ThreadSortKey::CreatedAt => codex_state::SortKey::CreatedAt,
-                ThreadSortKey::UpdatedAt => codex_state::SortKey::UpdatedAt,
-                ThreadSortKey::RecencyAt => codex_state::SortKey::RecencyAt,
-            },
-            allowed_sources.as_slice(),
-            model_providers.as_deref(),
-            archived_only,
-        )
-        .await
-    {
-        Ok(ids) => Some(ids),
-        Err(err) => {
-            warn!("state db list_thread_ids failed during {stage}: {err}");
-            None
-        }
-    }
-}
-
 /// List thread metadata from SQLite without rollout directory traversal.
 #[allow(clippy::too_many_arguments)]
 pub async fn list_threads_db(
@@ -359,50 +303,12 @@ pub async fn list_threads_db(
     allowed_sources: &[SessionSource],
     model_providers: Option<&[String]>,
     cwd_filters: Option<&[PathBuf]>,
+    included_thread_ids: Option<&[ThreadId]>,
     relation_filter: Option<codex_state::ThreadRelationFilter>,
     archived: bool,
     section: Option<Option<&str>>,
     project_id: Option<Option<&str>>,
     search_term: Option<&str>,
-) -> Option<codex_state::ThreadsPage> {
-    list_threads_db_with_preview(
-        context,
-        sqlite,
-        page_size,
-        cursor,
-        sort_key,
-        sort_direction,
-        allowed_sources,
-        model_providers,
-        cwd_filters,
-        relation_filter,
-        archived,
-        section,
-        project_id,
-        search_term,
-        false,
-    )
-    .await
-}
-
-/// Opt-in state-only listing that includes persisted rows with empty previews.
-#[allow(clippy::too_many_arguments)]
-pub async fn list_threads_db_with_preview(
-    context: Option<&codex_state::StateRuntime>,
-    sqlite: &codex_state::SqliteConfig,
-    page_size: usize,
-    cursor: Option<&Cursor>,
-    sort_key: ThreadSortKey,
-    sort_direction: SortDirection,
-    allowed_sources: &[SessionSource],
-    model_providers: Option<&[String]>,
-    cwd_filters: Option<&[PathBuf]>,
-    relation_filter: Option<codex_state::ThreadRelationFilter>,
-    archived: bool,
-    section: Option<Option<&str>>,
-    project_id: Option<Option<&str>>,
-    search_term: Option<&str>,
-    include_empty_preview: bool,
 ) -> Option<codex_state::ThreadsPage> {
     let ctx = context?;
     if ctx.sqlite() != sqlite {
@@ -440,37 +346,12 @@ pub async fn list_threads_db_with_preview(
         SortDirection::Desc => codex_state::SortDirection::Desc,
     };
 
-    if let Some(relation_filter) = relation_filter {
-        let filters = codex_state::ThreadFilterOptions {
-            archived_only: archived,
-            section,
-            allowed_sources: allowed_sources.as_slice(),
-            model_providers: model_providers.as_deref(),
-            cwd_filters: normalized_cwd_filters.as_deref(),
-            project_id,
-            anchor: anchor.as_ref(),
-            sort_key: state_sort_key,
-            sort_direction: state_sort_direction,
-            search_term,
-        };
-        return match ctx
-            .list_threads_by_relation(page_size, relation_filter, filters)
-            .await
-        {
-            Ok(page) => Some(page),
-            Err(err) => {
-                warn!("state db list_threads failed: {err}");
-                None
-            }
-        };
-    }
-
     let mut items = Vec::with_capacity(page_size);
     let mut next_anchor = None;
     let mut num_scanned_rows = 0usize;
-    let mut parent_thread_ids = std::collections::HashMap::new();
     while items.len() < page_size {
         let filters = codex_state::ThreadFilterOptions {
+            included_thread_ids,
             archived_only: archived,
             section,
             allowed_sources: allowed_sources.as_slice(),
@@ -482,28 +363,26 @@ pub async fn list_threads_db_with_preview(
             sort_direction: state_sort_direction,
             search_term,
         };
-        let page = match if include_empty_preview {
-            ctx.list_threads_including_empty_preview(page_size - items.len(), filters)
-                .await
-        } else {
-            ctx.list_threads(page_size - items.len(), filters).await
-        } {
-            Ok(page) => page,
-            Err(err) => {
-                warn!("state db list_threads failed: {err}");
-                return None;
+        let page = match relation_filter {
+            Some(relation) => {
+                ctx.list_threads_by_relation(page_size - items.len(), relation, filters)
+                    .await
             }
-        };
+            None => ctx.list_threads(page_size - items.len(), filters).await,
+        }
+        .inspect_err(|err| warn!("state db list_threads failed: {err}"))
+        .ok()?;
+        // Parent-scoped listings include empty threads whose rollout may still be pending.
+        if relation_filter
+            .is_some_and(|relation| relation != codex_state::ThreadRelationFilter::IncludeAttached)
+        {
+            return Some(page);
+        }
         num_scanned_rows = num_scanned_rows.saturating_add(page.num_scanned_rows);
         next_anchor = page.next_anchor;
-        if include_empty_preview {
-            parent_thread_ids.extend(page.parent_thread_ids);
-        }
 
         for item in page.items {
-            if include_empty_preview {
-                items.push(item);
-            } else if let Some(existing_path) =
+            if let Some(existing_path) =
                 crate::compression::existing_rollout_path(item.rollout_path.as_path()).await
             {
                 let mut item = item;
@@ -526,7 +405,7 @@ pub async fn list_threads_db_with_preview(
     }
     Some(codex_state::ThreadsPage {
         items,
-        parent_thread_ids,
+        parent_thread_ids: Default::default(),
         next_anchor,
         num_scanned_rows,
     })
@@ -592,6 +471,23 @@ pub async fn reconcile_rollout(
         .await;
         return;
     }
+    reconcile_rollout_from_disk(
+        ctx,
+        rollout_path,
+        default_provider,
+        archived_only,
+        /*name_index_home*/ None,
+    )
+    .await;
+}
+
+pub(super) async fn reconcile_rollout_from_disk(
+    ctx: &codex_state::StateRuntime,
+    rollout_path: &Path,
+    default_provider: &str,
+    archived_only: Option<bool>,
+    name_index_home: Option<&Path>,
+) {
     let outcome =
         match metadata::extract_metadata_from_rollout(rollout_path, default_provider).await {
             Ok(outcome) => outcome,
@@ -623,6 +519,14 @@ pub async fn reconcile_rollout(
     if let Some(existing_metadata) = existing_metadata.as_ref() {
         metadata.prefer_existing_git_info(existing_metadata);
         metadata.prefer_existing_explicit_title(existing_metadata);
+    } else if let Some(home) = name_index_home {
+        // The saved name is outside the rollout. Seed it when title search repairs a missing row.
+        // The upsert preserves the database name if another writer creates the row first.
+        metadata.name = crate::find_thread_name_by_id(home, &metadata.id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|name| !name.is_empty());
     }
     match archived_only {
         Some(true) if metadata.archived_at.is_none() => {
@@ -676,21 +580,21 @@ pub async fn read_repair_rollout_path(
             return;
         }
         saw_existing_metadata = true;
-        let mut repaired = metadata.clone();
-        repaired.rollout_path = rollout_path.to_path_buf();
-        repaired.cwd = normalize_cwd_for_state_db(&repaired.cwd);
-        match archived_only {
-            Some(true) if repaired.archived_at.is_none() => {
-                repaired.archived_at = Some(repaired.updated_at);
-            }
-            Some(false) => {
-                repaired.archived_at = None;
-            }
-            Some(true) | None => {}
-        }
-        if repaired == metadata {
+        let cwd = normalize_cwd_for_state_db(&metadata.cwd);
+        let archived_at = match archived_only {
+            Some(true) => Some(metadata.archived_at.unwrap_or(metadata.updated_at)),
+            Some(false) => None,
+            None => metadata.archived_at,
+        };
+        if cwd == metadata.cwd && archived_at == metadata.archived_at {
             return;
         }
+        let repaired = codex_state::ThreadMetadata {
+            rollout_path: rollout_path.to_path_buf(),
+            cwd,
+            archived_at,
+            ..metadata
+        };
         warn!("state db discrepancy during read_repair_rollout_path: upsert_needed (fast path)");
         if let Err(err) = ctx.upsert_thread(&repaired).await {
             warn!(
@@ -739,10 +643,10 @@ pub async fn apply_rollout_items(
     let Some(ctx) = context else {
         return;
     };
-    let mut builder = match builder {
-        Some(builder) => builder.clone(),
+    let mut metadata = Box::new(match builder {
+        Some(builder) => builder.build(default_provider),
         None => match metadata::builder_from_items(items, rollout_path) {
-            Some(builder) => builder,
+            Some(builder) => builder.build(default_provider),
             None => {
                 warn!(
                     "state db apply_rollout_items missing builder during {stage}: {}",
@@ -752,14 +656,11 @@ pub async fn apply_rollout_items(
                 return;
             }
         },
-    };
-    if builder.model_provider.is_none() {
-        builder.model_provider = Some(default_provider.to_string());
-    }
-    builder.rollout_path = rollout_path.to_path_buf();
-    builder.cwd = normalize_cwd_for_state_db(&builder.cwd);
+    });
+    metadata.rollout_path = rollout_path.to_path_buf();
+    metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
     if let Err(err) = ctx
-        .apply_rollout_items(&builder, items, new_thread_memory_mode, updated_at_override)
+        .apply_rollout_items(metadata, items, new_thread_memory_mode, updated_at_override)
         .await
     {
         warn!(

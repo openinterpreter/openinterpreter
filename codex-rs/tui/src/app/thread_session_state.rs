@@ -8,7 +8,7 @@ use codex_protocol::models::PermissionProfile;
 
 impl App {
     pub(super) async fn sync_active_thread_service_tier_to_cached_session(&mut self) {
-        let Some(active_thread_id) = self.active_thread_id else {
+        let Some(active_thread_id) = self.active_thread_id() else {
             return;
         };
 
@@ -23,7 +23,7 @@ impl App {
             update_session(session);
         }
 
-        if let Some(channel) = self.thread_event_channels.get(&active_thread_id) {
+        if let Some(channel) = self.threads.thread_event_channels.get(&active_thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 update_session(session);
@@ -32,7 +32,7 @@ impl App {
     }
 
     pub(super) async fn sync_active_thread_permission_settings_to_cached_session(&mut self) {
-        let Some(active_thread_id) = self.active_thread_id else {
+        let Some(active_thread_id) = self.active_thread_id() else {
             return;
         };
 
@@ -62,7 +62,7 @@ impl App {
             update_session(session);
         }
 
-        if let Some(channel) = self.thread_event_channels.get(&active_thread_id) {
+        if let Some(channel) = self.threads.thread_event_channels.get(&active_thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 update_session(session);
@@ -74,19 +74,29 @@ impl App {
         &self,
         thread_id: ThreadId,
         thread: &Thread,
+        cwd: Option<codex_utils_path_uri::PathUri>,
     ) -> ThreadSessionState {
         let permission_profile = self.current_permission_profile();
         let active_permission_profile = self.current_active_permission_profile();
         let mut session = if let Some(mut session) = self.primary_session_configured.clone() {
+            session.read_only_history = true;
             if session.thread_id != thread_id {
                 // `thread/read` does not include all thread settings, so do not carry
                 // thread-scoped state from the currently active session.
+                session.thread_settings_confirmed = false;
+                session.confirmed_permissions = None;
+                session.default_environment_cwd = None;
                 session.collaboration_mode = None;
-                session.personality = None;
+                session.daybreak_enabled = false;
             }
             session
         } else {
             ThreadSessionState {
+                read_only_history: true,
+                thread_settings_confirmed: false,
+                confirmed_permissions: None,
+                default_environment_cwd: None,
+                daybreak_enabled: false,
                 windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
                 thread_id,
                 forked_from_id: None,
@@ -101,23 +111,37 @@ impl App {
                 approvals_reviewer: self.config.approvals_reviewer,
                 permission_profile: permission_profile.clone(),
                 active_permission_profile: active_permission_profile.clone(),
-                cwd: thread.cwd.clone(),
-                runtime_workspace_roots: self.config.workspace_roots.clone(),
+                cwd: cwd
+                    .clone()
+                    .unwrap_or_else(|| self.config.cwd.clone().into()),
+                runtime_workspace_roots: self
+                    .config
+                    .workspace_roots
+                    .iter()
+                    .map(codex_utils_path_uri::PathUri::from_abs_path)
+                    .collect(),
                 instruction_source_paths: Vec::new(),
                 reasoning_effort: self.chat_widget.current_reasoning_effort(),
                 collaboration_mode: None,
-                personality: None,
                 message_history: None,
                 network_proxy: None,
                 rollout_path: thread.path.clone(),
             }
         };
+        if let Some(environments) = &thread.environments {
+            session.default_environment_cwd =
+                crate::session_state::default_environment_cwd(environments);
+        }
         session.windows_sandbox_host =
             crate::windows_sandbox::host_from_environments(thread.environments.as_deref());
         session.thread_id = thread_id;
+        session.set_fork_parent(thread.forked_from_id.as_deref());
+        session.daybreak_enabled = thread.daybreak_enabled.unwrap_or(false);
         session.thread_name = thread.name.clone();
         session.model_provider_id = thread.model_provider.clone();
-        session.set_cwd_retargeting_implicit_runtime_workspace_root(thread.cwd.clone());
+        if let Some(cwd) = cwd {
+            session.set_cwd_retargeting_implicit_runtime_workspace_root(cwd);
+        }
         session.permission_profile = permission_profile;
         session.active_permission_profile = active_permission_profile;
         session.instruction_source_paths = Vec::new();
@@ -172,6 +196,20 @@ mod tests {
 
     fn test_thread_session(thread_id: ThreadId, cwd: PathBuf) -> ThreadSessionState {
         ThreadSessionState {
+            read_only_history: false,
+            thread_settings_confirmed: true,
+            confirmed_permissions: Some(std::sync::Arc::new(
+                crate::session_state::ConfirmedPermissions {
+                    profile: PermissionProfile::read_only(),
+                    active: None,
+                    policy: AskForApproval::Never,
+                    reviewer: ApprovalsReviewer::User,
+                    cwd: cwd.abs().into(),
+                    roots: vec![cwd.abs().into()],
+                },
+            )),
+            default_environment_cwd: None,
+            daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
             thread_id,
             forked_from_id: None,
@@ -184,12 +222,11 @@ mod tests {
             approvals_reviewer: ApprovalsReviewer::User,
             permission_profile: PermissionProfile::read_only(),
             active_permission_profile: None,
-            cwd: cwd.abs(),
-            runtime_workspace_roots: vec![cwd.abs()],
+            cwd: cwd.abs().into(),
+            runtime_workspace_roots: vec![cwd.abs().into()],
             instruction_source_paths: Vec::new(),
             reasoning_effort: None,
             collaboration_mode: None,
-            personality: None,
             message_history: None,
             network_proxy: None,
             rollout_path: Some(PathBuf::new()),
@@ -211,9 +248,9 @@ mod tests {
         };
 
         app.primary_thread_id = Some(main_thread_id);
-        app.active_thread_id = Some(main_thread_id);
+        app.bind_thread_view(Some(main_thread_id));
         app.primary_session_configured = Some(main_session.clone());
-        app.thread_event_channels.insert(
+        app.threads.thread_event_channels.insert(
             main_thread_id,
             ThreadEventChannel::new_with_session(
                 /*capacity*/ 4,
@@ -221,7 +258,7 @@ mod tests {
                 Vec::new(),
             ),
         );
-        app.thread_event_channels.insert(
+        app.threads.thread_event_channels.insert(
             side_thread_id,
             ThreadEventChannel::new_with_session(
                 /*capacity*/ 4,
@@ -229,7 +266,8 @@ mod tests {
                 Vec::new(),
             ),
         );
-        app.side_threads
+        app.threads
+            .side_threads
             .insert(side_thread_id, SideThreadState::new(main_thread_id));
         app.config.permissions.approval_policy =
             codex_config::Constrained::allow_any(AskForApproval::OnRequest.to_core());
@@ -265,6 +303,7 @@ mod tests {
         );
 
         let main_store_session = app
+            .threads
             .thread_event_channels
             .get(&main_thread_id)
             .expect("main thread channel")
@@ -276,6 +315,7 @@ mod tests {
         assert_eq!(main_store_session, Some(expected_main_session));
 
         let side_store_session = app
+            .threads
             .thread_event_channels
             .get(&side_thread_id)
             .expect("side thread channel")
@@ -320,9 +360,9 @@ mod tests {
         };
 
         app.primary_thread_id = Some(thread_id);
-        app.active_thread_id = Some(thread_id);
+        app.bind_thread_view(Some(thread_id));
         app.primary_session_configured = Some(session.clone());
-        app.thread_event_channels.insert(
+        app.threads.thread_event_channels.insert(
             thread_id,
             ThreadEventChannel::new_with_session(/*capacity*/ 4, session.clone(), Vec::new()),
         );
@@ -344,6 +384,7 @@ mod tests {
         );
 
         let store_session = app
+            .threads
             .thread_event_channels
             .get(&thread_id)
             .expect("thread channel")
@@ -366,9 +407,9 @@ mod tests {
         };
 
         app.primary_thread_id = Some(thread_id);
-        app.active_thread_id = Some(thread_id);
+        app.bind_thread_view(Some(thread_id));
         app.primary_session_configured = Some(session.clone());
-        app.thread_event_channels.insert(
+        app.threads.thread_event_channels.insert(
             thread_id,
             ThreadEventChannel::new_with_session(/*capacity*/ 4, session.clone(), Vec::new()),
         );
@@ -388,6 +429,7 @@ mod tests {
         );
 
         let store_session = app
+            .threads
             .thread_event_channels
             .get(&thread_id)
             .expect("thread channel")
@@ -400,23 +442,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_read_fallback_uses_active_permission_settings() {
+    async fn reconstructed_session_uses_target_lineage_and_active_permissions() {
         let mut app = make_test_app().await;
         let primary_thread_id =
             ThreadId::from_string("00000000-0000-0000-0000-000000000404").expect("valid thread");
         let read_thread_id =
             ThreadId::from_string("00000000-0000-0000-0000-000000000405").expect("valid thread");
+        let other_parent = ThreadId::new();
         let primary_session = ThreadSessionState {
+            forked_from_id: Some(ThreadId::new()),
+            fork_parent_title: Some("Previous parent".into()),
             permission_profile: PermissionProfile::workspace_write(),
             ..test_thread_session(primary_thread_id, test_path_buf("/tmp/primary"))
         };
-        let read_thread = Thread {
+        let mut read_thread = Thread {
             originator: None,
             environments: None,
             id: read_thread_id.to_string(),
             extra: None,
             session_id: read_thread_id.to_string(),
-            forked_from_id: None,
+            forked_from_id: Some(other_parent.to_string()),
+            attached_to_thread_id: None,
             parent_thread_id: None,
             preview: "read thread".to_string(),
             ephemeral: false,
@@ -424,6 +470,7 @@ mod tests {
             section_entered_at: None,
             project_id: None,
             daybreak_enabled: None,
+            daybreak_program_propagation_enrolled: None,
             history_mode: Default::default(),
             model_provider: "read-provider".to_string(),
             model: None,
@@ -433,7 +480,7 @@ mod tests {
             recency_at: Some(2),
             status: codex_app_server_protocol::ThreadStatus::Idle,
             path: None,
-            cwd: test_path_buf("/tmp/read").abs(),
+            cwd: test_path_buf("/tmp/read").abs().into(),
             cli_version: "0.0.0".to_string(),
             source: codex_app_server_protocol::SessionSource::Unknown,
             can_accept_direct_input: None,
@@ -446,24 +493,55 @@ mod tests {
         };
 
         app.primary_session_configured = Some(primary_session.clone());
-        app.chat_widget.handle_thread_session(primary_session);
+        app.configure_test_session(primary_session);
 
         let session = app
-            .session_state_for_thread_read(read_thread_id, &read_thread)
+            .session_state_for_thread_read(
+                read_thread_id,
+                &read_thread,
+                read_thread.cwd.to_inferred_path_uri(),
+            )
             .await;
 
+        assert_eq!(
+            (session.forked_from_id, session.fork_parent_title),
+            (Some(other_parent), None)
+        );
         let expected_permission_profile = app
             .chat_widget
             .config_ref()
             .permissions
             .permission_profile()
             .clone();
+        assert_eq!(session.confirmed_permissions, None);
         assert_eq!(session.permission_profile, expected_permission_profile);
         assert_ne!(
             session.permission_profile,
             app.config.permissions.permission_profile().clone(),
             "thread/read fallback must use the active widget permissions rather than stale app \
              config defaults"
+        );
+
+        read_thread.forked_from_id = None;
+        app.enqueue_thread_notification(
+            read_thread_id,
+            codex_app_server_protocol::ServerNotification::ThreadStarted(
+                codex_app_server_protocol::ThreadStartedNotification {
+                    thread: read_thread,
+                },
+            ),
+        )
+        .await
+        .expect("thread started");
+        let store = app.threads.thread_event_channels[&read_thread_id]
+            .store
+            .lock()
+            .await;
+        let started = store.session.as_ref().expect("inferred session");
+        assert_eq!(started.confirmed_permissions, None);
+        assert_eq!(
+            (started.forked_from_id, &started.fork_parent_title),
+            (None, &None)
         );
     }
 }

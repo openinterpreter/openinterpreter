@@ -2,64 +2,111 @@
 
 use super::*;
 use codex_config::types::TuiPetAnchor;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-pub(super) fn load_ambient_pet(
-    config: &crate::local_settings::LocalSettings,
-    frame_requester: FrameRequester,
-) -> Option<crate::pets::AmbientPet> {
-    let selected_pet = config.tui.pet.as_deref()?;
-    if selected_pet == crate::pets::DISABLED_PET_ID {
-        return None;
-    }
+// A pet load can finish after its ChatWidget is replaced, so request IDs
+// must remain unique across widget replacements.
+static NEXT_PET_LOAD_ID: AtomicU64 = AtomicU64::new(/*v*/ 1);
 
-    crate::pets::AmbientPet::load(
-        Some(selected_pet),
-        &config.codex_home,
-        frame_requester,
-        config.tui.animations,
-    )
-    .ok()
-}
+/// Identifies one configured-pet load across widget replacements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConfiguredPetLoadGeneration(u64);
 
-pub(super) fn start_configured_pet_load_if_needed(
-    config: &crate::local_settings::LocalSettings,
-    ambient_pet_missing: bool,
-    frame_requester: FrameRequester,
-    app_event_tx: AppEventSender,
-    pet_http_client: codex_http_client::RouteAwareClientPool,
-) {
-    let Some(pet_id) = config.tui.pet.clone() else {
-        return;
-    };
-    if pet_id == crate::pets::DISABLED_PET_ID || !ambient_pet_missing {
-        return;
-    }
-
-    let codex_home = config.codex_home.clone();
-    let animations_enabled = config.tui.animations;
-    let event_pet_id = pet_id.clone();
-    spawn_pet_load(
-        async move {
-            crate::pets::load_pet_with_assets(
-                pet_id,
-                codex_home,
-                frame_requester,
-                animations_enabled,
-                &pet_http_client,
-            )
-            .await
-            .map(Some)
-            .map_err(|err| err.to_string())
-        },
-        app_event_tx,
-        move |result| AppEvent::ConfiguredPetLoaded {
-            pet_id: event_pet_id,
-            result,
-        },
-    );
+fn next_pet_load_id() -> u64 {
+    NEXT_PET_LOAD_ID.fetch_add(/*val*/ 1, Ordering::Relaxed)
 }
 
 impl ChatWidget {
+    pub(crate) fn pets_enabled(&self) -> bool {
+        self.config.features.enabled(Feature::Pets)
+    }
+
+    // Apply policy without changing the saved selection. Invalidate pending
+    // loads so a late result can't restore a pet or save a stale choice.
+    pub(super) fn sync_pets_enabled(&mut self) {
+        let enabled = self.pets_enabled();
+        self.bottom_pane.set_pets_command_enabled(enabled);
+        if !enabled {
+            self.disable_ambient_pet_for_session();
+            self.pet_picker_preview_request_id = None;
+            self.pet_selection_load_request_id = None;
+            self.pet_picker_preview_pet = None;
+            self.pet_picker_preview_state.clear();
+            self.bottom_pane
+                .dismiss_view_by_id(crate::pets::PET_PICKER_VIEW_ID);
+            self.bottom_pane
+                .dismiss_view_by_id(PET_SELECTION_LOADING_VIEW_ID);
+        }
+        self.start_configured_pet_load_if_needed();
+    }
+
+    fn configured_pet_id(&self) -> Option<&str> {
+        self.local_settings
+            .tui
+            .pet
+            .as_deref()
+            .filter(|id| self.pets_enabled() && *id != crate::pets::DISABLED_PET_ID)
+    }
+
+    fn start_configured_pet_load_if_needed(&mut self) {
+        self.configured_pet_load_generation = None;
+        let Some(pet_id) = self.configured_pet_id() else {
+            return;
+        };
+        if self.ambient_pet.is_some() {
+            return;
+        }
+
+        let pet_id = pet_id.to_owned();
+        let generation = ConfiguredPetLoadGeneration(next_pet_load_id());
+        self.configured_pet_load_generation = Some(generation);
+        let codex_home = self.local_settings.codex_home.clone();
+        let animations_enabled = self.local_settings.tui.animations;
+        let frame_requester = self.frame_requester.clone();
+        let pet_http_client = self.pet_http_client.clone();
+        let event_pet_id = pet_id.clone();
+        spawn_pet_load(
+            async move {
+                crate::pets::load_pet_with_assets(
+                    pet_id,
+                    codex_home,
+                    frame_requester,
+                    animations_enabled,
+                    &pet_http_client,
+                )
+                .await
+                .map(Some)
+                .map_err(|err| err.to_string())
+            },
+            self.app_event_tx.clone(),
+            move |result| AppEvent::ConfiguredPetLoaded {
+                generation,
+                pet_id: event_pet_id,
+                result,
+            },
+        );
+    }
+
+    pub(super) fn tick_ambient_pet(&mut self) {
+        use crate::pets::PetNotificationKind;
+        use crate::terminal_program_status::ProgramStatus;
+
+        if self.ambient_pet.is_none() {
+            return;
+        }
+        let kind = match self.desired_program_status() {
+            ProgramStatus::Idle => None,
+            ProgramStatus::Working => Some(PetNotificationKind::Running),
+            ProgramStatus::Blocked(_) => Some(PetNotificationKind::Waiting),
+            ProgramStatus::Done => Some(PetNotificationKind::Review),
+            ProgramStatus::Error => Some(PetNotificationKind::Failed),
+        };
+        if let Some(pet) = &mut self.ambient_pet {
+            pet.sync_notification(kind);
+        }
+    }
+
     pub(super) fn set_ambient_pet_notification(
         &mut self,
         kind: crate::pets::PetNotificationKind,
@@ -70,18 +117,26 @@ impl ChatWidget {
         }
     }
 
-    pub(crate) fn ambient_pet_image_enabled(&self) -> bool {
-        self.ambient_pet
-            .as_ref()
-            .is_some_and(crate::pets::AmbientPet::image_enabled)
-    }
-
     pub(crate) fn disable_ambient_pet_for_session(&mut self) {
         self.ambient_pet = None;
         self.request_redraw();
     }
 
     pub(crate) fn ambient_pet_draw(
+        &self,
+        area: Rect,
+        composer_bottom_y: u16,
+        shortcut_hud_area: Option<Rect>,
+    ) -> Option<crate::pets::AmbientPetDraw> {
+        let draw = self.ambient_pet_request(area, composer_bottom_y)?;
+        if shortcut_hud_area.is_some_and(|hud| hud.intersects(draw.area())) {
+            return None;
+        }
+        self.ambient_pet.as_ref()?.schedule_next_frame();
+        Some(draw)
+    }
+
+    pub(crate) fn ambient_pet_request(
         &self,
         area: Rect,
         composer_bottom_y: u16,
@@ -94,9 +149,8 @@ impl ChatWidget {
             TuiPetAnchor::Composer => composer_bottom_y,
             TuiPetAnchor::ScreenBottom => area.bottom(),
         };
-        self.ambient_pet
-            .as_ref()?
-            .draw_request(area, anchor_bottom_y)
+        let pet = self.ambient_pet.as_ref()?;
+        pet.draw_request(area, anchor_bottom_y)
     }
 
     pub(super) fn ambient_pet_wrap_reserved_cols(&self) -> u16 {
@@ -111,7 +165,8 @@ impl ChatWidget {
     }
 
     pub(crate) fn history_wrap_width(&self, width: u16) -> u16 {
-        width
+        self.local_settings
+            .conversation_width(width)
             .saturating_sub(self.ambient_pet_wrap_reserved_cols())
             .max(1)
     }
@@ -119,7 +174,7 @@ impl ChatWidget {
     pub(crate) fn pet_picker_preview_draw(&self) -> Option<crate::pets::AmbientPetDraw> {
         self.bottom_pane
             .selected_index_for_active_view(crate::pets::PET_PICKER_VIEW_ID)?;
-        let area = self.pet_picker_preview_state.area()?;
+        let area = self.pet_picker_preview_state.take_area()?;
         let request = self
             .pet_picker_preview_pet
             .as_ref()?
@@ -191,7 +246,7 @@ impl ChatWidget {
         true
     }
 
-    fn pet_image_support(&self) -> crate::pets::PetImageSupport {
+    pub(crate) fn pet_image_support(&self) -> crate::pets::PetImageSupport {
         #[cfg(test)]
         if let Some(support) = self.pet_image_support_override {
             return support;
@@ -209,9 +264,43 @@ impl ChatWidget {
     /// Set the pet preselected by the TUI picker in the widget's local settings.
     pub(crate) fn set_tui_pet(&mut self, pet: Option<String>) {
         self.local_settings.tui.pet = pet;
-        self.ambient_pet = load_ambient_pet(&self.local_settings, self.frame_requester.clone());
+        self.ambient_pet = self.configured_pet_id().and_then(|id| {
+            crate::pets::AmbientPet::load(
+                Some(id),
+                &self.local_settings.codex_home,
+                self.frame_requester.clone(),
+                self.local_settings.tui.animations,
+            )
+            .ok()
+        });
+        self.start_configured_pet_load_if_needed();
         self.apply_ambient_pet_image_support_override_for_tests();
         self.request_redraw();
+    }
+
+    /// Applies a configured-pet result only if it belongs to this widget's current load.
+    pub(crate) fn finish_configured_pet_load(
+        &mut self,
+        generation: ConfiguredPetLoadGeneration,
+        pet_id: String,
+        result: Result<Option<crate::pets::AmbientPet>, String>,
+    ) -> bool {
+        if Some(generation) != self.configured_pet_load_generation
+            || self.configured_pet_id() != Some(pet_id.as_str())
+        {
+            return false;
+        }
+
+        match result {
+            Ok(ambient_pet) => {
+                self.set_tui_pet_loaded(Some(pet_id), ambient_pet);
+                true
+            }
+            Err(err) => {
+                self.add_warning_message(format!("Failed to load configured pet: {err}"));
+                false
+            }
+        }
     }
 
     pub(crate) fn set_tui_pet_loaded(
@@ -219,6 +308,7 @@ impl ChatWidget {
         pet: Option<String>,
         ambient_pet: Option<crate::pets::AmbientPet>,
     ) {
+        self.configured_pet_load_generation = None;
         self.local_settings.tui.pet = pet;
         self.ambient_pet = ambient_pet;
         self.apply_ambient_pet_image_support_override_for_tests();
@@ -238,16 +328,19 @@ impl ChatWidget {
     fn apply_ambient_pet_image_support_override_for_tests(&mut self) {}
 
     pub(crate) fn start_pet_picker_preview(&mut self, pet_id: String) {
-        self.pet_picker_preview_request_id =
-            self.pet_picker_preview_request_id.wrapping_add(/*rhs*/ 1);
-        let request_id = self.pet_picker_preview_request_id;
+        if !self.pets_enabled() {
+            return;
+        }
         self.pet_picker_preview_pet = None;
         if pet_id == crate::pets::DISABLED_PET_ID {
+            self.pet_picker_preview_request_id = None;
             self.pet_picker_preview_state.set_disabled();
             self.request_redraw();
             return;
         }
 
+        let request_id = next_pet_load_id();
+        self.pet_picker_preview_request_id = Some(request_id);
         self.pet_picker_preview_state.set_loading();
         self.request_redraw();
 
@@ -277,9 +370,10 @@ impl ChatWidget {
         request_id: u64,
         result: Result<crate::pets::AmbientPet, String>,
     ) {
-        if request_id != self.pet_picker_preview_request_id {
+        if Some(request_id) != self.pet_picker_preview_request_id {
             return;
         }
+        self.pet_picker_preview_request_id = None;
 
         match result {
             Ok(pet) => {
@@ -301,8 +395,8 @@ impl ChatWidget {
     }
 
     pub(crate) fn show_pet_selection_loading_popup(&mut self) -> u64 {
-        self.pet_selection_load_request_id =
-            self.pet_selection_load_request_id.wrapping_add(/*rhs*/ 1);
+        let request_id = next_pet_load_id();
+        self.pet_selection_load_request_id = Some(request_id);
         self.pet_picker_preview_state.clear();
         self.pet_picker_preview_pet = None;
         self.bottom_pane.show_selection_view(SelectionViewParams {
@@ -316,13 +410,14 @@ impl ChatWidget {
             }],
             ..SelectionViewParams::picker()
         });
-        self.pet_selection_load_request_id
+        request_id
     }
 
     pub(crate) fn finish_pet_selection_loading_popup(&mut self, request_id: u64) -> bool {
-        if request_id != self.pet_selection_load_request_id {
+        if Some(request_id) != self.pet_selection_load_request_id {
             return false;
         }
+        self.pet_selection_load_request_id = None;
         self.bottom_pane
             .dismiss_active_view_if_id(PET_SELECTION_LOADING_VIEW_ID);
         true

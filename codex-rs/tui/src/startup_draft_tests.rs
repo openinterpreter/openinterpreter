@@ -7,6 +7,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use std::sync::Arc;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio_stream::StreamExt;
 
 use super::StartupDraftInitialScreen;
 use super::StartupDraftPump;
@@ -27,8 +28,14 @@ where
     I: Iterator<Item = TuiEvent> + Send + 'static,
 {
     let (tx, rx) = unbounded_channel();
+    let mut blossom = crate::empty_state_animation::EmptyStateAnimation::default();
+    blossom.start_fresh();
+    let header = startup_session_header(/*cwd*/ None);
     StartupDraftPump {
-        header: startup_session_header(/*config*/ None),
+        header,
+        blossom: std::cell::RefCell::new(blossom),
+        motion: crate::motion::MotionMode::Animated,
+        max_conversation_width: None,
         bottom_pane: startup_draft_bottom_pane(
             AppEventSender::new(tx),
             FrameRequester::test_dummy(),
@@ -53,13 +60,136 @@ pub(crate) fn quiet_startup_test_pump() -> StartupDraftPump {
     pump
 }
 
+pub(crate) fn startup_test_pump_with_input(text: &str) -> StartupDraftPump {
+    let mut pump = startup_test_pump(std::iter::once(TuiEvent::Paste(text.to_string())));
+    pump.events = Box::pin(pump.events.chain(futures::stream::pending()));
+    pump
+}
+
+#[tokio::test]
+async fn new_session_composer_renders_edits_before_thread_start_finishes() {
+    let (finish_start, started) = tokio::sync::oneshot::channel();
+    let mut pump = startup_test_pump(
+        [
+            TuiEvent::Paste("draft while opening".into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
+        ]
+        .into_iter(),
+    );
+    pump.session_action = StartupDraftSessionAction::NewWhileRunning;
+    pump.events = Box::pin(
+        pump.events
+            .chain(futures::stream::once(async move {
+                finish_start.send(()).expect("release thread start");
+                TuiEvent::Draw
+            }))
+            .chain(futures::stream::pending()),
+    );
+    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+
+    StartupDraftPump::run_during_navigation(Some(&mut pump), &mut tui, started)
+        .await
+        .expect("finish thread start");
+
+    let frame = tui.terminal.previous_buffer();
+    let draft_line = frame
+        .content()
+        .chunks(usize::from(frame.area.width))
+        .map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        })
+        .find(|row| row.contains("draft while opening"))
+        .expect("the typed draft was visible while thread start was pending");
+    insta::assert_snapshot!(draft_line.trim(), @"› draft while opening");
+    assert_eq!(pump.take_draft().text, "draft while opening");
+    assert!(!pump.take_submission_intent());
+}
+
+#[tokio::test]
+async fn failed_new_session_drains_queued_enter_before_returning_the_draft() {
+    let mut pump = quiet_startup_test_pump();
+    pump.session_action = StartupDraftSessionAction::NewWhileRunning;
+    pump.bottom_pane.insert_str("draft for the new thread");
+    let (enter_polled, mut enter_was_polled) = tokio::sync::oneshot::channel();
+    pump.events = Box::pin(futures::stream::once(async move {
+        enter_polled.send(()).expect("observe the queued Enter");
+        TuiEvent::Key(KeyCode::Enter.into())
+    }));
+    let (mut old_chat, _events, _rx, _ops) =
+        crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
+    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+
+    pump.handoff_after_navigation(&mut tui, &mut old_chat, /*opened_new_session*/ false)
+        .await;
+
+    assert_eq!(enter_was_polled.try_recv(), Ok(()));
+    let frame = tui.terminal.previous_buffer();
+    let failure_hint = frame
+        .content()
+        .chunks(usize::from(frame.area.width))
+        .map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+        })
+        .find(|row| row.contains("New conversation did not open"))
+        .expect("the failure frame was painted before the handoff returned");
+    insta::assert_snapshot!(failure_hint.trim(), @"New conversation did not open draft kept");
+    assert_eq!(
+        old_chat.composer_text_with_pending(),
+        "draft for the new thread"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn new_session_handoff_keeps_delayed_raw_paste_newline() {
+    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+    for draw_before_newline in [false, true] {
+        let mut pump = quiet_startup_test_pump();
+        pump.session_action = StartupDraftSessionAction::NewWhileRunning;
+        for character in "first line".chars() {
+            pump.handle_event(&mut tui, TuiEvent::Key(KeyCode::Char(character).into()))
+                .expect("buffer the first paste line");
+        }
+        pump.events = Box::pin(
+            futures::stream::once(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(/*millis*/ 70)).await;
+                if draw_before_newline {
+                    TuiEvent::Draw
+                } else {
+                    TuiEvent::Key(KeyCode::Enter.into())
+                }
+            })
+            .chain(futures::stream::iter(
+                draw_before_newline
+                    .then_some(TuiEvent::Key(KeyCode::Enter.into()))
+                    .into_iter()
+                    .chain(
+                        "second line"
+                            .chars()
+                            .map(|c| TuiEvent::Key(KeyCode::Char(c).into())),
+                    ),
+            )),
+        );
+        let (mut chat, _events, _rx, _ops) =
+            crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
+
+        pump.handoff_after_navigation(&mut tui, &mut chat, /*opened_new_session*/ true)
+            .await;
+
+        assert_eq!(chat.composer_text_with_pending(), "first line\nsecond line");
+    }
+}
+
 #[test]
 fn startup_draft_renders_full_empty_and_multiline_composer_frames() {
-    let mut pump = startup_test_pump(std::iter::empty());
     let mut snapshots = Vec::new();
 
     for (label, width, text, session_action) in [
         ("empty", 48, "", StartupDraftSessionAction::New),
+        ("configured", 48, "", StartupDraftSessionAction::New),
         ("resuming", 48, "", StartupDraftSessionAction::Resume),
         (
             "forking",
@@ -80,7 +210,11 @@ fn startup_draft_renders_full_empty_and_multiline_composer_frames() {
             StartupDraftSessionAction::New,
         ),
     ] {
+        let mut pump = startup_test_pump(std::iter::empty());
         pump.session_action = session_action;
+        if label == "configured" {
+            pump.header = startup_session_header(Some(std::path::Path::new("workspace")));
+        }
         pump.bottom_pane
             .set_composer_text(text.to_string(), Vec::new(), Vec::new());
         let renderable =
@@ -126,6 +260,63 @@ fn startup_draft_renders_full_empty_and_multiline_composer_frames() {
     }
 
     insta::assert_snapshot!("startup_draft_full_frames", snapshots.join("\n---\n"));
+}
+
+#[test]
+fn terminal_app_ssh_fallback_renders_inline_startup() {
+    let pump = startup_test_pump(std::iter::empty());
+    let owned_layout = super::layout::OwnedStartupLayout::new(&pump);
+    let mut frames = Vec::new();
+    for prefer_inline_screen in [false, true] {
+        let owned = crate::determine_alt_screen_mode(
+            /*no_alt_screen*/ false,
+            codex_config::types::AltScreenMode::Auto,
+            prefer_inline_screen,
+        );
+        let renderable = if owned {
+            crate::render::renderable::RenderableItem::Borrowed(&owned_layout)
+        } else {
+            startup_draft_renderable(
+                &pump.header,
+                &pump.bottom_pane,
+                StartupDraftSessionAction::New,
+            )
+        };
+        let width = 48;
+        let height = if owned {
+            16
+        } else {
+            renderable.desired_height(width)
+        };
+        let area = Rect::new(/*x*/ 0, /*y*/ 0, width, height);
+        let mut buffer = Buffer::empty(area);
+        renderable.render(area, &mut buffer);
+        assert!(
+            buffer
+                .content
+                .iter()
+                .any(|cell| { cell.symbol() == ">" && cell.fg == crate::style::accent_color() })
+        );
+        let frame = (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        frames.push(format!(
+            "terminal_app_over_ssh={prefer_inline_screen}, owned={owned}\n{frame}"
+        ));
+    }
+    insta::assert_snapshot!(
+        "terminal_app_ssh_startup",
+        frames
+            .join("\n---\n")
+            .replace(crate::version::CODEX_CLI_VERSION, "<VERSION>")
+    );
 }
 
 #[tokio::test]
@@ -181,6 +372,7 @@ async fn startup_draft_clears_loading_status_when_starting_fresh() {
         let mut pump = startup_test_pump(std::iter::empty());
         pump.initial_screen = initial_screen;
         pump.session_action = session_action;
+        pump.blossom.borrow_mut().dismiss();
         if initial_screen == StartupDraftInitialScreen::Composer {
             pump.bottom_pane.insert_str("draft while loading");
         }
@@ -195,6 +387,7 @@ async fn startup_draft_clears_loading_status_when_starting_fresh() {
 
         pump.update_session_selection(&mut tui, &SessionSelection::StartFresh)
             .expect("clear the loading status after a fresh-session selection");
+        assert!(pump.blossom.borrow().is_eligible());
         if initial_screen == StartupDraftInitialScreen::SessionPicker {
             assert!(tui.terminal.viewport_area.is_empty());
             pump.show(&mut tui)
@@ -216,6 +409,70 @@ async fn startup_draft_clears_loading_status_when_starting_fresh() {
 }
 
 #[tokio::test]
+async fn first_startup_frame_caps_the_draft_without_resizing_the_viewport() -> anyhow::Result<()> {
+    use ratatui::layout::Size;
+    use ratatui::style::Color;
+
+    let size = Size::new(/*width*/ 164, /*height*/ 57);
+    let draft = format!("{}last startup word", "draft ".repeat(15));
+    let colors = crate::terminal_probe::DefaultColors {
+        fg: (225, 225, 225),
+        bg: (32, 37, 49),
+    };
+    crate::terminal_palette::with_test_default_colors(colors, || {
+        let composer_bg = crate::style::user_message_bg(colors.bg);
+        let mut snapshots = Vec::new();
+        for (mode, owned) in [("inline", false), ("owned", true)] {
+            let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+            tui.set_owned_screen(owned)?;
+            let mut pump = quiet_startup_test_pump();
+            pump.motion = crate::motion::MotionMode::Reduced;
+            pump.max_conversation_width = Some(80);
+            for (text, line) in [("", "Ask Codex"), (&draft, "› draft")] {
+                pump.bottom_pane.insert_str(text);
+                pump.show(&mut tui)?;
+
+                let buffer = tui.terminal.previous_buffer();
+                assert_eq!(buffer.area.width, size.width);
+                let rows = buffer
+                    .content()
+                    .chunks(usize::from(size.width))
+                    .collect::<Vec<_>>();
+                let row_text = |row: &[ratatui::buffer::Cell]| {
+                    row.iter()
+                        .map(ratatui::buffer::Cell::symbol)
+                        .collect::<String>()
+                };
+                let composer_row = rows
+                    .iter()
+                    .position(|row| row_text(row).contains(line))
+                    .expect("the first frame displays the placeholder or draft");
+                assert_eq!(rows[composer_row][79].bg, composer_bg);
+                assert_eq!(rows[composer_row][80].bg, Color::Reset);
+                assert!(tui.terminal.last_known_cursor_pos.x < 80);
+                if !text.is_empty() {
+                    assert!(row_text(rows[composer_row + 1]).contains("last startup word"));
+                    assert_eq!(rows[composer_row + 1][79].bg, composer_bg);
+                    assert_eq!(rows[composer_row + 1][80].bg, Color::Reset);
+                }
+
+                for row in &rows[composer_row..composer_row + 1 + usize::from(!text.is_empty())] {
+                    let shaded = row.iter().filter(|cell| cell.bg == composer_bg).count();
+                    snapshots.push(format!(
+                        "{mode} ({shaded}/{} shaded): {}",
+                        row.len(),
+                        row_text(row).trim_end()
+                    ));
+                }
+            }
+            tui.set_owned_screen(/*owned*/ false)?;
+        }
+        insta::assert_snapshot!("startup_composer_width", snapshots.join("\n"));
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn startup_draft_hydrates_its_header_without_moving_the_composer() {
     let codex_home = tempfile::tempdir().expect("create temporary Codex home");
     let config = ConfigBuilder::default()
@@ -229,21 +486,18 @@ async fn startup_draft_hydrates_its_header_without_moving_the_composer() {
         startup_draft_renderable(&pump.header, &pump.bottom_pane, pump.session_action)
             .desired_height(width);
 
-    assert_eq!(
-        pump.header.raw_lines().last().map(ToString::to_string),
-        Some("directory: loading".to_string())
+    assert_eq!(pump.header.raw_lines()[2].to_string(), "directory: loading");
+    pump.apply_settings(
+        &crate::test_support::client_settings(&config),
+        config.cwd.as_path(),
     );
-    pump.apply_config(&config);
-    let expected_directory = format!(
-        "directory: {}",
-        crate::history_cell::SessionHeaderHistoryCell::format_directory_inner(
-            config.cwd.as_path(),
-            /*max_width*/ None,
-        )
+    let expected_directory = crate::history_cell::SessionHeaderHistoryCell::format_directory_inner(
+        config.cwd.as_path(),
+        /*max_width*/ None,
     );
     assert_eq!(
-        pump.header.raw_lines().last().map(ToString::to_string),
-        Some(expected_directory)
+        pump.header.raw_lines()[2].to_string(),
+        format!("directory: {expected_directory}")
     );
     assert_eq!(
         startup_draft_renderable(&pump.header, &pump.bottom_pane, pump.session_action)
@@ -359,20 +613,19 @@ fn startup_draft_preserves_multiline_editing_without_submitting() {
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitting() {
-    let events = "first line\n\nsecond line\nthird line"
-        .chars()
-        .map(|character| {
-            TuiEvent::Key(KeyEvent::new(
-                if character == '\n' {
-                    KeyCode::Enter
-                } else {
-                    KeyCode::Char(character)
-                },
-                KeyModifiers::NONE,
-            ))
-        });
+    let payload = "有几个问题:\n问:\nfirst line\n\nsecond line\nthird line";
+    let events = payload.chars().map(|character| {
+        TuiEvent::Key(KeyEvent::new(
+            if character == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(character)
+            },
+            KeyModifiers::NONE,
+        ))
+    });
     let mut pump = startup_test_pump(events);
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
 
@@ -381,10 +634,7 @@ async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitti
         .expect("preserve multiline non-bracketed paste");
     assert!(!pump.submission_pending);
 
-    assert_eq!(
-        pump.bottom_pane.composer_text(),
-        "first line\n\nsecond line\nthird line"
-    );
+    assert_eq!(pump.bottom_pane.composer_text(), payload);
     assert!(pump.app_event_rx.try_recv().is_err());
 
     pump.handle_event(
@@ -392,14 +642,11 @@ async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitti
         TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
     )
     .expect("ignore standalone Enter after the paste finishes");
-    assert_eq!(
-        pump.bottom_pane.composer_text(),
-        "first line\n\nsecond line\nthird line"
-    );
+    assert_eq!(pump.bottom_pane.composer_text(), payload);
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_draft_preserves_deferred_paste_newlines_across_handoff() {
     let (event_tx, event_rx) = unbounded_channel();
     let mut pump = startup_test_pump(std::iter::empty());
@@ -439,7 +686,7 @@ async fn startup_draft_preserves_deferred_paste_newlines_across_handoff() {
     assert_eq!(pump.into_draft().text, "first line\ns");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_draft_does_not_turn_a_standalone_enter_into_a_newline_at_handoff() {
     let (_event_tx, event_rx) = unbounded_channel();
     let mut pump = startup_test_pump(std::iter::empty());
@@ -547,29 +794,33 @@ fn startup_draft_allows_local_editor_shortcuts_without_startup_actions() {
 }
 
 #[cfg(target_os = "windows")]
-#[test]
-fn startup_draft_preserves_windows_altgr_text_input() {
+#[tokio::test]
+async fn startup_draft_preserves_windows_altgr_text_input() {
     let mut pump = startup_test_pump(std::iter::empty());
-    handle_startup_draft_key(
-        &mut pump.bottom_pane,
-        KeyEvent::new(
+    pump.bottom_pane.insert_str("first");
+    pump.pending_paste_newline = Some((tokio::time::Instant::now(), "\n".to_string()));
+    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+    pump.handle_event(
+        &mut tui,
+        TuiEvent::Key(KeyEvent::new(
             KeyCode::Char('@'),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
-        ),
+        )),
     )
     .expect("preserve printable AltGr input");
     pump.bottom_pane.flush_composer_paste_burst();
-    assert_eq!(pump.bottom_pane.composer_text(), "@");
+    assert_eq!(pump.bottom_pane.composer_text(), "first\n@");
 }
 
 #[tokio::test]
 async fn startup_draft_applies_paste_burst_preferences_without_losing_buffered_input() {
     let codex_home = tempfile::tempdir().expect("create temporary Codex home");
-    let mut config = ConfigBuilder::default()
+    let config = ConfigBuilder::default()
         .codex_home(codex_home.path().to_path_buf())
         .build()
         .await
         .expect("build startup configuration");
+    let mut settings = crate::test_support::client_settings(&config);
     let mut pump = startup_test_pump(std::iter::empty());
 
     handle_startup_draft_key(
@@ -580,8 +831,8 @@ async fn startup_draft_applies_paste_burst_preferences_without_losing_buffered_i
     assert!(pump.bottom_pane.is_in_paste_burst());
     assert_eq!(pump.bottom_pane.composer_text(), "");
 
-    config.disable_paste_burst = true;
-    pump.apply_config(&config);
+    settings.tui.disable_paste_burst = Some(true);
+    pump.apply_settings(&settings, config.cwd.as_path());
     assert_eq!(pump.bottom_pane.composer_text(), "a");
     assert!(!pump.bottom_pane.is_in_paste_burst());
 
@@ -593,8 +844,8 @@ async fn startup_draft_applies_paste_burst_preferences_without_losing_buffered_i
     assert_eq!(pump.bottom_pane.composer_text(), "ab");
     assert!(!pump.bottom_pane.is_in_paste_burst());
 
-    config.disable_paste_burst = false;
-    pump.apply_config(&config);
+    settings.tui.disable_paste_burst = Some(false);
+    pump.apply_settings(&settings, config.cwd.as_path());
     handle_startup_draft_key(
         &mut pump.bottom_pane,
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -603,28 +854,29 @@ async fn startup_draft_applies_paste_burst_preferences_without_losing_buffered_i
     assert_eq!(pump.bottom_pane.composer_text(), "ab");
     assert!(pump.bottom_pane.is_in_paste_burst());
 
-    config.disable_paste_burst = true;
-    pump.apply_config(&config);
+    settings.tui.disable_paste_burst = Some(true);
+    pump.apply_settings(&settings, config.cwd.as_path());
     assert_eq!(pump.bottom_pane.composer_text(), "abc");
     assert!(!pump.bottom_pane.is_in_paste_burst());
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn startup_draft_applies_editor_keymap_without_enabling_vim() {
+async fn startup_draft_applies_super_editor_keymap_without_inserting_pending_newline() {
     let codex_home = tempfile::tempdir().expect("create temporary Codex home");
-    let mut config = ConfigBuilder::default()
+    let config = ConfigBuilder::default()
         .codex_home(codex_home.path().to_path_buf())
         .build()
         .await
         .expect("build startup configuration");
-    config.tui_vim_mode_default = true;
-    config.tui_keymap.editor.move_line_start = Some(codex_config::types::KeybindingsSpec::One(
-        codex_config::types::KeybindingSpec("ctrl-z".to_string()),
+    let mut settings = crate::test_support::client_settings(&config);
+    settings.tui.vim_mode_default = true;
+    settings.tui.keymap.editor.move_line_start = Some(codex_config::types::KeybindingsSpec::One(
+        codex_config::types::KeybindingSpec("super-z".to_string()),
     ));
     let mut pump = startup_test_pump(std::iter::empty());
     pump.bottom_pane.insert_str("draft");
-    pump.apply_config(&config);
+    pump.apply_settings(&settings, config.cwd.as_path());
     assert!(!pump.bottom_pane.composer_is_vim_enabled());
     handle_startup_draft_key(
         &mut pump.bottom_pane,
@@ -633,20 +885,58 @@ async fn startup_draft_applies_editor_keymap_without_enabling_vim() {
     .expect("insert ordinary text despite the configured Vim mode");
     pump.bottom_pane.flush_composer_paste_burst();
     assert_eq!(pump.bottom_pane.composer_text(), "draftx");
-    handle_startup_draft_key(
-        &mut pump.bottom_pane,
-        KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+    pump.pending_paste_newline = Some((tokio::time::Instant::now(), "\n".to_string()));
+    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+    pump.handle_event(
+        &mut tui,
+        TuiEvent::Key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::SUPER)),
     )
     .expect("honor a configured safe editor shortcut");
+    pump.bottom_pane.flush_composer_paste_burst();
     assert_eq!(pump.bottom_pane.composer_cursor(), 0);
-    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+    assert_eq!(pump.bottom_pane.composer_text(), "draftx");
+    settings.tui.keymap.composer.history_search_previous =
+        Some(codex_config::types::KeybindingsSpec::One(
+            codex_config::types::KeybindingSpec("f12 h".into()),
+        ));
+    settings.tui.keymap.editor.move_line_end = Some(codex_config::types::KeybindingsSpec::One(
+        codex_config::types::KeybindingSpec("f12 e".into()),
+    ));
+    pump.apply_settings(&settings, config.cwd.as_path());
+    tokio::time::pause();
+    pump.handle_event(&mut tui, TuiEvent::Key(KeyCode::F(12).into()))
+        .expect("begin startup chord");
+    tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
+    pump.handle_event(&mut tui, TuiEvent::Draw)
+        .expect("show startup-safe actions");
+    let mut panel = Buffer::empty(tui.shortcut_hud_area.expect("startup shortcut guide"));
+    for pos in panel.area.positions() {
+        panel[pos] = tui.terminal.previous_buffer()[pos].clone();
+    }
+    let text = panel
+        .content()
+        .chunks(usize::from(panel.area.width))
+        .map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("startup_draft_safe_chord_guide", text);
+    pump.handle_event(&mut tui, TuiEvent::Key(KeyCode::Char('e').into()))
+        .expect("complete startup editor chord");
+    assert_eq!(pump.bottom_pane.composer_cursor(), "draftx".len());
+    tokio::time::resume();
     pump.handle_event(&mut tui, TuiEvent::Key(KeyEvent::from(KeyCode::Enter)))
         .expect("confirm draft");
-    pump.apply_config(&config);
+    pump.apply_settings(&settings, config.cwd.as_path());
     assert!(pump.submission_pending);
-    config.tui_keymap.composer.submit =
+    settings.tui.keymap.composer.submit =
         Some(codex_config::types::KeybindingsSpec::Many(Vec::new()));
-    pump.apply_config(&config);
+    pump.apply_settings(&settings, config.cwd.as_path());
     assert!(!pump.submission_pending);
     assert_eq!(pump.bottom_pane.composer_text(), "draftx");
 }
@@ -677,20 +967,16 @@ async fn startup_draft_waits_for_onboarding_before_accepting_input() {
         codex_home.path().join("system.toml"),
     )
     .expect("resolve missing system configuration");
-    let search_override = [("web_search".to_string(), toml::Value::String("live".into()))];
-    pump.initial_screen =
-        if crate::startup_preflight::has_only_search_config_override(&search_override)
-            && crate::startup_preflight::should_delay_startup_composer_for_first_login(
-                codex_home.path(),
-                Ok(system_config_path),
-                || Ok(false),
-                |name| (name == "CODEX_HOME").then(|| codex_home.path().as_os_str().to_os_string()),
-            )
-        {
-            StartupDraftInitialScreen::Onboarding
-        } else {
-            StartupDraftInitialScreen::Composer
-        };
+    pump.initial_screen = if crate::startup_preflight::should_delay_startup_composer_for_first_login(
+        codex_home.path(),
+        Ok(system_config_path),
+        || Ok(false),
+        |name| (name == "CODEX_HOME").then(|| codex_home.path().as_os_str().to_os_string()),
+    ) {
+        StartupDraftInitialScreen::Onboarding
+    } else {
+        StartupDraftInitialScreen::Composer
+    };
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
     pump.redraw_if_visible(&mut tui)
         .expect("keep the composer hidden until onboarding finishes");

@@ -1,8 +1,8 @@
 use super::*;
 use codex_core::exec_env::inject_apply_patch_env;
 use codex_core::windows_sandbox::local_binding_policy_for_sandbox;
-use codex_core::windows_sandbox::managed_proxy_routing_for_windows_sandbox;
 use codex_protocol::shell_environment::is_non_inheritable_env_var;
+use codex_sandboxing::managed_proxy_routing_for_windows_sandbox;
 
 #[derive(Clone)]
 pub(crate) struct CommandExecRequestProcessor {
@@ -168,7 +168,7 @@ impl CommandExecRequestProcessor {
             }
         }
         env.retain(|name, _| !is_non_inheritable_env_var(name));
-        inject_apply_patch_env(&mut env, &self.config.features);
+        inject_apply_patch_env(&mut env);
         let timeout_ms = match timeout_ms {
             Some(timeout_ms) => match u64::try_from(timeout_ms) {
                 Ok(timeout_ms) => Some(timeout_ms),
@@ -239,7 +239,29 @@ impl CommandExecRequestProcessor {
                 config.managed_network_requirements_enabled(),
                 config.effective_workspace_roots(),
             )
-        } else if let Some(policy) = sandbox_policy.map(|policy| policy.to_core()) {
+        } else if let Some(policy) = sandbox_policy {
+            let requirements = self
+                .config_manager
+                .load_managed_requirements()
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            let managed = ConfigManager::legacy_profile_id(&requirements, &policy)?.is_some();
+            let policy = policy
+                .try_to_core()
+                .map_err(|err| invalid_request(format!("invalid sandbox policy: {err}")))?;
+            if managed
+                && let codex_protocol::protocol::SandboxPolicy::WorkspaceWrite {
+                    writable_roots,
+                    ..
+                } = &policy
+                && writable_roots
+                    .iter()
+                    .any(|root| !self.config.workspace_roots.contains(root))
+            {
+                return Err(invalid_request(
+                    "sandboxPolicy.writableRoots exceeds the selected workspace roots",
+                ));
+            }
             let mut permissions = self.config.permissions.clone();
             permissions
                 .set_legacy_sandbox_policy(policy, &sandbox_cwd)
@@ -265,10 +287,10 @@ impl CommandExecRequestProcessor {
                 .start_proxy(
                     &network_proxy_permission_profile,
                     managed_proxy_routing_for_windows_sandbox(
-                        self.config.permissions.windows_sandbox_type,
+                        self.config.effective_local_windows_sandbox_type(),
                     ),
                     local_binding_policy_for_sandbox(
-                        self.config.permissions.windows_sandbox_type,
+                        self.config.effective_local_windows_sandbox_type(),
                         Some(std::env::consts::OS),
                     ),
                     /*policy_decider*/ None,
@@ -321,9 +343,10 @@ impl CommandExecRequestProcessor {
             windows_sandbox_workspace_roots.as_slice(),
             &codex_linux_sandbox_exe,
             &self.arg0_paths.codex_self_exe,
-            self.config.permissions.windows_sandbox_type,
+            self.config.effective_local_windows_sandbox_type(),
             use_legacy_landlock,
         )
+        .await
         .map_err(|err| internal_error(format!("exec failed: {err}")))?;
         self.command_exec_manager
             .start(StartCommandExecParams {

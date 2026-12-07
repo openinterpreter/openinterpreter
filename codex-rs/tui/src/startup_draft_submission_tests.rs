@@ -32,7 +32,7 @@ async fn startup_enter_confirms_one_visible_draft_and_escape_cancels() {
         "keep this startup draft with more text"
     );
     let draft = pump.bottom_pane.composer_draft_snapshot();
-    pump.session_action = StartupDraftSessionAction::NewFromCommandCenter;
+    pump.session_action = StartupDraftSessionAction::NewWhileRunning;
     pump.handle_event(&mut tui, TuiEvent::Key(KeyEvent::from(KeyCode::Enter)))
         .expect("command-center startup stays edit-only");
     assert!(!pump.take_submission_intent());
@@ -97,15 +97,21 @@ async fn startup_submission_honors_configured_submit_binding() {
     assert_eq!(pump.into_draft(), draft);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn startup_submission_accepts_enter_after_paste_ambiguity_expires() {
     let mut pump = tests::quiet_startup_test_pump();
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
-    pump.bottom_pane.insert_str("pasted draft");
-    pump.pending_paste_newline = Some((
-        Instant::now() - STARTUP_PASTE_NEWLINE_TIMEOUT - Duration::from_millis(/*millis*/ 1),
-        "\n".into(),
-    ));
+    for ch in "pasted draft".chars() {
+        pump.handle_event(&mut tui, TuiEvent::Key(KeyEvent::from(KeyCode::Char(ch))))
+            .unwrap();
+    }
+    tokio::time::advance(Duration::from_millis(80)).await;
+    pump.handle_event(&mut tui, TuiEvent::Draw).unwrap();
+    assert_eq!(pump.bottom_pane.composer_text(), "pasted draft");
+    pump.handle_event(&mut tui, TuiEvent::Key(KeyEvent::from(KeyCode::Enter)))
+        .expect("defer Enter inside the paste window");
+    assert!(!pump.submission_pending);
+    tokio::time::advance(Duration::from_millis(50)).await;
     pump.handle_event(&mut tui, TuiEvent::Key(KeyEvent::from(KeyCode::Enter)))
         .expect("confirm after the ambiguous paste has finished");
     assert!(pump.take_submission_intent());
@@ -140,6 +146,7 @@ async fn startup_submission_thread_change_preserves_only_editable_text() {
         codex_protocol::ThreadId::new(),
     ] {
         let selection = SessionSelection::Resume(crate::resume_picker::SessionTarget {
+            backend_id: crate::backend_id::BackendId::new(),
             path: None,
             thread_id: destination,
             cwd: None,

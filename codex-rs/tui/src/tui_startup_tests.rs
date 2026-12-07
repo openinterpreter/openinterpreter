@@ -11,8 +11,13 @@ use std::time::Instant;
 
 use crossterm::event::Event;
 use crossterm::event::KeyCode;
+use tokio_stream::StreamExt;
+
+use super::TuiEvent;
 
 const STARTUP_INPUT_CHILD_TEST: &str = "tui::startup_tests::startup_typeahead_pty_child";
+const PASTE_BOUNDARY: &[u8] = b"\x1b[201~\x1b[12;3R";
+const UNREAD_ACTION: &[u8] = b"1\r";
 
 #[test]
 fn startup_preserves_typeahead_and_discards_buffered_action_key_after_first_draw() {
@@ -60,9 +65,7 @@ fn startup_preserves_typeahead_and_discards_buffered_action_key_after_first_draw
     let fresh_ready = signals.path().join("fresh-ready");
     let fresh_queued = signals.path().join("fresh-queued");
     let boundary_ready = signals.path().join("boundary-ready");
-    let boundary_queued = signals.path().join("boundary-queued");
     let boundary_consumed = signals.path().join("boundary-consumed");
-    let boundary_action_queued = signals.path().join("boundary-action-queued");
     let control_ready = signals.path().join("control-ready");
     let control_queued = signals.path().join("control-queued");
     let mut child = Command::new(std::env::current_exe().expect("current test binary"))
@@ -93,8 +96,10 @@ fn startup_preserves_typeahead_and_discards_buffered_action_key_after_first_draw
 
     let result = (|| -> Result<(), String> {
         wait_for_file(&draft_ready)?;
+        // Warp emits Cmd+Left, Cmd+Right, and Cmd+Backspace using these Kitty protocol
+        // sequences: CSI 1;9D, CSI 1;9C, and CSI 127;9u.
         master
-            .write_all(b"abc\r\x1b[DZ")
+            .write_all(b"abc\r\x1b[DZ\x1b[C\x1b[127;9umiddle\x1b[1;9DL\x1b[1;9CR")
             .map_err(|err| format!("failed to queue editable startup input: {err}"))?;
         std::fs::write(&draft_queued, [])
             .map_err(|err| format!("failed to signal editable startup input: {err}"))?;
@@ -136,16 +141,12 @@ fn startup_preserves_typeahead_and_discards_buffered_action_key_after_first_draw
 
         wait_for_file(&boundary_ready)?;
         master
-            .write_all(b"\x1b[201~\x1b[12;3R")
+            .write_all(PASTE_BOUNDARY)
             .map_err(|err| format!("failed to queue completed paste boundary: {err}"))?;
-        std::fs::write(&boundary_queued, [])
-            .map_err(|err| format!("failed to signal queued paste boundary: {err}"))?;
         wait_for_file(&boundary_consumed)?;
         master
-            .write_all(b"1\r")
+            .write_all(UNREAD_ACTION)
             .map_err(|err| format!("failed to queue unread action after paste boundary: {err}"))?;
-        std::fs::write(&boundary_action_queued, [])
-            .map_err(|err| format!("failed to signal queued unread action: {err}"))?;
 
         wait_for_file(&control_ready)?;
         master
@@ -211,8 +212,10 @@ async fn startup_typeahead_pty_child() {
             use_alt_screen: false,
             transcript_mode: crate::transcript_mode::TranscriptMode::Terminal,
             status_line_enabled: true,
+            welcome_motion: crate::motion::MotionMode::Animated,
             keymap: crate::keymap::RuntimeKeymap::defaults(),
             disable_paste_burst: false,
+            max_conversation_width: None,
         },
     )
     .expect("initialize the real startup composer");
@@ -284,13 +287,17 @@ async fn startup_typeahead_pty_child() {
     tui.pause_events();
     let draft = startup_draft.into_draft();
     assert_eq!(
-        draft.text, "abZ!c",
+        draft.text, "LmiddleR!",
         "startup Enter must not submit the draft"
     );
-    assert_eq!(draft.cursor, 3, "startup cursor edits must survive handoff");
+    assert_eq!(draft.cursor, 8, "startup cursor edits must survive handoff");
     assert!(draft.local_images.is_empty());
 
     tui.draw(u16::MAX, |_| {}).expect("draw actionable screen");
+    // This fixture does not answer the startup color queries. Complete them before
+    // checking ordinary Escape timing, then arm a separate short budget below.
+    crossterm::event::buffer_input(b"\x1b]10;unsupported\x07\x1b]11;unsupported\x07")
+        .expect("complete the initial startup color replies");
     crossterm::event::buffer_input(b"\x1b").expect("buffer a standalone escape");
     let escape_started_at = Instant::now();
     assert!(
@@ -302,6 +309,99 @@ async fn startup_typeahead_pty_child() {
         Event::Key(key) if key.code == KeyCode::Esc
     ));
     assert!(escape_started_at.elapsed() < Duration::from_millis(/*millis*/ 250));
+
+    // A missing startup color can extend Escape beyond the normal 20 ms. Transition
+    // retries must let its deadline expire without quarantining it until another key.
+    crossterm::event::buffer_input_with_pending_color_replies(
+        b"\x1b",
+        crossterm::event::PendingColorReplies {
+            foreground: false,
+            background: true,
+        },
+        Duration::from_millis(/*millis*/ 400),
+    )
+    .expect("buffer an ambiguous startup Escape");
+    assert!(
+        tui.discard_pending_input_after_thread_transition()
+            .is_pending()
+    );
+    let transition_deadline = Instant::now() + Duration::from_secs(/*secs*/ 1);
+    while tui
+        .discard_pending_input_after_thread_transition()
+        .is_pending()
+    {
+        assert!(
+            Instant::now() < transition_deadline,
+            "startup Escape stranded the input transition"
+        );
+    }
+    crossterm::event::buffer_input(b"q").expect("buffer fresh input after grace expiry");
+    assert!(
+        crossterm::event::poll(Duration::from_millis(/*millis*/ 100))
+            .expect("fresh key after transition")
+    );
+    assert!(
+        matches!(crossterm::event::read().expect("read fresh transition key"), Event::Key(key) if key.code == KeyCode::Char('q'))
+    );
+
+    // Focus changes buffered alongside typeahead must still reach the app in order.
+    crossterm::event::buffer_input(b"\x1b[O\r\x1b[I\x1b")
+        .expect("buffer focus changes, Enter and Escape");
+    assert!(
+        tui.discard_pending_input_after_thread_transition()
+            .is_ready()
+    );
+    crossterm::event::buffer_input(b"x").expect("buffer fresh input");
+    let mut events = tui
+        .event_stream()
+        .filter(|event| !matches!(event, TuiEvent::Draw | TuiEvent::Resize(_)));
+    assert!(matches!(events.next().await, Some(TuiEvent::FocusLost)));
+    assert!(!tui.is_terminal_focused());
+    assert!(matches!(events.next().await, Some(TuiEvent::FocusGained)));
+    assert!(tui.is_terminal_focused());
+    assert!(
+        matches!(events.next().await, Some(TuiEvent::Key(key)) if key.code == KeyCode::Char('x'))
+    );
+
+    // Hold the boundary open past the drain deadline. An Enter behind the delayed
+    // paste terminator still belongs to the old screen, but the next edit is fresh.
+    crossterm::event::buffer_input(b"\x1b[200~unfinished").expect("begin a paste");
+    assert!(
+        tui.discard_pending_input_after_thread_transition()
+            .is_pending()
+    );
+    // The final draw must sample geometry even if a resize was consumed during a retry.
+    let old_size = tui
+        .screen_size_for_event(&TuiEvent::Resume)
+        .expect("sample initial size");
+    let resized = libc::winsize {
+        ws_row: old_size.height,
+        ws_col: old_size.width + 1,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // Safety: stdin is the child PTY and resized is valid for this ioctl.
+    assert_eq!(
+        unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCSWINSZ, &resized) },
+        0
+    );
+    crossterm::event::buffer_input(b"\x1b[201~\r\x1b[O").expect("finish paste and queue Enter");
+    assert!(
+        tui.discard_pending_input_after_thread_transition()
+            .is_ready()
+    );
+    assert_eq!(
+        tui.screen_size_for_event(&TuiEvent::Draw)
+            .expect("size after drain")
+            .width,
+        resized.ws_col
+    );
+    assert!(matches!(events.next().await, Some(TuiEvent::FocusLost)));
+    crossterm::event::buffer_input(b"z").expect("buffer fresh post-timeout input");
+    assert!(
+        matches!(events.next().await, Some(TuiEvent::Key(key)) if key.code == KeyCode::Char('z'))
+    );
+    tui.pause_events();
 
     for suffix in ["y", "1"] {
         crossterm::event::buffer_input(b"\x1b")
@@ -346,17 +446,18 @@ async fn startup_typeahead_pty_child() {
         crossterm::event::InputDiscardStatus::BracketedPasteInProgress
     );
     std::fs::write(signals.join("boundary-ready"), []).expect("signal paste-boundary readiness");
-    wait_for_file(&signals.join("boundary-queued")).expect("wait for the paste boundary");
+    wait_for_unread_input(PASTE_BOUNDARY);
+    // Allow both Unix readers to consume the queued boundary before the next action.
     assert!(
-        !crossterm::event::poll(Duration::ZERO).expect("poll a completed paste with unread input")
+        !crossterm::event::poll(Duration::from_millis(/*millis*/ 50))
+            .expect("poll a completed paste with unread input")
     );
     assert_eq!(
         crossterm::event::discard_buffered_input().expect("discard completed paste boundary"),
         crossterm::event::InputDiscardStatus::Complete
     );
     std::fs::write(signals.join("boundary-consumed"), []).expect("signal completed paste boundary");
-    wait_for_file(&signals.join("boundary-action-queued")).expect("wait for the unread action");
-    assert!(super::terminal_input_is_readable().expect("check unread input after an elapsed poll"));
+    wait_for_unread_input(UNREAD_ACTION);
     tui.discard_pending_input_before_interactive_screen()
         .expect("discard actionable unread input after the paste boundary");
     assert!(
@@ -391,6 +492,30 @@ async fn startup_typeahead_pty_child() {
     terminal_restore_guard
         .restore()
         .expect("restore terminal after startup draft handoff");
+}
+
+// A completed master write can reach the slave in fragments. Wait for the
+// entire sequence without consuming bytes ahead of Crossterm's zero-time poll.
+fn wait_for_unread_input(input: &[u8]) {
+    let started_at = Instant::now();
+    loop {
+        let mut pending: libc::c_int = 0;
+        // Safety: stdin is the child PTY and FIONREAD writes a single int.
+        assert_eq!(
+            unsafe { libc::ioctl(libc::STDIN_FILENO, libc::FIONREAD, &mut pending) },
+            0,
+            "query unread PTY input: {}",
+            std::io::Error::last_os_error()
+        );
+        if usize::try_from(pending).is_ok_and(|count| count >= input.len()) {
+            return;
+        }
+        assert!(
+            started_at.elapsed() < Duration::from_secs(/*secs*/ 5),
+            "only {pending} bytes of {input:?} reached the PTY"
+        );
+        std::thread::sleep(Duration::from_millis(/*millis*/ 10));
+    }
 }
 
 fn wait_for_file(path: &Path) -> Result<(), String> {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::tools::handlers::multi_agents_spec::create_close_agent_tool_v1;
-use codex_protocol::error::CodexErrorDetails;
+use codex_otel::SubagentStopAction;
+use codex_protocol::error::CodexErr;
 use codex_tools::ToolSpec;
 
 pub(crate) struct Handler;
@@ -21,10 +22,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
         )
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move { handle_close_agent(invocation).await.map(boxed_tool_output) })
     }
 }
@@ -42,14 +40,33 @@ async fn handle_close_agent(
     let arguments = function_arguments(payload)?;
     let args: CloseAgentArgs = parse_arguments(&arguments)?;
     let agent_id = parse_agent_id_target(&args.target)?;
-    let receiver_agent = session.services.agent_control.get_agent_metadata(agent_id);
-    let known_agent = receiver_agent.is_some();
+    let local_agent_control = session
+        .services
+        .local_agent_runtime
+        .control(session.session_id());
+    let receiver_agent = local_agent_control.get_agent_metadata(agent_id);
+    let owner = if receiver_agent.is_some() {
+        local_agent_control
+            .resolve_agent_session_id(agent_id, /*resumed_meta*/ None)
+            .await
+    } else {
+        local_agent_control
+            .owned_live_thread(agent_id)
+            .await
+            .map(|thread| Some(thread.session.session_id()))
+    }
+    .map_err(|err| collab_agent_error(agent_id, err))?;
+    let close_unloaded = owner.is_none() && receiver_agent.is_some();
+    if owner != Some(session.session_id()) && !close_unloaded {
+        let error = CodexErr::ThreadNotFound(agent_id);
+        return Err(collab_agent_error(agent_id, error));
+    }
     let receiver_agent = receiver_agent.unwrap_or_default();
     session
         .emit_turn_item_started(
             &turn,
             &TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                id: call_id.clone(),
+                id: call_id.to_string(),
                 tool: CollabAgentTool::CloseAgent,
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: session.thread_id,
@@ -62,53 +79,43 @@ async fn handle_close_agent(
             }),
         )
         .await;
-    let status = match session
-        .services
-        .agent_control
-        .subscribe_status(agent_id)
-        .await
-    {
-        Ok(mut status_rx) => status_rx.borrow_and_update().clone(),
-        Err(err)
-            if known_agent && matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) =>
-        {
-            session.services.agent_control.get_status(agent_id).await
-        }
-        Err(err) => {
-            let status = session.services.agent_control.get_status(agent_id).await;
-            session
-                .emit_turn_item_completed(
-                    &turn,
-                    TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                        id: call_id.clone(),
-                        tool: CollabAgentTool::CloseAgent,
-                        status: collab_tool_call_status(&status, Some(agent_id)),
-                        sender_thread_id: session.thread_id(),
-                        receiver_thread_ids: vec![agent_id],
-                        receiver_agents: vec![CollabAgentRef {
-                            thread_id: agent_id,
-                            agent_nickname: receiver_agent.agent_nickname.clone(),
-                            agent_role: receiver_agent.agent_role.clone(),
-                        }],
-                        prompt: None,
-                        model: None,
-                        reasoning_effort: None,
-                        agents_states: [(agent_id, status)].into_iter().collect(),
-                    }),
-                )
-                .await;
-            return Err(collab_agent_error(agent_id, err));
-        }
+    let (previous_status, result) = if close_unloaded {
+        let result = local_agent_control.close_unloaded_agent(agent_id).await;
+        (AgentStatus::NotFound, result)
+    } else {
+        // Shutdown may remove the target before a descendant fails to close.
+        let previous_status = match local_agent_control.owned_live_thread(agent_id).await {
+            Ok(thread) => thread.agent_status().await,
+            Err(_) => AgentStatus::NotFound,
+        };
+        let result = local_agent_control.close_agent(agent_id).await;
+        (previous_status, result)
     };
-    let result = Box::pin(session.services.agent_control.close_agent(agent_id))
-        .await
-        .map_err(|err| collab_agent_error(agent_id, err))
-        .map(|_| ());
+    let (status, receiver_agent) = match &result {
+        Ok(snapshot) => {
+            if snapshot.metadata().agent_id.is_some()
+                && agent_id != ThreadId::from(session.session_id())
+            {
+                turn.session_telemetry.record_multi_agent_stop_accepted(
+                    session.session_id(),
+                    agent_id,
+                    &call_id,
+                    SubagentStopAction::Close,
+                    snapshot.status(),
+                );
+            }
+            (
+                snapshot.status().cloned().unwrap_or(AgentStatus::NotFound),
+                snapshot.metadata().clone(),
+            )
+        }
+        Err(_) => (previous_status, receiver_agent),
+    };
     session
         .emit_turn_item_completed(
             &turn,
             TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                id: call_id,
+                id: call_id.into(),
                 tool: CollabAgentTool::CloseAgent,
                 status: collab_tool_call_status(&status, Some(agent_id)),
                 sender_thread_id: session.thread_id,
@@ -125,7 +132,7 @@ async fn handle_close_agent(
             }),
         )
         .await;
-    result?;
+    result.map_err(|err| collab_agent_error(agent_id, err))?;
 
     Ok(CloseAgentResult {
         previous_status: status,
@@ -156,7 +163,7 @@ impl ToolOutput for CloseAgentResult {
         tool_output_response_item(call_id, payload, self, Some(true), "close_agent")
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
         tool_output_code_mode_result(self, "close_agent")
     }
 }

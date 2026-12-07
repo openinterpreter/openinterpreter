@@ -1,15 +1,20 @@
 pub mod cache;
+mod catalog;
 pub mod collaboration_mode_presets;
-pub(crate) mod compatibility_enrichment;
 pub(crate) mod config;
+mod lookup;
 pub mod manager;
 pub mod model_info;
 pub mod model_presets;
-pub mod provider_catalog_models;
+mod originator;
 pub mod test_support;
 
+pub use catalog::CatalogModel;
+pub use catalog::ModelOrigin;
 pub use codex_protocol::auth::AuthMode;
 pub use config::ModelsManagerConfig;
+pub use lookup::CatalogLookupPurpose;
+pub use originator::ModelCatalogOriginator;
 
 /// Load the bundled model catalog shipped with `codex-models-manager`.
 pub fn bundled_models_response()
@@ -17,57 +22,54 @@ pub fn bundled_models_response()
     serde_json::from_str(include_str!("../models.json"))
 }
 
-/// Convert the client version string to a whole version string (e.g. "1.2.3-alpha.4" -> "1.2.3").
+/// Return the numeric compatibility profile used by model discovery and its cache.
 pub fn client_version_to_whole() -> String {
-    client_version_to_whole_for_product(codex_product_info::Product::current())
-}
-
-fn client_version_to_whole_for_product(product: codex_product_info::Product) -> String {
-    let compatibility_version = product.codex_compatibility_version();
-    compatibility_version
-        .split_once('-')
-        .map_or(compatibility_version, |(whole, _)| whole)
-        .to_string()
+    let parts = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .map(|part| {
+        part.parse::<u64>()
+            .expect("Cargo version component is numeric")
+    });
+    codex_product_info::model_catalog_client_version((parts[0], parts[1], parts[2]))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+mod compatibility_tests {
     #[test]
-    fn bundled_visible_models_do_not_require_a_newer_codex_client() {
-        let catalog = bundled_models_response().expect("bundled model catalog");
-        let version =
-            client_version_to_whole_for_product(codex_product_info::Product::OpenInterpreter);
-        let parse_version = |value: &str| {
+    fn gpt_6_2_sol_is_listed_and_covered_by_the_catalog_profile() {
+        let catalog = super::bundled_models_response().expect("bundled model catalog");
+        let matches = catalog
+            .models
+            .iter()
+            .filter(|model| model.slug == "gpt-6.2-sol")
+            .collect::<Vec<_>>();
+        assert_eq!(matches.len(), 1);
+        let model = matches[0];
+        assert_eq!(
+            model.visibility,
+            codex_protocol::openai_models::ModelVisibility::List
+        );
+        assert!(model.supported_in_api);
+        // The service's minimum is catalog metadata, not a ModelInfo field.
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("../models.json")).expect("model metadata");
+        let minimum = raw["models"]
+            .as_array()
+            .expect("model metadata list")
+            .iter()
+            .find(|model| model["slug"] == "gpt-6.2-sol")
+            .and_then(|model| model["minimal_client_version"].as_str())
+            .expect("minimum client version");
+        assert_eq!(minimum, "0.166.0");
+        let parts = |value: &str| {
             value
                 .split('.')
-                .map(|part| part.parse::<u32>().expect("numeric version component"))
+                .map(|part| part.parse::<u64>().expect("numeric version component"))
                 .collect::<Vec<_>>()
         };
-        let client_version = parse_version(&version);
-        let models = serde_json::to_value(catalog).expect("serializable catalog");
-        for model in models["models"].as_array().expect("model list") {
-            if model["visibility"] != "list" {
-                continue;
-            }
-            let Some(minimum) = model["minimal_client_version"].as_str() else {
-                continue;
-            };
-            assert!(
-                client_version >= parse_version(minimum),
-                "{} requires Codex {minimum}, but OIX advertises {version}",
-                model["slug"],
-            );
-        }
-    }
-
-    #[test]
-    fn open_interpreter_advertises_validated_codex_compatibility_profile() {
-        assert_eq!(
-            client_version_to_whole_for_product(codex_product_info::Product::OpenInterpreter),
-            // Validated 2026-12-07: model discovery and a gpt-6.2-sol tool turn.
-            "0.166.0"
-        );
+        assert!(parts(&super::client_version_to_whole()) >= parts(minimum));
     }
 }

@@ -4,25 +4,55 @@
 //! state, and resetting transcript-related app state after `/clear` or Ctrl-L. Owned-screen sessions
 //! keep committed cells as the render source and never enqueue terminal-scrollback rows here.
 
+use super::view_history::HistoryOutput;
+use super::view_history::HistoryPrint;
 use super::*;
-use crate::terminal_hyperlinks::HyperlinkLine;
-use std::sync::Weak;
 
 const DESKTOP_THREAD_OPENED_MESSAGE: &str = "Opened this session in the Desktop app.";
 
-pub(super) struct RenderedHistoryTail {
-    pub(super) cell: Weak<dyn HistoryCell>,
-    pub(super) lines: Vec<HyperlinkLine>,
-}
-
-pub(super) struct ThreadUsageStatusHistory {
-    thread_id: ThreadId,
-    pub(super) cell: Weak<dyn HistoryCell>,
-    pub(super) lines: Vec<HyperlinkLine>,
-}
-
 impl App {
-    pub(super) fn insert_history_cell(&mut self, tui: &mut tui::Tui, cell: Box<dyn HistoryCell>) {
+    pub(super) fn link_viewed_image(&self, cell: &mut dyn HistoryCell) {
+        if let Some(image) = cell
+            .as_any_mut()
+            .downcast_mut::<history_cell::ViewImageHistoryCell>()
+            && !self.app_server_target.uses_remote_workspace()
+            && crate::projectless::has_only_local_environments(&self.environment_manager)
+            && !crate::terminal_capabilities::is_ssh_session()
+        {
+            image.link_local_image();
+        }
+    }
+
+    pub(crate) fn insert_history_cell(
+        &mut self,
+        tui: &mut tui::Tui,
+        mut cell: Box<dyn HistoryCell>,
+    ) {
+        self.link_viewed_image(cell.as_mut());
+        self.update_history(tui, |view, output| view.insert_history_cell(output, cell));
+    }
+}
+
+impl ThreadView {
+    pub(super) fn insert_history_cell(
+        &mut self,
+        output: &mut HistoryOutput<'_>,
+        cell: Box<dyn HistoryCell>,
+    ) {
+        // Global deprecations can be delivered again by hidden threads. Scope deduplication to
+        // retained history so clearing or rebuilding a transcript can show the notice again.
+        if let Some(notice) = cell
+            .as_any()
+            .downcast_ref::<history_cell::DeprecationNoticeCell>()
+            && self.transcript_cells.iter().any(|existing| {
+                existing
+                    .as_any()
+                    .downcast_ref::<history_cell::DeprecationNoticeCell>()
+                    == Some(notice)
+            })
+        {
+            return;
+        }
         if !crate::empty_state_animation::is_startup_cell(cell.as_ref()) {
             self.chat_widget
                 .empty_state_animation
@@ -33,206 +63,51 @@ impl App {
             .as_any()
             .downcast_ref::<history_cell::StartupWarningsCell>()
         {
-            self.merge_startup_warnings(tui, warnings);
+            self.merge_startup_warnings(output, warnings);
             return;
         }
         let is_session_header = cell.as_any().is::<history_cell::SessionInfoCell>();
-        let cell: Arc<dyn HistoryCell> = cell.into();
-        if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-            t.insert_cell(cell.clone());
-            tui.frame_requester().schedule_frame();
-        }
-        self.transcript_cells.push(cell.clone());
-        let deferred = tui.is_owned_screen() || self.native_history.insert(&cell);
-        self.render_inserted_history_cell(tui, &cell, deferred);
+        self.append_history_cell(output, cell.into());
         // A committed cell can unblock a settled /usage card that was waiting
         // behind a transient active cell or a provisional stream tail.
         self.chat_widget.request_pending_usage_output_insertion();
         if is_session_header {
-            self.merge_startup_warnings(tui, &history_cell::StartupWarningsCell::default());
+            self.merge_startup_warnings(output, &history_cell::StartupWarningsCell::default());
         }
     }
 
-    /// Track mutable status cards before choosing retained or terminal-owned rendering.
+    pub(super) fn append_history_cell(
+        &mut self,
+        output: &mut HistoryOutput<'_>,
+        cell: Arc<dyn HistoryCell>,
+    ) {
+        if let Some(Overlay::Transcript(overlay)) = &mut output.overlay {
+            overlay.insert_cell(cell.clone());
+            output.redraw = true;
+        }
+        self.transcript_cells.push(cell.clone());
+        if output.native_width.is_some() && !self.native_history.insert(&cell) {
+            output.print = Some(HistoryPrint::Cell(cell));
+        } else {
+            output.redraw = true;
+        }
+    }
+}
+
+impl App {
     pub(super) fn render_inserted_history_cell(
         &mut self,
         tui: &mut tui::Tui,
         cell: &Arc<dyn HistoryCell>,
-        deferred: bool,
     ) {
         let width = self
             .chat_widget
             .history_wrap_width(tui.terminal.last_known_screen_size.width);
-        // Owned replay must not eagerly format every historical entry. Composite status cards are
-        // the only committed cells whose mutable usage data needs insertion-time bookkeeping.
-        let lines = if !deferred || cell.as_any().is::<history_cell::CompositeHistoryCell>() {
-            cell.display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode())
-        } else {
-            Vec::new()
-        };
-        if cell.as_any().is::<history_cell::CompositeHistoryCell>()
-            && lines.first().is_some_and(|line| {
-                line.line.spans.len() == 1 && line.line.spans[0].content.as_ref() == "/status"
-            })
-            && let Some(thread_id) = self.chat_widget.thread_id()
-        {
-            self.last_thread_usage_status_cell = Some(ThreadUsageStatusHistory {
-                thread_id,
-                cell: Arc::downgrade(cell),
-                lines: lines.clone(),
-            });
-        }
-        // Invisible diagnostics still update the badge without replacing the rendered tail.
-        if deferred || lines.is_empty() {
-            tui.frame_requester().schedule_frame();
-            return;
-        }
-        if self.initial_history_replay_buffer.as_ref().is_some() {
+        if self.initial_history_replay_buffer.is_some() {
             self.insert_history_cell_lines_with_initial_replay_buffer(tui, cell.as_ref(), width);
-            self.last_rendered_history_tail = None;
         } else {
             self.insert_history_cell_lines(tui, cell.as_ref(), width);
-            self.last_rendered_history_tail = if self.overlay.is_none() {
-                Some(RenderedHistoryTail {
-                    cell: Arc::downgrade(cell),
-                    lines,
-                })
-            } else {
-                None
-            };
         }
-    }
-
-    pub(super) fn finish_thread_usage_refresh(
-        &mut self,
-        tui: &mut tui::Tui,
-        thread_id: ThreadId,
-        request_id: u64,
-        result: std::result::Result<crate::chatwidget::ThreadUsageOutcome, String>,
-    ) -> Result<()> {
-        let may_update_status = match &result {
-            Ok(crate::chatwidget::ThreadUsageOutcome::Available(usage)) => {
-                usage.thread_id == thread_id.to_string()
-            }
-            Ok(crate::chatwidget::ThreadUsageOutcome::Disabled) => true,
-            Err(_) => false,
-        };
-        if !self
-            .chat_widget
-            .finish_thread_usage_refresh(thread_id, request_id, result)
-            || !may_update_status
-        {
-            return Ok(());
-        }
-
-        if !tui.is_owned_screen()
-            && (self.overlay.is_some() || self.initial_history_replay_buffer.is_some())
-        {
-            self.pending_thread_usage_history_refresh = true;
-            return Ok(());
-        }
-        self.refresh_thread_usage_history_tail(tui)
-    }
-
-    pub(crate) fn refresh_thread_usage_history_tail(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        let Some(status_history) = self.last_thread_usage_status_cell.as_ref() else {
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        };
-        if self.chat_widget.thread_id() != Some(status_history.thread_id) {
-            self.last_thread_usage_status_cell = None;
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        }
-        let Some(status_cell) = status_history.cell.upgrade() else {
-            self.last_thread_usage_status_cell = None;
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        };
-
-        // A queued card reads the latest usage when it is first emitted.
-        if self.native_history.contains(&status_cell) {
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        }
-
-        let width = self
-            .chat_widget
-            .history_wrap_width(tui.terminal.last_known_screen_size.width);
-        let updated_lines = status_cell
-            .display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
-        if updated_lines == status_history.lines {
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        }
-        if tui.is_owned_screen() {
-            // Composite cells are backed by mutable usage state, so the retained view remeasures
-            // them on its next frame without replacing native terminal history.
-            if let Some(status_history) = self.last_thread_usage_status_cell.as_mut() {
-                status_history.lines = updated_lines;
-            }
-            self.last_rendered_history_tail = None;
-            self.pending_thread_usage_history_refresh = false;
-            tui.frame_requester().schedule_frame();
-            return Ok(());
-        }
-        let Some(rendered_tail) = self.last_rendered_history_tail.as_ref() else {
-            self.insert_history_cell_lines(tui, status_cell.as_ref(), width);
-            self.last_rendered_history_tail = Some(RenderedHistoryTail {
-                cell: Arc::downgrade(&status_cell),
-                lines: updated_lines.clone(),
-            });
-            if let Some(status_history) = self.last_thread_usage_status_cell.as_mut() {
-                status_history.lines = updated_lines;
-            }
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        };
-        if !rendered_tail
-            .cell
-            .upgrade()
-            .is_some_and(|cell| Arc::ptr_eq(&cell, &status_cell))
-        {
-            self.insert_history_cell_lines(tui, status_cell.as_ref(), width);
-            self.last_rendered_history_tail = Some(RenderedHistoryTail {
-                cell: Arc::downgrade(&status_cell),
-                lines: updated_lines.clone(),
-            });
-            if let Some(status_history) = self.last_thread_usage_status_cell.as_mut() {
-                status_history.lines = updated_lines;
-            }
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        }
-
-        let prefix_len = rendered_tail
-            .lines
-            .iter()
-            .zip(&updated_lines)
-            .take_while(|(previous, updated)| previous == updated)
-            .count();
-        if prefix_len == rendered_tail.lines.len() && prefix_len == updated_lines.len() {
-            self.pending_thread_usage_history_refresh = false;
-            return Ok(());
-        }
-
-        let wrap_policy = self.history_line_wrap_policy();
-        if !tui.replace_visible_history_tail(
-            &rendered_tail.lines[prefix_len..],
-            &updated_lines[prefix_len..],
-            wrap_policy,
-        )? {
-            self.insert_history_cell_lines(tui, status_cell.as_ref(), width);
-        }
-        self.last_rendered_history_tail = Some(RenderedHistoryTail {
-            cell: Arc::downgrade(&status_cell),
-            lines: updated_lines.clone(),
-        });
-        if let Some(status_history) = self.last_thread_usage_status_cell.as_mut() {
-            status_history.lines = updated_lines;
-        }
-        self.pending_thread_usage_history_refresh = false;
-        Ok(())
     }
 
     pub(super) fn pending_usage_output_insertion_blocked(&self) -> bool {
@@ -264,14 +139,15 @@ impl App {
     }
 
     pub(super) fn open_url_in_browser(&mut self, url: String) {
+        if let Some(thread_id) = crate::thread_links::thread_id(&url) {
+            self.app_event_tx
+                .send(AppEvent::OpenThreadLink { thread_id });
+            return;
+        }
         if let Err(err) = webbrowser::open(&url) {
             self.chat_widget
                 .add_error_message(format!("Failed to open browser for {url}: {err}"));
-            return;
         }
-
-        self.chat_widget
-            .add_info_message(format!("Opened {url} in your browser."), /*hint*/ None);
     }
 
     pub(super) fn open_desktop_thread(&mut self, thread_id: ThreadId) {
@@ -293,7 +169,8 @@ impl App {
         width: u16,
         version: &'static str,
     ) -> Vec<Line<'static>> {
-        self.clear_ui_header_cell(version).display_lines(width)
+        self.clear_ui_header_cell(version)
+            .display_lines_for_mode(width, self.chat_widget.history_render_mode())
     }
 
     /// Share the source-backed header between retained drawing and legacy terminal insertion.
@@ -304,10 +181,6 @@ impl App {
         history_cell::SessionHeaderHistoryCell::new(
             self.chat_widget.model_display_name().to_string(),
             self.chat_widget.current_reasoning_effort(),
-            self.chat_widget.should_show_fast_status(
-                self.chat_widget.current_model(),
-                self.chat_widget.current_service_tier(),
-            ),
             self.config.cwd.to_path_buf(),
             version,
         )
@@ -316,6 +189,14 @@ impl App {
 
     pub(super) fn clear_ui_header_lines(&self, width: u16) -> Vec<Line<'static>> {
         self.clear_ui_header_lines_with_version(width, CODEX_CLI_VERSION)
+    }
+
+    pub(super) fn start_cleared_display(&mut self, tui: &mut tui::Tui) {
+        self.reset_terminal_display_state();
+        self.transcript_cells
+            .retain(|cell| !cell.as_any().is::<history_cell::ClearScreenHeader>());
+        let header = history_cell::ClearScreenHeader(self.clear_ui_header_cell(CODEX_CLI_VERSION));
+        self.insert_history_cell(tui, Box::new(header));
     }
 
     pub(super) fn queue_clear_ui_header(&mut self, tui: &mut tui::Tui) {
@@ -336,7 +217,10 @@ impl App {
             .history_wrap_width(tui.terminal.last_known_screen_size.width);
         let header_lines = self.clear_ui_header_lines(width);
         if !header_lines.is_empty() {
-            tui.insert_history_lines(header_lines);
+            tui.insert_history_lines_with_wrap_policy(
+                header_lines,
+                self.history_line_wrap_policy(),
+            );
             self.has_emitted_history_lines = true;
         }
     }
@@ -379,14 +263,20 @@ impl App {
     }
 
     pub(super) fn reset_transcript_state_after_clear(&mut self) {
-        self.overlay = None;
         self.transcript_cells.clear();
+        self.reset_terminal_display_state();
+    }
+
+    fn reset_terminal_display_state(&mut self) {
+        self.overlay = None;
+        self.threads.turn_tips.dismiss();
+        self.chat_widget.warning_display_state.dismissed.clear();
+        self.chat_widget.warning_display_state.transcript = Arc::default();
+        self.chat_widget.warning_display_state.synced_cells = None;
         self.native_history = Default::default();
         self.cancel_pending_key_chord();
         self.transcript_view = Default::default();
-        self.last_rendered_history_tail = None;
-        self.last_thread_usage_status_cell = None;
-        self.pending_thread_usage_history_refresh = false;
+        *self.chat_widget.rendered_selection.borrow_mut() = Default::default();
         self.deferred_history_lines.clear();
         self.has_emitted_history_lines = false;
         self.transcript_reflow.clear();
@@ -452,40 +342,15 @@ fn windows_desktop_app_launch_script(url: &str) -> String {
 $ErrorActionPreference = 'Stop'
 $url = {url}
 
-$package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue
+$package = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.PublisherId -in @('2p2nqsd0c76g0', '3k8sg7r9htsxt') }} |
+    Select-Object -First 1
 if ($null -eq $package) {{
     Write-Error 'Desktop app package is not installed'
     exit 1
 }}
 
-$manifest = Get-AppxPackageManifest -Package $package.PackageFullName
-$application = $manifest.Package.Applications.Application |
-    Where-Object {{
-        @($_.Extensions.Extension) | Where-Object {{
-            $_.Category -eq 'windows.protocol' -and $_.Protocol.Name -eq 'codex'
-        }}
-    }} |
-    Select-Object -First 1
-if ($null -eq $application -or [string]::IsNullOrWhiteSpace($application.Executable)) {{
-    Write-Error 'Desktop app package does not declare a codex protocol executable'
-    exit 1
-}}
-
-# Launch the package-declared protocol executable rather than an internal Electron shim.
-# Windows can deny direct starts of internal executables under WindowsApps.
-$exe = Join-Path $package.InstallLocation $application.Executable
-$appDir = Split-Path -Parent $exe
-$app = Join-Path $appDir 'resources\app.asar'
-if (-not (Test-Path $exe)) {{
-    Write-Error "Desktop app executable not found at $exe"
-    exit 1
-}}
-if (-not (Test-Path $app)) {{
-    Write-Error "Desktop app bundle not found at $app"
-    exit 1
-}}
-
-Start-Process -FilePath $exe -WorkingDirectory $appDir -ArgumentList @('resources\app.asar', $url)
+Start-Process -FilePath $url
 "#
     )
 }

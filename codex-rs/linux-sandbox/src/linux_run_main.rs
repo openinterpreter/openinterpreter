@@ -8,28 +8,28 @@ use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::fd::FromRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::Ordering;
-use std::thread;
-use std::time::Duration;
 
 use crate::bwrap::BwrapNetworkMode;
 use crate::bwrap::BwrapOptions;
 use crate::bwrap::WSL_INTEROP_DIR;
 use crate::bwrap::WSLG_DISTRO_ROOT;
 use crate::bwrap::create_bwrap_command_args;
-use crate::landlock::apply_permission_profile_to_current_thread;
 use crate::launcher::exec_bwrap;
+use crate::launcher::initialize_bwrap_launcher;
 use crate::launcher::preferred_bwrap_supports_argv0;
+use crate::managed_tcp::Relay;
+use crate::proxy_routing::HostProxyBridge;
 use crate::proxy_routing::activate_proxy_routes_in_netns;
 use crate::proxy_routing::prepare_host_proxy_route_spec;
+use crate::proxy_routing::start_host_proxy_bridges;
+use crate::seccomp::ProxyRouting;
+use crate::seccomp::apply_sandbox_policies_to_current_thread;
 use codex_network_proxy::ManagedNetworkSandboxContext;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::PermissionProfile;
@@ -39,17 +39,15 @@ use codex_protocol::protocol::FileSystemSandboxEntry;
 use codex_protocol::protocol::FileSystemSandboxPolicy;
 use codex_protocol::protocol::FileSystemSpecialPath;
 use codex_protocol::protocol::NetworkSandboxPolicy;
-use codex_sandboxing::landlock::CODEX_LINUX_SANDBOX_ARG0;
+use codex_sandboxing::linux::CODEX_LINUX_SANDBOX_ARG0;
 
 static BWRAP_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 static PENDING_FORWARDED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 const FORWARDED_SIGNALS: &[libc::c_int] =
     &[libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM];
-const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const SYNTHETIC_MOUNT_MARKER_SYNTHETIC: &[u8] = b"synthetic\n";
 const SYNTHETIC_MOUNT_MARKER_EXISTING: &[u8] = b"existing\n";
-const PROTECTED_CREATE_MARKER: &[u8] = b"protected-create\n";
 
 #[derive(Debug)]
 struct SyntheticMountTargetRegistration {
@@ -58,37 +56,11 @@ struct SyntheticMountTargetRegistration {
     marker_dir: PathBuf,
 }
 
-#[derive(Debug)]
-struct ProtectedCreateTargetRegistration {
-    target: crate::bwrap::ProtectedCreateTarget,
-    marker_file: PathBuf,
-    marker_dir: PathBuf,
-}
-
-struct ProtectedCreateMonitor {
-    stop: Arc<AtomicBool>,
-    violation: Arc<AtomicBool>,
-    handle: thread::JoinHandle<()>,
-}
-
-struct ProtectedCreateWatcher {
-    fd: libc::c_int,
-    _watches: Vec<libc::c_int>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ProtectedCreateRemoval {
-    Directory,
-    Other,
-}
-
 #[derive(Debug, Parser)]
 /// CLI surface for the Linux sandbox helper.
 ///
-/// The type name remains `LandlockCommand` for compatibility with existing
-/// wiring, but bubblewrap is now the default filesystem sandbox and Landlock
-/// is the legacy fallback.
-pub struct LandlockCommand {
+/// Uses bubblewrap for filesystem isolation and seccomp for syscall filtering.
+pub struct LinuxSandboxCommand {
     /// It is possible that the cwd used in the context of the sandbox policy
     /// is different from the cwd of the process to spawn.
     #[arg(long = "sandbox-policy-cwd")]
@@ -103,6 +75,10 @@ pub struct LandlockCommand {
     #[arg(long = "command-cwd", hide = true)]
     pub command_cwd: Option<PathBuf>,
 
+    /// Device and inode of the cwd used to bind a relative TMPDIR.
+    #[arg(long, hide = true, requires = "command_cwd")]
+    pub expected_cwd_identity: Option<String>,
+
     /// Canonical runtime permissions for the command.
     #[arg(
         long = "permission-profile",
@@ -111,9 +87,7 @@ pub struct LandlockCommand {
     )]
     pub permission_profile: Option<PermissionProfile>,
 
-    /// Opt-in: use the legacy Landlock Linux sandbox fallback.
-    ///
-    /// When not set, the helper uses the default bubblewrap pipeline.
+    /// Request legacy Landlock mode. Bubblewrap is the default.
     #[arg(long = "use-legacy-landlock", hide = true, default_value_t = false)]
     pub use_legacy_landlock: bool,
 
@@ -137,6 +111,14 @@ pub struct LandlockCommand {
     #[arg(long = "proxy-route-spec", hide = true)]
     pub proxy_route_spec: Option<String>,
 
+    /// Transparently route outbound TCP through the managed SOCKS proxy.
+    #[arg(long)]
+    pub transparent_tcp: bool,
+
+    /// Private TUN and resolver handoff from the trusted outer helper.
+    #[arg(long, hide = true, value_delimiter = ',')]
+    transparent_tcp_fd: Vec<std::os::fd::RawFd>,
+
     /// Inherited fallback mounts that must be authenticated before sandboxed code runs.
     #[arg(long = "verify-fd-mount", hide = true)]
     pub verify_fd_mounts: Vec<String>,
@@ -146,6 +128,11 @@ pub struct LandlockCommand {
     /// environments that deny `--proc /proc`.
     #[arg(long = "no-proc", default_value_t = false)]
     pub no_proc: bool,
+
+    /// Reuse the caller's PID namespace and `/proc` together.
+    /// Only trusted executor startup may select this mode.
+    #[arg(long = "inherit-pid-namespace", hide = true)]
+    pub inherit_pid_namespace: bool,
 
     /// Full command args to run under the Linux sandbox helper.
     #[arg(trailing_var_arg = true)]
@@ -160,19 +147,51 @@ pub struct LandlockCommand {
 /// 2. Apply in-process restrictions (no_new_privs + seccomp).
 /// 3. `execvp` into the final command.
 pub fn run_main() -> ! {
-    let LandlockCommand {
+    let caller_pid = unsafe { libc::getppid() };
+    crate::tcp_net_setup::dispatch();
+    let LinuxSandboxCommand {
         sandbox_policy_cwd,
         command_cwd,
+        expected_cwd_identity,
         permission_profile,
         use_legacy_landlock,
         apply_seccomp_then_exec,
         managed_network,
         proxy_route_spec,
+        transparent_tcp,
+        transparent_tcp_fd,
         verify_fd_mounts,
         no_proc,
+        inherit_pid_namespace,
         command,
-    } = LandlockCommand::parse();
+    } = LinuxSandboxCommand::parse();
+    // Check the directory we actually entered, both on helper startup and
+    // after bubblewrap switches mounts. A rename can keep the inode but
+    // change where ".." leads, while a replacement can keep the same name.
+    if let Some(expected) = &expected_cwd_identity {
+        let actual =
+            fs::metadata(".").unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+        let path =
+            std::env::current_dir().unwrap_or_else(|err| exit_with_bwrap_build_error(err.into()));
+        if Some(path.as_path()) != command_cwd.as_deref()
+            || *expected != format!("{}:{}", actual.dev(), actual.ino())
+        {
+            eprintln!("working directory changed after resolving relative TMPDIR");
+            std::process::exit(1);
+        }
+    }
     let allow_network_for_proxy = managed_network.is_some();
+    let routing = if transparent_tcp {
+        ProxyRouting::TransparentTcp
+    } else {
+        ProxyRouting::Explicit
+    };
+    if transparent_tcp && (!allow_network_for_proxy || use_legacy_landlock || no_proc) {
+        panic!("transparent TCP requires managed networking, bubblewrap, and procfs");
+    }
+    if transparent_tcp_fd.is_empty() == (transparent_tcp && apply_seccomp_then_exec) {
+        panic!("invalid transparent TCP namespace handoff");
+    }
 
     if command.is_empty() {
         panic!("No command specified to execute.");
@@ -195,49 +214,50 @@ pub fn run_main() -> ! {
             panic!("failed to verify descriptor-backed bubblewrap mount: {err}");
         }
 
-        let mut capability_header = [LINUX_CAPABILITY_VERSION_3, 0];
-        let mut capability_sets = [[0_u32; 3]; 2];
-        // SAFETY: capability ABI version 3 uses a [version, pid] header and
-        // two [effective, permitted, inheritable] capability-set entries.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_capget,
-                capability_header.as_mut_ptr(),
-                capability_sets.as_mut_ptr(),
-            )
-        };
-        if result < 0 {
-            panic!(
-                "failed to verify Linux sandbox capabilities: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        if capability_sets
-            .into_iter()
-            .any(|[effective, permitted, _]| effective != 0 || permitted != 0)
-        {
+        let caps = rustix::thread::capabilities(None)
+            .unwrap_or_else(|err| panic!("failed to verify Linux sandbox capabilities: {err}"));
+        if !caps.effective.is_empty() || !caps.permitted.is_empty() {
             panic!("Linux sandbox retained effective or permitted capabilities");
         }
 
-        if allow_network_for_proxy {
+        let (socks_bridge, proxy_routing) = if let Some(context) = &managed_network {
             let spec = proxy_route_spec
                 .as_deref()
                 .unwrap_or_else(|| panic!("managed proxy mode requires --proxy-route-spec"));
-            if let Err(err) = activate_proxy_routes_in_netns(spec) {
-                panic!("error activating Linux proxy routing bridge: {err}");
-            }
-        }
-        let proxy_routing_active = allow_network_for_proxy;
-        if let Err(e) = apply_permission_profile_to_current_thread(
-            &permission_profile,
+            let socks_bridge = activate_proxy_routes_in_netns(spec, context)
+                .unwrap_or_else(|err| panic!("error activating Linux proxy routing bridge: {err}"));
+            // An older controller can require managed networking without supplying any grants.
+            // Keep that context so seccomp denies network access even under a full-access profile.
+            let use_proxy_seccomp = context.allow_local_binding
+                || !context.loopback_ports.is_empty()
+                || context.dangerously_allow_all_unix_sockets;
+            (socks_bridge, use_proxy_seccomp.then_some(routing))
+        } else {
+            (None, None)
+        };
+        if let Err(e) = apply_sandbox_policies_to_current_thread(
+            &file_system_sandbox_policy,
+            network_sandbox_policy,
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
             managed_network.as_ref(),
-            proxy_routing_active,
+            proxy_routing,
         ) {
             panic!("error applying Linux sandbox restrictions: {e:?}");
         }
 
+        // Keep the TUN and resolver descriptors in the reaper. Start networking
+        // threads only after the single-threaded workload fork.
+        let transport = transparent_tcp.then(|| {
+            Relay::prepare(transparent_tcp_fd, socks_bridge)
+                .unwrap_or_else(|err| panic!("failed to prepare transparent TCP: {err}"))
+        });
+        if transparent_tcp && inherit_pid_namespace {
+            // The relay's open descriptors must be private even when its PID is visible.
+            codex_process_hardening::disable_process_dumping()
+                .unwrap_or_else(|err| panic!("failed to protect transparent TCP processes: {err}"));
+        }
+        let supervisor_pid = unsafe { libc::getpid() };
         let signal_mask = ForwardedSignalMask::block();
         let command_pid = unsafe { libc::fork() };
         if command_pid < 0 {
@@ -246,40 +266,93 @@ pub fn run_main() -> ! {
         }
 
         if command_pid == 0 {
+            if transparent_tcp && inherit_pid_namespace {
+                kill_on_parent_death(supervisor_pid);
+            }
+            if let Some((relay, mut reader)) = transport {
+                drop(relay);
+                reader
+                    .read_exact(&mut [0])
+                    .unwrap_or_else(|err| panic!("transparent TCP relay failed to start: {err}"));
+            }
             reset_forwarded_signal_handlers_to_default();
             signal_mask.restore();
             exec_or_panic(command);
         }
 
+        if inherit_pid_namespace && let Some((relay, reader)) = transport {
+            drop(reader);
+            // Bubblewrap starts a new session. Give the workload its own group
+            // within it so relay failure can kill the group while we stay alive
+            // to reap the command. The child is still waiting for relay readiness.
+            if unsafe { libc::setpgid(command_pid, command_pid) } < 0 {
+                let err = std::io::Error::last_os_error();
+                panic!("failed to set transparent TCP workload process group: {err}");
+            }
+            let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
+            let relay_pid = unsafe { libc::fork() };
+            if relay_pid < 0 {
+                let err = std::io::Error::last_os_error();
+                panic!("failed to fork transparent TCP relay: {err}");
+            }
+            if relay_pid == 0 {
+                reset_forwarded_signal_handlers_to_default();
+                kill_on_parent_death(supervisor_pid);
+                signal_mask.restore();
+                relay
+                    .serve()
+                    .unwrap_or_else(|err| panic!("failed to start transparent TCP relay: {err}"));
+                loop {
+                    std::thread::park();
+                }
+            }
+            // The supervisor must release its copies of the TUN and readiness
+            // writer so early relay failure also closes the startup pipe.
+            drop(relay);
+            signal_mask.restore();
+            let (pid, status) = wait_for_child(/*pid*/ -1);
+            let exit_signal_mask = ForwardedSignalMask::block();
+            if pid == relay_pid {
+                eprintln!("transparent TCP relay exited before the command");
+                send_signal_to_bwrap_child(command_pid, libc::SIGKILL);
+                wait_for_child(command_pid);
+            } else {
+                debug_assert_eq!(pid, command_pid);
+                unsafe { libc::kill(relay_pid, libc::SIGKILL) };
+                wait_for_child(relay_pid);
+            }
+            signal_forwarders.restore();
+            exit_signal_mask.restore();
+            exit_with_wait_status(status);
+        }
+
         let signal_forwarders = install_bwrap_signal_forwarders(command_pid);
+        if let Some((relay, reader)) = transport {
+            drop(reader);
+            relay
+                .serve()
+                .unwrap_or_else(|err| panic!("failed to start transparent TCP relay: {err}"));
+        }
         signal_mask.restore();
         loop {
-            let mut status = 0;
-            let reaped_pid = unsafe { libc::waitpid(-1, &mut status, 0) };
+            let (reaped_pid, status) = wait_for_child(/*pid*/ -1);
             if reaped_pid == command_pid {
                 let exit_signal_mask = ForwardedSignalMask::block();
                 signal_forwarders.restore();
                 exit_signal_mask.restore();
                 exit_with_wait_status(status);
             }
-            if reaped_pid >= 0 {
-                continue;
-            }
-
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                panic!("failed to reap sandboxed child: {err}");
-            }
         }
     }
 
     if file_system_sandbox_policy.has_full_disk_write_access() && !allow_network_for_proxy {
-        if let Err(e) = apply_permission_profile_to_current_thread(
-            &permission_profile,
+        if let Err(e) = apply_sandbox_policies_to_current_thread(
+            &file_system_sandbox_policy,
+            network_sandbox_policy,
             &sandbox_policy_cwd,
             /*apply_landlock_fs*/ false,
             managed_network.as_ref(),
-            /*proxy_routing_active*/ false,
+            /*proxy_routing*/ None,
         ) {
             panic!("error applying Linux sandbox restrictions: {e:?}");
         }
@@ -290,16 +363,22 @@ pub fn run_main() -> ! {
         // Outer stage: bubblewrap first, then re-enter this binary in the
         // sandboxed environment to apply seccomp. This path never falls back
         // to legacy Landlock on failure.
-        let (proxy_route_spec, proxy_controls) = if allow_network_for_proxy {
-            let (proxy_route_spec, controls) = prepare_host_proxy_route_spec()
+        let (proxy_route_spec, proxy_bridges) = if let Some(context) = &managed_network {
+            let (proxy_route_spec, bridges) = prepare_host_proxy_route_spec(context, routing)
                 .unwrap_or_else(|err| panic!("failed to prepare host proxy routing bridge: {err}"));
-            (Some(proxy_route_spec), controls)
+            (Some(proxy_route_spec), bridges)
         } else {
             (None, Vec::new())
         };
         let options = BwrapOptions {
-            mount_proc: !no_proc,
-            network_mode: bwrap_network_mode(network_sandbox_policy, allow_network_for_proxy),
+            require_command_cwd: expected_cwd_identity.is_some(),
+            mount_proc: !no_proc && !inherit_pid_namespace,
+            inherit_pid_namespace,
+            network_mode: if transparent_tcp {
+                BwrapNetworkMode::PreparedProxy
+            } else {
+                bwrap_network_mode(network_sandbox_policy, allow_network_for_proxy)
+            },
             mask_wsl_interop: !file_system_sandbox_policy.has_full_disk_write_access()
                 && Path::new(WSL_INTEROP_DIR).is_dir(),
             mask_wslg_distro: (!file_system_sandbox_policy.has_full_disk_write_access()
@@ -322,7 +401,7 @@ pub fn run_main() -> ! {
             crate::wslg::ensure_supported_path(&executable)
                 .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
         }
-        let inner = build_inner_seccomp_command(InnerSeccompCommandArgs {
+        let mut inner = build_inner_seccomp_command(InnerSeccompCommandArgs {
             sandbox_policy_cwd: &sandbox_policy_cwd,
             command_cwd: command_cwd.as_deref(),
             permission_profile: &permission_profile,
@@ -330,23 +409,31 @@ pub fn run_main() -> ! {
             proxy_route_spec,
             command,
         });
+        if let Some(expected) = expected_cwd_identity {
+            inner.insert(1, format!("--expected-cwd-identity={expected}"));
+        }
+        if transparent_tcp && inherit_pid_namespace {
+            inner.insert(1, "--inherit-pid-namespace".to_string());
+        }
         run_bwrap_with_proc_fallback(
+            caller_pid,
             &sandbox_policy_cwd,
             command_cwd.as_deref(),
             &file_system_sandbox_policy,
             options,
             inner,
-            proxy_controls,
+            proxy_bridges,
         );
     }
 
-    // Legacy path: Landlock enforcement only, when bwrap sandboxing is not enabled.
-    if let Err(e) = apply_permission_profile_to_current_thread(
-        &permission_profile,
+    // Legacy pipeline: apply in-process restrictions without bubblewrap.
+    if let Err(e) = apply_sandbox_policies_to_current_thread(
+        &file_system_sandbox_policy,
+        network_sandbox_policy,
         &sandbox_policy_cwd,
         /*apply_landlock_fs*/ true,
         managed_network.as_ref(),
-        /*proxy_routing_active*/ false,
+        /*proxy_routing*/ None,
     ) {
         panic!("error applying legacy Linux sandbox restrictions: {e:?}");
     }
@@ -412,16 +499,38 @@ fn ensure_legacy_landlock_mode_supports_policy(
 }
 
 fn run_bwrap_with_proc_fallback(
+    caller_pid: libc::pid_t,
     sandbox_policy_cwd: &Path,
     command_cwd: Option<&Path>,
     file_system_sandbox_policy: &FileSystemSandboxPolicy,
     mut options: BwrapOptions,
     inner: Vec<String>,
-    proxy_controls: Vec<File>,
+    proxy_bridges: Vec<HostProxyBridge>,
 ) -> ! {
+    let transparent_tcp = options.network_mode == BwrapNetworkMode::PreparedProxy;
     let command_cwd = command_cwd.unwrap_or(sandbox_policy_cwd);
 
-    if options.mount_proc
+    // An inherited SIG_IGN would auto-reap bubblewrap before we can collect
+    // its exit status. The preflight also waits for its own bubblewrap child.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        panic!(
+            "failed to reset SIGCHLD: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    // Select before the preflight, whose synthetic policy omits writable roots.
+    initialize_bwrap_launcher(
+        file_system_sandbox_policy,
+        sandbox_policy_cwd,
+        transparent_tcp,
+    );
+
+    // Transparent TCP with PID isolation requires a fresh procfs. With PID
+    // inheritance it uses the policy's existing procfs view. Relay readiness
+    // verifies that socket identities are visible before the command starts.
+    if !transparent_tcp
+        && options.mount_proc
         && !preflight_proc_mount_support(options)
             .unwrap_or_else(|err| exit_with_bwrap_build_error(err))
     {
@@ -430,7 +539,7 @@ fn run_bwrap_with_proc_fallback(
         options.mount_proc = false;
     }
 
-    let mut bwrap_args = build_bwrap_argv(
+    let bwrap_args = build_bwrap_argv(
         inner,
         file_system_sandbox_policy,
         sandbox_policy_cwd,
@@ -438,9 +547,28 @@ fn run_bwrap_with_proc_fallback(
         options,
     )
     .unwrap_or_else(|err| exit_with_bwrap_build_error(err));
-    bwrap_args.preserved_files.extend(proxy_controls);
+    if matches!(
+        options.network_mode,
+        BwrapNetworkMode::ProxyOnly | BwrapNetworkMode::PreparedProxy
+    ) && bwrap_args.synthetic_mount_targets.is_empty()
+    {
+        // The caller can exit during the procfs probe, even when no ports were
+        // granted and there are no bridges to supervise.
+        kill_on_parent_death(caller_pid);
+    }
+    // Host bridge threads must stay in the host network namespace. Only the
+    // bubblewrap child enters the private namespace and receives its TUN and resolver.
+    let mut bwrap_args = start_bwrap_supervisors(bwrap_args, proxy_bridges);
+    if transparent_tcp {
+        crate::tcp_net_setup::mount_resolver(
+            &mut bwrap_args,
+            file_system_sandbox_policy,
+            sandbox_policy_cwd,
+        )
+        .unwrap_or_else(|err| panic!("failed to prepare transparent TCP namespace: {err}"));
+    }
     apply_inner_command_argv0(&mut bwrap_args.args);
-    run_or_exec_bwrap(bwrap_args);
+    exec_bwrap(bwrap_args.args, bwrap_args.preserved_files, transparent_tcp);
 }
 
 fn bwrap_network_mode(
@@ -477,7 +605,6 @@ fn build_bwrap_argv(
         args: argv,
         preserved_files: bwrap_args.preserved_files,
         synthetic_mount_targets: bwrap_args.synthetic_mount_targets,
-        protected_create_targets: bwrap_args.protected_create_targets,
     })
 }
 
@@ -549,6 +676,7 @@ fn build_preflight_bwrap_argv(options: BwrapOptions) -> CodexResult<crate::bwrap
         Path::new("/"),
         BwrapOptions {
             mount_proc: true,
+            require_command_cwd: false,
             // The alias check must see the same WSL masks as the main sandbox.
             ..options
         },
@@ -564,256 +692,84 @@ fn resolve_true_command() -> String {
     "true".to_string()
 }
 
-fn run_or_exec_bwrap(bwrap_args: crate::bwrap::BwrapArgs) -> ! {
-    if bwrap_args.synthetic_mount_targets.is_empty()
-        && bwrap_args.protected_create_targets.is_empty()
-    {
-        exec_bwrap(bwrap_args.args, bwrap_args.preserved_files);
+/// With both supervisors, the launcher runs `proxy supervisor -> mount cleanup supervisor -> bubblewrap`.
+/// Each optional supervisor waits for its child. Separate descriptor tables
+/// let mount cleanup proceed even when proxy connections exhaust theirs.
+/// Returns only in the process that will exec bubblewrap.
+fn start_bwrap_supervisors(
+    mut bwrap_args: crate::bwrap::BwrapArgs,
+    proxy_bridges: Vec<HostProxyBridge>,
+) -> crate::bwrap::BwrapArgs {
+    if bwrap_args.synthetic_mount_targets.is_empty() && proxy_bridges.is_empty() {
+        return bwrap_args;
     }
-    run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args);
+
+    let setup_signal_mask = ForwardedSignalMask::block();
+    // Register before either fork so markers name the PID the caller will reap.
+    let registrations = register_synthetic_mount_targets(&bwrap_args.synthetic_mount_targets);
+
+    if !proxy_bridges.is_empty() {
+        let child_pid = fork_supervised_child();
+        if child_pid > 0 {
+            drop(bwrap_args.preserved_files);
+            // Bridge threads inherit the blocked signals. The supervising thread
+            // receives cancellation and forwards it to the child.
+            start_host_proxy_bridges(proxy_bridges);
+            supervise_child(child_pid, &setup_signal_mask, || {});
+        }
+        bwrap_args.preserved_files.extend(
+            proxy_bridges
+                .into_iter()
+                .map(HostProxyBridge::into_sandbox_control),
+        );
+    }
+
+    if !registrations.is_empty() {
+        let child_pid = fork_supervised_child();
+        if child_pid > 0 {
+            drop(bwrap_args.preserved_files);
+            supervise_child(child_pid, &setup_signal_mask, || {
+                cleanup_synthetic_mount_targets(&registrations);
+            });
+        }
+    }
+    setup_signal_mask.restore();
+    bwrap_args
 }
 
-fn run_bwrap_in_child_with_synthetic_mount_cleanup(bwrap_args: crate::bwrap::BwrapArgs) -> ! {
-    let crate::bwrap::BwrapArgs {
-        args,
-        preserved_files,
-        synthetic_mount_targets,
-        protected_create_targets,
-    } = bwrap_args;
-    let setup_signal_mask = ForwardedSignalMask::block();
-    let synthetic_mount_registrations = register_synthetic_mount_targets(&synthetic_mount_targets);
-    let protected_create_registrations =
-        register_protected_create_targets(&protected_create_targets);
-    let exec_start_pipe = create_exec_start_pipe(!protected_create_targets.is_empty());
+fn fork_supervised_child() -> libc::pid_t {
     let parent_pid = unsafe { libc::getpid() };
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let err = std::io::Error::last_os_error();
         panic!("failed to fork for bubblewrap: {err}");
     }
-
     if pid == 0 {
         reset_forwarded_signal_handlers_to_default();
-        setup_signal_mask.restore();
         let setpgid_res = unsafe { libc::setpgid(0, 0) };
         if setpgid_res < 0 {
             let err = std::io::Error::last_os_error();
             panic!("failed to place bubblewrap child in its own process group: {err}");
         }
-        terminate_with_parent(parent_pid);
-        wait_for_parent_exec_start(exec_start_pipe[0], exec_start_pipe[1]);
-        exec_bwrap(args, preserved_files);
+        kill_on_parent_death(parent_pid);
     }
+    pid
+}
 
-    drop(preserved_files);
-    close_child_exec_start_read(exec_start_pipe[0]);
-    let protected_create_monitor = ProtectedCreateMonitor::start(&protected_create_targets);
+fn supervise_child(
+    pid: libc::pid_t,
+    setup_signal_mask: &ForwardedSignalMask,
+    cleanup: impl FnOnce(),
+) -> ! {
     let signal_forwarders = install_bwrap_signal_forwarders(pid);
-    release_child_exec_start(exec_start_pipe[1]);
     setup_signal_mask.restore();
-    let status = wait_for_bwrap_child(pid);
+    let (_, status) = wait_for_child(pid);
     let cleanup_signal_mask = ForwardedSignalMask::block();
     BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
-    let protected_create_monitor_violation = protected_create_monitor
-        .map(ProtectedCreateMonitor::stop)
-        .unwrap_or(false);
-    cleanup_synthetic_mount_targets(&synthetic_mount_registrations);
-    let protected_create_violation = protected_create_monitor_violation
-        || cleanup_protected_create_targets(&protected_create_registrations);
+    cleanup();
     signal_forwarders.restore();
     cleanup_signal_mask.restore();
-    exit_with_wait_status_or_policy_violation(status, protected_create_violation);
-}
-
-impl ProtectedCreateMonitor {
-    fn start(targets: &[crate::bwrap::ProtectedCreateTarget]) -> Option<Self> {
-        if targets.is_empty() {
-            return None;
-        }
-
-        let targets = targets.to_vec();
-        let stop = Arc::new(AtomicBool::new(false));
-        let violation = Arc::new(AtomicBool::new(false));
-        let monitor_stop = Arc::clone(&stop);
-        let monitor_violation = Arc::clone(&violation);
-        let handle = thread::spawn(move || {
-            let watcher = ProtectedCreateWatcher::new(&targets);
-            while !monitor_stop.load(Ordering::SeqCst) {
-                for target in &targets {
-                    if remove_protected_create_target_best_effort(target).is_some() {
-                        monitor_violation.store(true, Ordering::SeqCst);
-                    }
-                }
-                if let Some(watcher) = &watcher {
-                    watcher.wait_for_create_event(&monitor_stop);
-                } else {
-                    thread::sleep(Duration::from_millis(1));
-                }
-            }
-        });
-
-        Some(Self {
-            stop,
-            violation,
-            handle,
-        })
-    }
-
-    fn stop(self) -> bool {
-        self.stop.store(true, Ordering::SeqCst);
-        self.handle
-            .join()
-            .unwrap_or_else(|_| panic!("protected create monitor thread panicked"));
-        self.violation.load(Ordering::SeqCst)
-    }
-}
-
-impl ProtectedCreateWatcher {
-    fn new(targets: &[crate::bwrap::ProtectedCreateTarget]) -> Option<Self> {
-        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if fd < 0 {
-            return None;
-        }
-
-        let mut watched_parents = Vec::<PathBuf>::new();
-        let mut watches = Vec::new();
-        for target in targets {
-            let Some(parent) = target.path().parent() else {
-                continue;
-            };
-            if watched_parents.iter().any(|watched| watched == parent) {
-                continue;
-            }
-            watched_parents.push(parent.to_path_buf());
-            let Ok(parent_cstr) = CString::new(parent.as_os_str().as_bytes()) else {
-                continue;
-            };
-            let mask =
-                libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
-            let watch = unsafe { libc::inotify_add_watch(fd, parent_cstr.as_ptr(), mask) };
-            if watch >= 0 {
-                watches.push(watch);
-            }
-        }
-
-        if watches.is_empty() {
-            unsafe {
-                libc::close(fd);
-            }
-            return None;
-        }
-
-        Some(Self {
-            fd,
-            _watches: watches,
-        })
-    }
-
-    fn wait_for_create_event(&self, stop: &AtomicBool) {
-        let mut poll_fd = libc::pollfd {
-            fd: self.fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        while !stop.load(Ordering::SeqCst) {
-            let res = unsafe { libc::poll(&mut poll_fd, 1, 10) };
-            if res > 0 {
-                self.drain_events();
-                return;
-            }
-            if res == 0 {
-                return;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-    }
-
-    fn drain_events(&self) {
-        let mut buf = [0_u8; 4096];
-        loop {
-            let read = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if read > 0 {
-                continue;
-            }
-            if read == 0 {
-                return;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
-    }
-}
-
-impl Drop for ProtectedCreateWatcher {
-    fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
-
-fn create_exec_start_pipe(enabled: bool) -> [libc::c_int; 2] {
-    if !enabled {
-        return [-1, -1];
-    }
-    let mut pipe = [-1, -1];
-    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-        let err = std::io::Error::last_os_error();
-        panic!("failed to create bubblewrap exec start pipe: {err}");
-    }
-    pipe
-}
-
-fn wait_for_parent_exec_start(read_fd: libc::c_int, write_fd: libc::c_int) {
-    if write_fd >= 0 {
-        unsafe {
-            libc::close(write_fd);
-        }
-    }
-    if read_fd < 0 {
-        return;
-    }
-
-    let mut byte = [0_u8; 1];
-    loop {
-        let read = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), byte.len()) };
-        if read >= 0 {
-            break;
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            break;
-        }
-    }
-    unsafe {
-        libc::close(read_fd);
-    }
-}
-
-fn close_child_exec_start_read(read_fd: libc::c_int) {
-    if read_fd >= 0 {
-        unsafe {
-            libc::close(read_fd);
-        }
-    }
-}
-
-fn release_child_exec_start(write_fd: libc::c_int) {
-    if write_fd < 0 {
-        return;
-    }
-    let byte = [0_u8; 1];
-    unsafe {
-        libc::write(write_fd, byte.as_ptr().cast(), byte.len());
-        libc::close(write_fd);
-    }
+    exit_with_wait_status(status);
 }
 
 struct ForwardedSignalMask {
@@ -855,15 +811,17 @@ impl ForwardedSignalMask {
     }
 }
 
-fn terminate_with_parent(parent_pid: libc::pid_t) {
-    let res = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) };
+fn kill_on_parent_death(parent_pid: libc::pid_t) {
+    // Match bubblewrap's --die-with-parent even while the child has TERM blocked
+    // for mount registration or cleanup.
+    let res = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     if res < 0 {
         let err = std::io::Error::last_os_error();
-        panic!("failed to set bubblewrap child parent-death signal: {err}");
+        panic!("failed to set sandbox parent-death signal: {err}");
     }
     if unsafe { libc::getppid() } != parent_pid {
         unsafe {
-            libc::raise(libc::SIGTERM);
+            libc::raise(libc::SIGKILL);
         }
     }
 }
@@ -936,24 +894,27 @@ fn reset_forwarded_signal_handlers_to_default() {
     }
 }
 
-fn wait_for_bwrap_child(pid: libc::pid_t) -> libc::c_int {
+fn wait_for_child(pid: libc::pid_t) -> (libc::pid_t, libc::c_int) {
     loop {
         let mut status: libc::c_int = 0;
         let wait_res = unsafe { libc::waitpid(pid, &mut status as *mut libc::c_int, 0) };
         if wait_res >= 0 {
-            return status;
+            return (wait_res, status);
         }
         let err = std::io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::EINTR) {
             continue;
         }
-        panic!("waitpid failed for bubblewrap child: {err}");
+        panic!("waitpid failed for child {pid}: {err}");
     }
 }
 
 fn register_synthetic_mount_targets(
     targets: &[crate::bwrap::SyntheticMountTarget],
 ) -> Vec<SyntheticMountTargetRegistration> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
     with_synthetic_mount_registry_lock(|| {
         targets
             .iter()
@@ -992,37 +953,6 @@ fn register_synthetic_mount_targets(
                 );
                 SyntheticMountTargetRegistration {
                     target,
-                    marker_file,
-                    marker_dir,
-                }
-            })
-            .collect()
-    })
-}
-
-fn register_protected_create_targets(
-    targets: &[crate::bwrap::ProtectedCreateTarget],
-) -> Vec<ProtectedCreateTargetRegistration> {
-    with_synthetic_mount_registry_lock(|| {
-        targets
-            .iter()
-            .map(|target| {
-                let marker_dir = synthetic_mount_marker_dir(target.path());
-                fs::create_dir_all(&marker_dir).unwrap_or_else(|err| {
-                    panic!(
-                        "failed to create protected create marker directory {}: {err}",
-                        marker_dir.display()
-                    )
-                });
-                let marker_file = marker_dir.join(std::process::id().to_string());
-                fs::write(&marker_file, PROTECTED_CREATE_MARKER).unwrap_or_else(|err| {
-                    panic!(
-                        "failed to register protected create target {}: {err}",
-                        target.path().display()
-                    )
-                });
-                ProtectedCreateTargetRegistration {
-                    target: target.clone(),
                     marker_file,
                     marker_dir,
                 }
@@ -1131,129 +1061,6 @@ fn cleanup_synthetic_mount_targets(targets: &[SyntheticMountTargetRegistration])
             }
         }
     });
-}
-
-fn cleanup_protected_create_targets(targets: &[ProtectedCreateTargetRegistration]) -> bool {
-    with_synthetic_mount_registry_lock(|| {
-        for target in targets.iter().rev() {
-            match fs::remove_file(&target.marker_file) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => panic!(
-                    "failed to unregister protected create target {}: {err}",
-                    target.target.path().display()
-                ),
-            }
-        }
-
-        let mut violation = false;
-        for target in targets.iter().rev() {
-            violation |= remove_protected_create_target(&target.target);
-            match fs::remove_dir(&target.marker_dir) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
-                Err(err) => panic!(
-                    "failed to remove protected create marker directory {}: {err}",
-                    target.marker_dir.display()
-                ),
-            }
-        }
-        violation
-    })
-}
-
-fn remove_protected_create_target(target: &crate::bwrap::ProtectedCreateTarget) -> bool {
-    for attempt in 0..100 {
-        match try_remove_protected_create_target(target) {
-            Ok(removal) => return removal.is_some(),
-            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 99 => {
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(err) => {
-                panic!(
-                    "failed to remove protected create target {}: {err}",
-                    target.path().display()
-                );
-            }
-        }
-    }
-    unreachable!("protected create removal retry loop should return or panic")
-}
-
-fn remove_protected_create_target_best_effort(
-    target: &crate::bwrap::ProtectedCreateTarget,
-) -> Option<ProtectedCreateRemoval> {
-    for _ in 0..100 {
-        match try_remove_protected_create_target(target) {
-            Ok(removal) => return removal,
-            Err(err) if err.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
-                thread::sleep(Duration::from_millis(1));
-            }
-            Err(_) => return Some(ProtectedCreateRemoval::Other),
-        }
-    }
-    Some(ProtectedCreateRemoval::Other)
-}
-
-fn try_remove_protected_create_target(
-    target: &crate::bwrap::ProtectedCreateTarget,
-) -> std::io::Result<Option<ProtectedCreateRemoval>> {
-    let path = target.path();
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-
-    let removal = if metadata.is_dir() {
-        ProtectedCreateRemoval::Directory
-    } else {
-        ProtectedCreateRemoval::Other
-    };
-    let result = if removal == ProtectedCreateRemoval::Directory {
-        match fs::remove_dir_all(path) {
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                make_directory_tree_writable(path)?;
-                fs::remove_dir_all(path)
-            }
-            result => result,
-        }
-    } else {
-        fs::remove_file(path)
-    };
-    match result {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    }
-    eprintln!(
-        "sandbox blocked creation of protected workspace metadata path {}",
-        path.display()
-    );
-    Ok(Some(removal))
-}
-
-fn make_directory_tree_writable(path: &Path) -> std::io::Result<()> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-
-    let directory = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?;
-    let directory_path = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-    fs::set_permissions(&directory_path, fs::Permissions::from_mode(0o700))?;
-    for entry in fs::read_dir(directory_path)? {
-        make_directory_tree_writable(&entry?.path())?;
-    }
-    Ok(())
 }
 
 fn remove_synthetic_mount_target(target: &crate::bwrap::SyntheticMountTarget) {
@@ -1396,17 +1203,6 @@ fn exit_with_wait_status(status: libc::c_int) -> ! {
     std::process::exit(1);
 }
 
-fn exit_with_wait_status_or_policy_violation(
-    status: libc::c_int,
-    protected_create_violation: bool,
-) -> ! {
-    if protected_create_violation && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-        std::process::exit(1);
-    }
-
-    exit_with_wait_status(status);
-}
-
 /// Run a short-lived bubblewrap preflight in a child process and capture stderr.
 ///
 /// Strategy:
@@ -1424,12 +1220,9 @@ fn run_bwrap_in_child_capture_stderr(bwrap_args: crate::bwrap::BwrapArgs) -> Str
         args,
         preserved_files,
         synthetic_mount_targets,
-        protected_create_targets,
     } = bwrap_args;
     let setup_signal_mask = ForwardedSignalMask::block();
     let synthetic_mount_registrations = register_synthetic_mount_targets(&synthetic_mount_targets);
-    let protected_create_registrations =
-        register_protected_create_targets(&protected_create_targets);
 
     let mut pipe_fds = [0; 2];
     let pipe_res = unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) };
@@ -1459,7 +1252,7 @@ fn run_bwrap_in_child_capture_stderr(bwrap_args: crate::bwrap::BwrapArgs) -> Str
             close_fd_or_panic(write_fd, "close write end in bubblewrap child");
         }
 
-        exec_bwrap(args, preserved_files);
+        exec_bwrap(args, preserved_files, /*transparent_tcp*/ false);
     }
 
     let signal_forwarders = install_bwrap_signal_forwarders(pid);
@@ -1475,11 +1268,10 @@ fn run_bwrap_in_child_capture_stderr(bwrap_args: crate::bwrap::BwrapArgs) -> Str
         panic!("failed to read bubblewrap stderr: {err}");
     }
 
-    let status = wait_for_bwrap_child(pid);
+    let (_, status) = wait_for_child(pid);
     let cleanup_signal_mask = ForwardedSignalMask::block();
     BWRAP_CHILD_PID.store(0, Ordering::SeqCst);
     cleanup_synthetic_mount_targets(&synthetic_mount_registrations);
-    cleanup_protected_create_targets(&protected_create_registrations);
     signal_forwarders.restore();
     cleanup_signal_mask.restore();
     if libc::WIFSIGNALED(status) {
@@ -1503,11 +1295,19 @@ fn close_fd_or_panic(fd: libc::c_int, context: &str) {
 }
 
 fn is_proc_mount_failure(stderr: &str) -> bool {
-    stderr.contains("Can't mount proc")
-        && stderr.contains("/newroot/proc")
-        && (stderr.contains("Invalid argument")
-            || stderr.contains("Operation not permitted")
-            || stderr.contains("Permission denied"))
+    stderr.lines().any(|line| {
+        let Some((_, diagnostic)) = line.split_once("Can't mount proc on ") else {
+            return false;
+        };
+        // Bubblewrap 0.12 reports the destination inside the sandbox.
+        matches!(
+            diagnostic.split_once(": "),
+            Some((
+                "/newroot/proc" | "/proc",
+                "Invalid argument" | "Operation not permitted" | "Permission denied"
+            ))
+        )
+    })
 }
 
 struct InnerSeccompCommandArgs<'a> {

@@ -5,6 +5,51 @@ use crate::bottom_pane::goal_status_indicator_line;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn daybreak_status_surfaces_follow_the_model_and_thread_preference() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.local_settings.tui.terminal_title = Some(vec!["daybreak".into()]);
+    let status = |chat: &mut ChatWidget| {
+        format!(
+            "{} | {}",
+            chat.status_line_value_for_item(StatusLineItem::Daybreak)
+                .unwrap(),
+            chat.last_terminal_title.as_deref().unwrap()
+        )
+    };
+    let mut values = Vec::new();
+    for enabled in [false, true] {
+        chat.daybreak_enabled = enabled;
+        chat.refresh_terminal_title();
+        values.push(status(&mut chat));
+    }
+    chat.set_side_conversation_active(/*active*/ true);
+    chat.refresh_terminal_title();
+    values.push(status(&mut chat));
+    chat.set_side_conversation_active(/*active*/ false);
+    chat.set_daybreak_enabled(/*enabled*/ false);
+    chat.has_chatgpt_account = true;
+    chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
+    let mut required = crate::test_support::TEST_MODEL_PRESETS[0].clone();
+    required.model = "daybreak-only".into();
+    required.available_access_programs = Some(codex_protocol::openai_models::ModelAccessPrograms {
+        daybreak_availability: Default::default(),
+        cyber: vec![codex_protocol::turn_input::CyberAccessProgram::DaybreakBlue],
+    });
+    set_test_model_catalog(&mut chat, vec![required]);
+    for model in ["daybreak-only", "unlisted-model"] {
+        chat.set_model(model);
+        values.push(status(&mut chat));
+    }
+    insta::assert_snapshot!(values.join("\n"), @r"
+    Daybreak off | Daybreak off
+    Daybreak on | Daybreak on
+    Daybreak off | Daybreak off
+    Daybreak on | Daybreak on
+    Daybreak off | Daybreak off
+    ");
+}
+
+#[tokio::test]
 async fn goal_clock_refresh_redraws_only_when_elapsed_label_changes() {
     let (frame_requester, mut draw_rx) = FrameRequester::test_channel();
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual_with_auth(
@@ -253,19 +298,23 @@ async fn terminal_title_activity_indicators_do_not_animate_when_animations_are_d
 }
 
 #[tokio::test]
-async fn thread_title_progress_renders_names_and_fallbacks_on_both_surfaces() {
+async fn thread_identity_renders_names_and_fallbacks_on_both_surfaces() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::from_string("550e8400-e29b-41d4-a716-446655440000").unwrap());
     chat.local_settings.tui.animations = false;
     let mut rendered = Vec::new();
-    for (name, pending) in [
-        (None, false),
-        (None, true),
-        (Some("Fix login timeout"), true),
-        (Some("Fix login timeout"), false),
+    for (mode, name) in [
+        (crate::ThreadParamsMode::Embedded, None),
+        (crate::ThreadParamsMode::Embedded, Some("Fix login timeout")),
+        (crate::ThreadParamsMode::Cloud, None),
+        (crate::ThreadParamsMode::Cloud, Some("Fix login timeout")),
+        (
+            crate::ThreadParamsMode::Cloud,
+            Some("A long thread name that must leave room for the cloud icon"),
+        ),
     ] {
+        chat.thread_params_mode = mode;
         chat.thread_name = name.map(str::to_owned);
-        chat.set_thread_title_generation_pending(pending);
         chat.refresh_status_surfaces();
         let status = [
             StatusLineItem::ThreadName,
@@ -289,14 +338,11 @@ async fn thread_title_progress_renders_names_and_fallbacks_on_both_surfaces() {
         .collect::<Vec<_>>()
         .join(" | ");
         rendered.push(format!(
-            "name={name:?}, pending={pending}\nstatus: {status}\ntitle: {title}\ndefault title: {}",
+            "{mode:?} name={name:?}\nstatus: {status}\ntitle: {title}\ndefault title: {}",
             chat.last_terminal_title.as_deref().unwrap()
         ));
     }
-    insta::assert_snapshot!(
-        "thread_title_generation_status_surfaces",
-        rendered.join("\n\n")
-    );
+    insta::assert_snapshot!("thread_identity_status_surfaces", rendered.join("\n\n"));
     chat.thread_name = Some("  ".to_string());
     assert_eq!(
         chat.status_line_value_for_item(StatusLineItem::ThreadName),
@@ -306,70 +352,4 @@ async fn thread_title_progress_renders_names_and_fallbacks_on_both_surfaces() {
         chat.terminal_title_value_for_item(TerminalTitleItem::ThreadName, Instant::now()),
         None
     );
-}
-
-#[tokio::test]
-async fn thread_title_progress_animates_when_main_turn_is_idle() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    let (frame_requester, mut draw_rx) = FrameRequester::test_channel();
-    chat.frame_requester = frame_requester;
-    chat.local_settings.tui.terminal_title = Some(Vec::new());
-    chat.local_settings.tui.status_line = Some(vec!["thread-name".to_string()]);
-    chat.bottom_pane.set_task_running(/*running*/ false);
-    chat.set_thread_title_generation_pending(/*pending*/ true);
-    assert!(chat.terminal_title_next_refresh.is_some());
-    while draw_rx.try_recv().is_ok() {}
-
-    let now = Instant::now();
-    chat.terminal_title_animation_origin = now;
-    assert_eq!(
-        chat.terminal_title_value_for_item(TerminalTitleItem::ThreadName, now),
-        Some("⠋".to_string())
-    );
-    assert_eq!(
-        chat.terminal_title_value_for_item(
-            TerminalTitleItem::ThreadName,
-            now + Duration::from_millis(/*millis*/ 100)
-        ),
-        Some("⠙".to_string())
-    );
-    chat.refresh_thread_title_progress_for_time_tick();
-    assert!(draw_rx.try_recv().is_ok());
-
-    chat.local_settings.tui.status_line = Some(Vec::new());
-    chat.local_settings.tui.terminal_title = Some(vec!["thread-name".to_string()]);
-    chat.refresh_status_surfaces();
-    assert!(chat.terminal_title_next_refresh.is_some());
-    while draw_rx.try_recv().is_ok() {}
-    chat.refresh_thread_title_progress_for_time_tick();
-    assert!(draw_rx.try_recv().is_err());
-
-    chat.local_settings.tui.animations = false;
-    chat.refresh_status_surfaces();
-    assert!(chat.terminal_title_next_refresh.is_none());
-    assert_eq!(chat.last_terminal_title, Some("⠋".to_string()));
-    chat.local_settings.tui.animations = true;
-    chat.set_thread_title_generation_pending(/*pending*/ false);
-    assert_eq!(chat.last_terminal_title, None);
-    assert!(chat.terminal_title_next_refresh.is_none());
-}
-
-#[tokio::test]
-async fn thread_title_progress_preserves_suffix_after_truncation_and_in_default_footer() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.tui.animations = false;
-    chat.set_thread_title_generation_pending(/*pending*/ true);
-    chat.show_welcome_banner = false;
-    assert_chatwidget_snapshot!(
-        "default_footer_generating_thread_title",
-        normalize_snapshot_paths(render_bottom_popup(&chat, /*width*/ 100))
-    );
-    chat.thread_name = Some("Long title ".repeat(/*n*/ 12));
-    for item in [TerminalTitleItem::ThreadName, TerminalTitleItem::Thread] {
-        let title = chat
-            .terminal_title_value_for_item(item, Instant::now())
-            .unwrap();
-        assert!(title.ends_with("... ⠋"), "{title}");
-        assert_eq!(title.chars().count(), 50);
-    }
 }

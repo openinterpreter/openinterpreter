@@ -1,5 +1,5 @@
 ---
-source: tui/src/chatwidget/tests/approval_requests.rs
+source: tui/src/chatwidget/tests.rs
 expression: lines_to_single_string(&decision)
 ---
-✔ You approved the agent to run echo hello world this time
+✔ You approved codex to run echo hello world this time

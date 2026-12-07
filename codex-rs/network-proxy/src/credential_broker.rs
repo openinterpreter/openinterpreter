@@ -2,7 +2,6 @@ mod configured;
 mod destination;
 mod environment;
 mod matching;
-mod provider_config;
 mod providers;
 mod registry;
 mod replacement;
@@ -26,6 +25,8 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use url::Url;
 
+pub use codex_network_policy_types::CredentialAuthMethod;
+pub use codex_network_policy_types::CredentialProviderConfig;
 pub use environment::CredentialBrokerContext;
 pub use environment::CredentialBrokerEnvironment;
 pub use environment::brokered_credential_binding_env_keys;
@@ -37,13 +38,96 @@ pub use environment::credential_broker_provider_context_env_keys;
 pub use environment::credential_broker_provider_sources_allowed;
 pub use environment::is_credential_broker_provider_env_key;
 pub(crate) use environment::marked_credential_dummy_env_keys;
-pub use provider_config::CredentialAuthMethod;
-pub use provider_config::CredentialProviderConfig;
+
+/// Validate a complete provider definition using the broker's compilation rules.
+pub fn validate_credential_provider(
+    id: &str,
+    config: &CredentialProviderConfig,
+) -> anyhow::Result<()> {
+    configured::ConfiguredCredentialProvider::compile(id, config)?;
+    Ok(())
+}
 
 pub const CREDENTIAL_BROKER_ACTIVE_ENV_KEY: &str = "CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE";
 pub(crate) const BROKERED_CREDENTIALS_ENV_KEY: &str = "CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS";
 const MIN_EMBEDDED_CREDENTIAL_LENGTH: usize = 16;
 const BROKERED_CREDENTIAL_ALIAS_MARKER_PREFIX: &str = "@alias:";
+
+/// How to handle recognized credentials left raw in a prepared command environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialMaskingFailureMode {
+    /// Warn and keep the unmasked values.
+    Warn,
+    /// Remove variables containing unmasked values, including copied aliases.
+    Deny,
+    /// Reject the command environment.
+    Error,
+}
+
+/// How the proxy handles brokered credentials while an executor shell starts.
+#[derive(Clone, Copy)]
+pub enum ShellStartupCredentials {
+    ProtectedSnapshot,
+    MaskedCommand,
+    UnmaskedCommand,
+}
+
+impl ShellStartupCredentials {
+    /// Only this exact login invocation can be replayed from a protected snapshot.
+    pub fn supports_snapshot(
+        argv: &[String],
+        arg0: Option<&str>,
+        shell_name: &str,
+        shell_path: &str,
+    ) -> bool {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+            && arg0.is_none()
+            && shell_name == "zsh"
+            && matches!(argv, [program, flag, _] if program == shell_path && flag == "-lc"
+                && std::path::Path::new(program).file_name().is_some_and(|name| name == "zsh"))
+    }
+
+    /// Classify the original shell environment before proxy preparation rewrites it.
+    pub fn for_command(
+        argv: &[String],
+        arg0: Option<&str>,
+        snapshot_shell: Option<(&str, &str)>,
+        env: &HashMap<String, String>,
+    ) -> Self {
+        if let Some((name, path)) = snapshot_shell {
+            if Self::supports_snapshot(argv, arg0, name, path) {
+                return Self::ProtectedSnapshot;
+            }
+        } else if cfg!(any(target_os = "linux", target_os = "macos"))
+            && arg0.is_none()
+            && matches!(argv, [program, flag, _] if std::path::Path::new(program).file_name().is_some_and(|name| name == "bash") && flag == "-c")
+            && !["BASH_ENV", "ENV", "SSH_CLIENT", "SSH2_CLIENT"]
+                .iter()
+                .any(|key| env.contains_key(*key))
+        {
+            return Self::MaskedCommand;
+        }
+        Self::UnmaskedCommand
+    }
+
+    /// Apply the startup decision to this child only. Earlier commands retain their bindings.
+    pub fn apply(
+        self,
+        proxy: &crate::NetworkProxy,
+        env: &mut HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::MaskedCommand => {
+                proxy.handle_unmasked_credentials(env, CredentialMaskingFailureMode::Warn)
+            }
+            // Both start with real credentials. Protected snapshots mask the captured state afterward.
+            Self::ProtectedSnapshot | Self::UnmaskedCommand => {
+                proxy.restore_and_disable_brokered_credentials(env, &mut []);
+                Ok(())
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct CredentialBroker {
@@ -247,14 +331,14 @@ pub(super) fn env_value<'a>(env: &'a HashMap<String, String>, key: &str) -> Opti
     env_entry(env, key).map(|(_, value)| value)
 }
 
-fn set_env_value(env: &mut HashMap<String, String>, key: &str, value: String) {
+pub(super) fn set_env_value(env: &mut HashMap<String, String>, key: &str, value: String) {
     if cfg!(windows) {
         env.retain(|candidate, _| !env_key_matches(candidate, key));
     }
     env.insert(key.to_string(), value);
 }
 
-fn remove_env_value(env: &mut HashMap<String, String>, key: &str) {
+pub(super) fn remove_env_value(env: &mut HashMap<String, String>, key: &str) {
     if cfg!(windows) {
         env.retain(|candidate, _| !env_key_matches(candidate, key));
     } else {
@@ -1120,6 +1204,59 @@ impl CredentialBroker {
         matching::virtualize_text(&state, text, env)
     }
 
+    pub(crate) fn handle_unmasked_credentials(
+        &self,
+        env: &mut HashMap<String, String>,
+        mode: CredentialMaskingFailureMode,
+    ) -> anyhow::Result<()> {
+        let state = self.read_state();
+        anyhow::ensure!(
+            state.enabled,
+            "credential masking requires an enabled credential broker"
+        );
+        let mut unmasked_keys = Vec::new();
+        for (key, value) in env.iter() {
+            let value = value.trim();
+            let known = matching::known_credential_matches(&state, value, env);
+            let contains_real_credential = known
+                .iter()
+                .any(|matched| matched.value == matched.real_value);
+            let remainder = matching::mask_known_credentials(value, &known);
+            let mut masked = remainder.clone();
+            if contains_real_credential
+                || !matching::virtualize_text(&state, &mut masked, env)
+                || masked != remainder
+            {
+                unmasked_keys.push(key.clone());
+            }
+        }
+        drop(state);
+        if unmasked_keys.is_empty() {
+            return Ok(());
+        }
+        match mode {
+            CredentialMaskingFailureMode::Warn => {
+                tracing::warn!(
+                    "Credential masking could not protect some environment credentials; continuing with those values unmasked."
+                );
+            }
+            CredentialMaskingFailureMode::Deny => {
+                for key in unmasked_keys {
+                    env.remove(&key);
+                }
+                tracing::warn!(
+                    "Credential masking could not protect some environment credentials; removed those variables before execution."
+                );
+            }
+            CredentialMaskingFailureMode::Error => {
+                anyhow::bail!(
+                    "credential masking left an unmasked credential in the command environment"
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn restore_text(&self, text: &mut String) -> bool {
         let state = self.read_state();
         if !state.enabled {
@@ -1280,11 +1417,29 @@ impl CredentialBroker {
         headers: &mut HeaderMap,
         environment_id: Option<&str>,
     ) {
+        let state = self.read_state();
+        if !state.enabled {
+            return;
+        }
+
+        let credentials =
+            select_credentials(headers, destination, &state.credentials, environment_id);
+        for (credential, header_name, header_value) in credentials {
+            credential
+                .provider
+                .insert_request_header(headers, header_name, header_value);
+        }
+    }
+
+    pub(crate) fn request_matches_hooked_host_alias(
+        &self,
+        destination: &str,
+        headers: &HeaderMap,
+        hooked_hosts: &[String],
+        environment_id: Option<&str>,
+    ) -> bool {
         let request = if destination.contains("://") {
-            let Ok(request) = Url::parse(destination) else {
-                return;
-            };
-            Some(request)
+            Url::parse(destination).ok()
         } else {
             None
         };
@@ -1296,38 +1451,50 @@ impl CredentialBroker {
         );
         let state = self.read_state();
         if !state.enabled {
-            return;
+            return false;
         }
 
-        let credentials = select_credentials(
-            headers,
-            &normalized_host,
-            request.as_ref(),
-            &state.credentials,
-            environment_id,
-        );
-        if credentials.iter().any(|(credential, _, _)| {
-            matches!(
-                &credential.provider,
-                BrokeredCredentialProvider::Configured(_)
-            )
-        }) && let Some(request) = request.as_ref()
-        {
-            let Ok(raw_request) = destination.parse::<rama_http::Uri>() else {
-                return;
-            };
-            let raw_path = raw_request.path();
-            if raw_path != request.path()
-                || !crate::authorization_path::is_safe_for_authorization(raw_path)
-            {
-                return;
-            }
+        let selected_headers =
+            select_credentials(headers, destination, &state.credentials, environment_id)
+                .into_iter()
+                .map(|(_, name, _)| name)
+                .collect::<Vec<_>>();
+        if selected_headers.is_empty() {
+            return false;
         }
-        for (credential, header_name, header_value) in credentials {
-            credential
-                .provider
-                .insert_request_header(headers, header_name, header_value);
-        }
+        let matching_credentials = state
+            .credentials
+            .iter()
+            .filter(|credential| {
+                credential.belongs_to_environment(environment_id)
+                    && credential
+                        .host_bindings()
+                        .any(|binding| binding.matches_request(&normalized_host, request.as_ref()))
+            })
+            .collect::<Vec<_>>();
+
+        // Ambiguity removes the whole header, so every translation for a surviving header
+        // contributed through equivalent deduplication or Basic-field merging.
+        matching_credentials.iter().any(|credential| {
+            hooked_hosts.iter().any(|hooked_host| {
+                hooked_host != &normalized_host
+                    && credential
+                        .host_bindings()
+                        .any(|binding| binding.matches_hostname(hooked_host))
+            }) && matching_credentials.iter().any(|candidate| {
+                candidate.provider.same_provider(&credential.provider)
+                    && candidate.real_value == credential.real_value
+                    && credential
+                        .provider
+                        .translate_request_headers(
+                            headers,
+                            &candidate.dummy_value,
+                            &credential.real_value,
+                        )
+                        .iter()
+                        .any(|(name, _)| selected_headers.contains(name))
+            })
+        })
     }
 
     fn read_state(&self) -> std::sync::RwLockReadGuard<'_, CredentialBrokerState> {
@@ -1548,6 +1715,44 @@ impl CredentialBrokerState {
             return None;
         }
 
+        let mut alias_identities = Vec::new();
+        if matches!(&provider, BrokeredCredentialProvider::Builtin(_))
+            && !self.configured_providers.is_empty()
+        {
+            let context_keys = self.environment(existing_env).provider_context_keys;
+            for (key, value) in existing_env {
+                if key.eq_ignore_ascii_case("PATH")
+                    || key.to_ascii_uppercase().ends_with("_PATH")
+                    || crate::is_managed_proxy_env_var(key, value)
+                    || context_keys
+                        .iter()
+                        .any(|context| env_key_matches(key, context))
+                {
+                    continue;
+                }
+                let known = matching::known_credential_matches(self, value, existing_env);
+                let uncovered = matching::mask_known_credentials(value, &known);
+                for configured in &self.configured_providers {
+                    for matched in configured.find_discoverable_credentials(&uncovered) {
+                        let value = &uncovered[matched.range.clone()];
+                        if value.contains('\0')
+                            || matching::is_operational_path_match(
+                                &uncovered,
+                                matched.range.start,
+                                matched.range.end,
+                            )
+                        {
+                            continue;
+                        }
+                        alias_identities.push((
+                            BrokeredCredentialProvider::Configured(Arc::clone(configured)),
+                            value.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
         let Some(dummy_value) = (0..64).find_map(|_| {
             let candidate = provider.dummy_value(real_value)?;
             (candidate != real_value
@@ -1562,10 +1767,51 @@ impl CredentialBrokerState {
                         || credential.real_value == candidate
                         || credential.contains_embedded_value(&candidate, &credential.dummy_value)
                         || credential.contains_embedded_value(&candidate, &credential.real_value)
+                        || is_builtin_shaped_credential(real_value)
+                            && credential.dummy_value.contains(&candidate)
+                        || provider.contains_embedded_value(&credential.dummy_value, &candidate)
                 })
-                && !credential_provider_definitions(self).any(|other| {
-                    !other.same_provider(&provider)
-                        && other.recognizes_strictly_embedded_dummy_collision_in(&candidate)
+                && match &provider {
+                    BrokeredCredentialProvider::Builtin(_) => {
+                        // Check observed identities even when their sources have not registered.
+                        !credential_provider_definitions(self).any(|owner_provider| {
+                            self.credential_owners.iter().any(|owner| {
+                                let owns_key = match &owner_provider {
+                                    BrokeredCredentialProvider::Builtin(provider) => {
+                                        provider.sources().iter().any(|source| {
+                                            source.env_vars.iter().any(|key| {
+                                                env_key_matches(key, &owner.env_var)
+                                            })
+                                        })
+                                    }
+                                    BrokeredCredentialProvider::Configured(provider) => provider
+                                        .config
+                                        .env
+                                        .iter()
+                                        .any(|key| env_key_matches(key, &owner.env_var)),
+                                };
+                                owns_key
+                                    && (candidate == owner.real_value
+                                        || is_builtin_shaped_credential(&owner.real_value)
+                                            && candidate.contains(&owner.real_value)
+                                        || owner_provider.contains_embedded_value(
+                                            &candidate,
+                                            &owner.real_value,
+                                        ))
+                            })
+                        })
+                    }
+                    BrokeredCredentialProvider::Configured(_) => {
+                        !credential_provider_definitions(self).any(|other| {
+                            !other.same_provider(&provider)
+                                && other.recognizes_strictly_embedded_dummy_collision_in(&candidate)
+                        })
+                    }
+                }
+                && !alias_identities.iter().any(|(alias_provider, value)| {
+                    candidate == *value
+                        || is_builtin_shaped_credential(value) && candidate.contains(value)
+                        || alias_provider.contains_embedded_value(&candidate, value)
                 }))
             .then_some(candidate)
         }) else {

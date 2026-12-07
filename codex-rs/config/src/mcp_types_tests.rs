@@ -1,4 +1,5 @@
 use super::*;
+use crate::config_toml::ConfigToml;
 use codex_utils_path_uri::LegacyAppPathString;
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
@@ -274,6 +275,7 @@ fn deserialize_streamable_http_server_config() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         }
     );
     assert!(cfg.enabled);
@@ -297,6 +299,7 @@ fn deserialize_streamable_http_server_config_with_env_var() {
             http_headers: None,
             env_http_headers: None,
             http_headers_helper: None,
+            http_headers_helper_env_vars: None,
         }
     );
     assert!(cfg.enabled);
@@ -310,9 +313,18 @@ fn deserialize_streamable_http_server_config_with_headers() {
             http_headers = { "X-Foo" = "bar" }
             env_http_headers = { "X-Token" = "TOKEN_ENV" }
             http_headers_helper = "auth-cli headers"
+            http_headers_helper_env_vars = ["HTTPS_PROXY"]
         "#,
     )
     .expect("should deserialize http config with headers");
+
+    let transport = serde_json::to_value(&cfg.transport).unwrap();
+    assert_eq!(
+        serde_json::from_value::<McpServerTransportConfig>(transport).unwrap(),
+        cfg.transport
+    );
+    let serialized = toml::to_string(&cfg).expect("serialize HTTP config");
+    assert_eq!(toml::from_str::<McpServerConfig>(&serialized).unwrap(), cfg);
 
     assert_eq!(
         cfg.transport,
@@ -324,7 +336,8 @@ fn deserialize_streamable_http_server_config_with_headers() {
                 "X-Token".to_string(),
                 "TOKEN_ENV".to_string()
             )])),
-            http_headers_helper: Some("auth-cli headers".to_string()),
+            http_headers_helper: Some(McpHttpHeadersHelper::new("auth-cli headers")),
+            http_headers_helper_env_vars: Some(vec!["HTTPS_PROXY".into()]),
         }
     );
 }
@@ -379,6 +392,84 @@ fn deserialize_streamable_http_server_config_with_oauth_client_id() {
             ..Default::default()
         })
     );
+}
+
+#[test]
+fn oauth_client_secret_round_trips_without_debug_disclosure() {
+    let cfg: McpServerConfig = toml::from_str(
+        r#"
+            url = "https://example.com/mcp"
+
+            [oauth]
+            client_id = "confidential-client"
+            client_secret = "test-client-secret"
+        "#,
+    )
+    .expect("should deserialize an OAuth client secret");
+    assert_eq!(
+        cfg.oauth,
+        Some(McpServerOAuthConfig {
+            client_id: Some("confidential-client".to_string()),
+            client_secret: Some("test-client-secret".into()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(cfg.oauth_client_secret(), Some("test-client-secret"));
+
+    let serialized = serde_json::to_value(&cfg).expect("serialize server as JSON");
+    assert_eq!(
+        serialized["oauth"],
+        serde_json::json!({
+            "client_id": "confidential-client",
+            "client_secret": "test-client-secret"
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<McpServerConfig>(serialized).expect("deserialize JSON"),
+        cfg
+    );
+    assert_eq!(
+        toml::from_str::<McpServerConfig>(&toml::to_string(&cfg).expect("serialize TOML"))
+            .expect("deserialize TOML"),
+        cfg
+    );
+
+    let debug = format!("{cfg:?}");
+    assert!(!debug.contains("test-client-secret"));
+    assert!(debug.contains("client_secret: Some(<redacted>)"));
+}
+
+#[test]
+fn oauth_client_secret_requires_nonempty_secret_and_client_id() {
+    for (oauth, expected) in [
+        (
+            serde_json::json!({"client_id": "client", "client_secret": ""}),
+            "oauth.client_secret must not be empty",
+        ),
+        (
+            serde_json::json!({"client_id": "client", "client_secret": " \t"}),
+            "oauth.client_secret must not be empty",
+        ),
+        (
+            serde_json::json!({"client_secret": "test-client-secret"}),
+            "oauth.client_secret requires oauth.client_id",
+        ),
+        (
+            serde_json::json!({"client_id": "", "client_secret": "test-client-secret"}),
+            "oauth.client_secret requires oauth.client_id",
+        ),
+        (
+            serde_json::json!({"client_id": " \t", "client_secret": "test-client-secret"}),
+            "oauth.client_secret requires oauth.client_id",
+        ),
+    ] {
+        let err = serde_json::from_value::<McpServerConfig>(serde_json::json!({
+            "url": "https://example.com/mcp",
+            "oauth": oauth
+        }))
+        .expect_err("should reject invalid OAuth client credentials");
+        assert_eq!(err.to_string(), expected);
+    }
 }
 
 #[test]
@@ -461,7 +552,7 @@ fn serialize_round_trips_server_config_with_omitted_tool_exposure_surfaces() {
         let config = format!("command = \"echo\"\nomit_tools_from = [{serialized_surfaces}]\n");
         let cfg: McpServerConfig =
             toml::from_str(&config).expect("should deserialize omitted MCP exposure surfaces");
-        assert_eq!(cfg.omit_tools_from, Some(omitted_surfaces.clone()));
+        assert_eq!(cfg.omit_tools_from, Some(omitted_surfaces));
 
         let serialized = toml::to_string(&cfg).expect("should serialize MCP config");
         assert!(serialized.contains(&format!("omit_tools_from = [{serialized_surfaces}]")));
@@ -536,46 +627,6 @@ fn serialize_round_trips_server_config_with_parallel_tool_calls() {
     let round_tripped: McpServerConfig =
         toml::from_str(&serialized).expect("should deserialize serialized MCP config");
     assert_eq!(round_tripped, cfg);
-}
-
-#[test]
-fn deserialize_ignores_unknown_server_fields() {
-    let cfg: McpServerConfig = toml::from_str(
-        r#"
-            command = "echo"
-            trust_level = "trusted"
-        "#,
-    )
-    .expect("should ignore unknown server fields");
-
-    assert_eq!(
-        cfg,
-        McpServerConfig {
-            auth: Default::default(),
-            transport: McpServerTransportConfig::Stdio {
-                command: "echo".to_string(),
-                args: vec![],
-                env: None,
-                env_vars: Vec::new(),
-                cwd: None,
-            },
-            environment_id: crate::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
-            enabled: true,
-            required: false,
-            supports_parallel_tool_calls: false,
-            omit_tools_from: None,
-            disabled_reason: None,
-            startup_timeout_sec: None,
-            tool_timeout_sec: None,
-            default_tools_approval_mode: None,
-            enabled_tools: None,
-            disabled_tools: None,
-            scopes: None,
-            oauth: None,
-            oauth_resource: None,
-            tools: HashMap::new(),
-        }
-    );
 }
 
 #[test]
@@ -659,5 +710,108 @@ fn deserialize_rejects_inline_bearer_token_field() {
     assert!(
         err.to_string().contains("bearer_token is not supported"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn mcp_servers_toml_parses_per_tool_approval_overrides() {
+    let config = toml::from_str::<ConfigToml>(
+        r#"
+[mcp_servers.docs]
+command = "docs-server"
+name = "Docs"
+default_tools_approval_mode = "prompt"
+
+[mcp_servers.docs.tools.search]
+approval_mode = "approve"
+"#,
+    )
+    .expect("TOML deserialization should succeed");
+    let server = config
+        .mcp_servers
+        .get("docs")
+        .expect("docs server config exists");
+
+    assert_eq!(
+        server.default_tools_approval_mode,
+        Some(AppToolApproval::Prompt)
+    );
+
+    assert_eq!(
+        server.tools.get("search"),
+        Some(&McpServerToolConfig {
+            approval_mode: Some(AppToolApproval::Approve),
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn mcp_servers_toml_ignores_unknown_server_fields() {
+    let config = toml::from_str::<ConfigToml>(
+        r#"
+[mcp_servers.docs]
+command = "docs-server"
+trust_level = "trusted"
+"#,
+    )
+    .expect("unknown MCP server fields should be ignored");
+
+    assert_eq!(
+        config.mcp_servers.get("docs"),
+        Some(&McpServerConfig {
+            auth: Default::default(),
+            transport: McpServerTransportConfig::Stdio {
+                command: "docs-server".to_string(),
+                args: vec![],
+                env: None,
+                env_vars: Vec::new(),
+                cwd: None,
+            },
+            environment_id: crate::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
+            enabled: true,
+            required: false,
+            startup_readiness: Default::default(),
+            supports_parallel_tool_calls: false,
+            tool_input_schema_max_bytes: None,
+            omit_tools_from: None,
+            disabled_reason: None,
+            startup_timeout_sec: None,
+            tool_timeout_sec: None,
+            default_tools_approval_mode: None,
+            enabled_tools: None,
+            disabled_tools: None,
+            scopes: None,
+            oauth: None,
+            oauth_resource: None,
+            tools: HashMap::new(),
+        })
+    );
+}
+
+#[test]
+fn mcp_servers_toml_parses_tool_approval_override_for_reserved_name() {
+    let config = toml::from_str::<ConfigToml>(
+        r#"
+[mcp_servers.docs]
+command = "docs-server"
+
+[mcp_servers.docs.tools.command]
+approval_mode = "approve"
+"#,
+    )
+    .expect("TOML deserialization should succeed");
+    let tool = config
+        .mcp_servers
+        .get("docs")
+        .and_then(|server| server.tools.get("command"))
+        .expect("docs/command tool config exists");
+
+    assert_eq!(
+        tool,
+        &McpServerToolConfig {
+            approval_mode: Some(AppToolApproval::Approve),
+            ..Default::default()
+        }
     );
 }

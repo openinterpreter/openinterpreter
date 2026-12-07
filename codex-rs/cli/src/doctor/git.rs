@@ -74,10 +74,7 @@ fn git_check_from_inputs(inputs: GitCheckInputs) -> DoctorCheck {
                 "Git repository detected but git executable was not found",
             )
             .expected("git available on PATH")
-            .remedy(format!(
-                "Install Git or fix PATH so {} can inspect repository metadata.",
-                codex_product_info::Product::current().short_display_name()
-            ))
+            .remedy("Install Git or fix PATH so Codex can inspect repository metadata.")
             .field("selected git"),
         );
     }

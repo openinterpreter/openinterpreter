@@ -1,3 +1,6 @@
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -9,6 +12,10 @@ use codex_exec_server_protocol::JSONRPCResponse;
 use codex_exec_server_protocol::RequestId;
 use futures::SinkExt;
 use futures::StreamExt;
+use opentelemetry::trace::SpanId;
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_sdk::trace::InMemorySpanExporter;
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use pretty_assertions::assert_eq;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
@@ -20,7 +27,13 @@ use tokio_tungstenite::accept_async;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::task::AbortOnDropHandle;
+use tracing::instrument::WithSubscriber;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
+use uuid::Uuid;
 
+use super::HARNESS_KEY_VALIDATION_TIMEOUT;
 use super::HarnessKeyValidator;
 use super::MAX_FAILED_NOISE_HANDSHAKES;
 use super::MAX_HARNESS_KEY_AUTHORIZATION_BYTES;
@@ -28,7 +41,7 @@ use super::NOISE_HANDSHAKE_FAILURE_COOLDOWN;
 use super::RendezvousDisconnectReason;
 use super::run_multiplexed_environment;
 use crate::ExecServerError;
-use crate::ExecServerRuntimePaths;
+use crate::ExecServerRuntimeOptions;
 use crate::connection::JsonRpcConnectionEvent;
 use crate::noise_channel::InitiatorHandshake;
 use crate::noise_channel::NoiseChannelIdentity;
@@ -140,7 +153,7 @@ async fn missing_pong_disconnects_physical_relay() -> Result<()> {
 
     let environment_task = tokio::spawn(run_multiplexed_environment(
         environment_websocket,
-        ConnectionProcessor::new(ExecServerRuntimePaths::new(
+        ConnectionProcessor::new(ExecServerRuntimeOptions::new(
             std::env::current_exe()?,
             /*codex_linux_sandbox_exe*/ None,
         )?),
@@ -151,6 +164,7 @@ async fn missing_pong_disconnects_physical_relay() -> Result<()> {
             calls: Arc::new(AtomicUsize::new(0)),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     assert_eq!(
@@ -171,7 +185,7 @@ async fn pong_keeps_physical_relay_connected() -> Result<()> {
 
     let environment_task = tokio::spawn(run_multiplexed_environment(
         environment_websocket,
-        ConnectionProcessor::new(ExecServerRuntimePaths::new(
+        ConnectionProcessor::new(ExecServerRuntimeOptions::new(
             std::env::current_exe()?,
             /*codex_linux_sandbox_exe*/ None,
         )?),
@@ -182,6 +196,7 @@ async fn pong_keeps_physical_relay_connected() -> Result<()> {
             calls: Arc::new(AtomicUsize::new(0)),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     timeout(Duration::from_secs(1), async {
@@ -220,6 +235,7 @@ impl HarnessKeyValidator for BlockingValidator {
         &self,
         _harness_public_key: &NoiseChannelPublicKey,
         _authorization: &str,
+        _stream_id: Option<Uuid>,
     ) -> impl std::future::Future<Output = Result<(), ExecServerError>> + Send {
         let calls = Arc::clone(&self.calls);
         let release = Arc::clone(&self.release);
@@ -227,6 +243,41 @@ impl HarnessKeyValidator for BlockingValidator {
             calls.fetch_add(1, Ordering::SeqCst);
             release.notified().await;
             Ok(())
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DiagnosticValidator {
+    blocking: BlockingValidator,
+    timeout_started: Arc<Notify>,
+}
+
+impl HarnessKeyValidator for DiagnosticValidator {
+    async fn validate_harness_key(
+        &self,
+        harness_public_key: &NoiseChannelPublicKey,
+        authorization: &str,
+        stream_id: Option<Uuid>,
+    ) -> Result<(), ExecServerError> {
+        match authorization {
+            "reset-authorization-secret" | "timeout-authorization-secret" => {
+                assert!(stream_id.is_some());
+                self.timeout_started.notify_one();
+                std::future::pending().await
+            }
+            "http-authorization-secret" => Err(ExecServerError::EnvironmentRegistryHttp {
+                status: http::StatusCode::SERVICE_UNAVAILABLE,
+                code: None,
+                message: "registry-response-secret".to_string(),
+            }),
+            _ => {
+                // The existing healthy streams use non-UUID identifiers.
+                assert_eq!(stream_id, None);
+                self.blocking
+                    .validate_harness_key(harness_public_key, authorization, stream_id)
+                    .await
+            }
         }
     }
 }
@@ -245,7 +296,7 @@ async fn processor_exit_resets_noise_harness_stream() -> Result<()> {
     let environment_task = AbortOnDropHandle::new(tokio::spawn(run_multiplexed_environment(
         environment_websocket,
         ObservedRegistration(
-            ConnectionProcessor::new(ExecServerRuntimePaths::new(
+            ConnectionProcessor::new(ExecServerRuntimeOptions::new(
                 std::env::current_exe()?,
                 /*codex_linux_sandbox_exe*/ None,
             )?),
@@ -258,6 +309,7 @@ async fn processor_exit_resets_noise_harness_stream() -> Result<()> {
             calls: Arc::new(AtomicUsize::new(0)),
             release,
         },
+        /*admission*/ None,
     )));
     let mut connection = noise_harness_connection_from_websocket_with_readiness(
         harness_websocket,
@@ -315,7 +367,7 @@ async fn pending_harness_key_validation_does_not_block_new_handshakes() -> Resul
     let calls = Arc::new(AtomicUsize::new(0));
     let environment_task = tokio::spawn(run_multiplexed_environment(
         environment_websocket,
-        ConnectionProcessor::new(ExecServerRuntimePaths::new(
+        ConnectionProcessor::new(ExecServerRuntimeOptions::new(
             std::env::current_exe()?,
             /*codex_linux_sandbox_exe*/ None,
         )?),
@@ -326,6 +378,7 @@ async fn pending_harness_key_validation_does_not_block_new_handshakes() -> Resul
             calls: Arc::clone(&calls),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     for stream_id in ["stream-1", "stream-2"] {
@@ -369,7 +422,7 @@ async fn duplicate_handshakes_pause_admission_without_disconnecting() -> Result<
     let release = Arc::new(Notify::new());
     let environment_task = tokio::spawn(run_multiplexed_environment(
         environment_websocket,
-        ConnectionProcessor::new(ExecServerRuntimePaths::new(
+        ConnectionProcessor::new(ExecServerRuntimeOptions::new(
             std::env::current_exe()?,
             /*codex_linux_sandbox_exe*/ None,
         )?),
@@ -380,6 +433,7 @@ async fn duplicate_handshakes_pause_admission_without_disconnecting() -> Result<
             calls: Arc::clone(&calls),
             release: Arc::clone(&release),
         },
+        /*admission*/ None,
     ));
 
     let stream_id = "stream-1";
@@ -478,7 +532,7 @@ async fn oversized_harness_authorization_is_rejected_before_validation() -> Resu
     let calls = Arc::new(AtomicUsize::new(0));
     let environment_task = tokio::spawn(run_multiplexed_environment(
         environment_websocket,
-        ConnectionProcessor::new(ExecServerRuntimePaths::new(
+        ConnectionProcessor::new(ExecServerRuntimeOptions::new(
             std::env::current_exe()?,
             /*codex_linux_sandbox_exe*/ None,
         )?),
@@ -489,6 +543,7 @@ async fn oversized_harness_authorization_is_rejected_before_validation() -> Resu
             calls: Arc::clone(&calls),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     let stream_id = "stream-1";
@@ -520,36 +575,58 @@ async fn oversized_harness_authorization_is_rejected_before_validation() -> Resu
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn malformed_handshakes_preserve_active_streams_and_admission_recovers() -> Result<()> {
-    tokio::time::pause();
-    // Socket I/O must not auto-advance the paused cooldown or keepalive clocks.
-    let (_clock_guard, clock_released) = std::sync::mpsc::channel::<()>();
-    tokio::task::spawn_blocking(move || {
-        let _ = clock_released.recv();
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let websocket_url = format!("ws://{}", listener.local_addr()?);
-    let harness_connection = tokio::spawn(connect_async(websocket_url));
-    let (socket, _peer_addr) = listener.accept().await?;
-    let environment_websocket = accept_async(socket).await?;
-    let (mut harness_websocket, _response) = harness_connection.await??;
+    // In-memory I/O lets Tokio advance to deadlines only after both peers are idle.
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let ((mut harness_websocket, _response), environment_websocket) = tokio::try_join!(
+        tokio_tungstenite::client_async("ws://localhost", client),
+        accept_async(server),
+    )?;
 
     let environment_identity = NoiseChannelIdentity::generate()?;
     let harness_identity = NoiseChannelIdentity::generate()?;
     let calls = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
-    let environment_task = AbortOnDropHandle::new(tokio::spawn(run_multiplexed_environment(
-        environment_websocket,
-        EchoMessages,
-        ENVIRONMENT_ID.to_string(),
-        EXECUTOR_REGISTRATION_ID.to_string(),
-        environment_identity.clone(),
-        BlockingValidator {
-            calls: Arc::clone(&calls),
-            release: Arc::clone(&release),
-        },
-    )));
+    let timeout_started = Arc::new(Notify::new());
+    let mut logs = tempfile::tempfile()?;
+    let writer = logs.try_clone()?;
+    let span_exporter = InMemorySpanExporter::default();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_simple_exporter(span_exporter.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().expect("clone log file"))
+                .with_filter(
+                    tracing_subscriber::filter::Targets::new().with_default(tracing::Level::WARN),
+                ),
+        )
+        .with(
+            tracing_opentelemetry::layer()
+                .with_tracer(tracer_provider.tracer("exec-server-noise-test"))
+                .with_filter(filter_fn(codex_otel::OtelProvider::trace_export_filter)),
+        );
+    let environment_task = AbortOnDropHandle::new(tokio::spawn(
+        run_multiplexed_environment(
+            environment_websocket,
+            EchoMessages,
+            ENVIRONMENT_ID.to_string(),
+            EXECUTOR_REGISTRATION_ID.to_string(),
+            environment_identity.clone(),
+            DiagnosticValidator {
+                blocking: BlockingValidator {
+                    calls: Arc::clone(&calls),
+                    release: Arc::clone(&release),
+                },
+                timeout_started: Arc::clone(&timeout_started),
+            },
+            /*admission*/ None,
+        )
+        .with_subscriber(subscriber),
+    ));
 
     let healthy_stream_id = "healthy";
     let prologue =
@@ -578,14 +655,19 @@ async fn malformed_handshakes_preserve_active_streams_and_admission_recovers() -
     assert_eq!(response.stream_id, healthy_stream_id);
     let mut healthy_transport = handshake.finish(&response.into_handshake_payload()?)?;
 
+    let valid_stream_id = Uuid::new_v4().to_string();
     for attempt in 0..MAX_FAILED_NOISE_HANDSHAKES {
-        let stream_id = format!("malformed-{attempt}");
+        let stream_id = if attempt == 0 {
+            valid_stream_id.to_uppercase()
+        } else {
+            format!("malformed-{attempt}")
+        };
         let prologue = noise_channel_prologue(ENVIRONMENT_ID, EXECUTOR_REGISTRATION_ID, &stream_id);
         let (_handshake, mut request) = InitiatorHandshake::start(
             &harness_identity,
             &environment_identity.public_key(),
             &prologue,
-            b"authorization",
+            b"handshake-authorization-secret",
         )?;
         let last_byte = request.last_mut().expect("handshake request is not empty");
         *last_byte ^= 1;
@@ -658,7 +740,15 @@ async fn malformed_handshakes_preserve_active_streams_and_admission_recovers() -
             JsonRpcMessageDecoder::default().push(&healthy_transport.decrypt(&data.payload)?)?;
         assert_eq!(messages, vec![message]);
 
-        tokio::time::advance(NOISE_HANDSHAKE_FAILURE_COOLDOWN / 2).await;
+        // Service keepalive pings while waiting for the next admission attempt.
+        assert!(
+            timeout(
+                NOISE_HANDSHAKE_FAILURE_COOLDOWN / 2,
+                next_relay_frame(&mut harness_websocket),
+            )
+            .await
+            .is_err()
+        );
     }
 
     release.notify_one();
@@ -676,11 +766,116 @@ async fn malformed_handshakes_preserve_active_streams_and_admission_recovers() -
     new_handshake.finish(&response.into_handshake_payload()?)?;
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
+    // Exercise an incoming reset, an HTTP failure and a validation timeout.
+    let reset_stream_id = Uuid::new_v4().to_string();
+    for (stream_id, authorization) in [
+        (reset_stream_id.clone(), "reset-authorization-secret"),
+        (Uuid::new_v4().to_string(), "http-authorization-secret"),
+        (Uuid::new_v4().to_string(), "timeout-authorization-secret"),
+    ] {
+        let prologue = noise_channel_prologue(ENVIRONMENT_ID, EXECUTOR_REGISTRATION_ID, &stream_id);
+        let (_handshake, request) = InitiatorHandshake::start(
+            &harness_identity,
+            &environment_identity.public_key(),
+            &prologue,
+            authorization.as_bytes(),
+        )?;
+        let frame = RelayMessageFrame::handshake(stream_id.clone(), request);
+        harness_websocket
+            .send(Message::Binary(encode_relay_message_frame(&frame).into()))
+            .await?;
+        if authorization != "http-authorization-secret" {
+            timeout_started.notified().await;
+        }
+        if authorization == "reset-authorization-secret" {
+            let frame = RelayMessageFrame::reset(stream_id, "untrusted-reset-secret".to_string());
+            harness_websocket
+                .send(Message::Binary(encode_relay_message_frame(&frame).into()))
+                .await?;
+            continue;
+        }
+        let reset = timeout(
+            HARNESS_KEY_VALIDATION_TIMEOUT + Duration::from_secs(1),
+            next_relay_frame(&mut harness_websocket),
+        )
+        .await??;
+        assert_eq!(reset.stream_id, stream_id);
+        assert_eq!(reset.validate()?, RelayFrameBodyKind::Reset);
+    }
+
+    // Diagnostic spans must export without waiting for the relay to close.
+    assert!(!environment_task.is_finished());
+    let spans = span_exporter.get_finished_spans()?;
+    assert!(spans.iter().any(|span| {
+        span.name == "codex.exec_server.noise_handshake_diagnostic"
+            && span.parent_span_id == SpanId::INVALID
+            && [
+                ("noise_outcome", "reset_received"),
+                ("stream_id", reset_stream_id.as_str()),
+            ]
+            .iter()
+            .all(|(key, value)| {
+                span.attributes.iter().any(|attribute| {
+                    attribute.key.as_str() == *key && attribute.value.to_string() == *value
+                })
+            })
+    }));
+
     harness_websocket.close(None).await?;
     assert_eq!(
         timeout(Duration::from_secs(1), environment_task).await??,
         RendezvousDisconnectReason::PeerClose,
     );
+    logs.seek(SeekFrom::Start(0))?;
+    let mut output = String::new();
+    logs.read_to_string(&mut output)?;
+    let events: Vec<_> = output
+        .lines()
+        .filter(|line| line.contains("Noise executor handshake diagnostic"))
+        .collect();
+    assert_eq!(events.len(), MAX_FAILED_NOISE_HANDSHAKES + 5);
+    let rejection = events
+        .iter()
+        .find(|line| line.contains(&valid_stream_id))
+        .expect("correlated rejection");
+    for field in [
+        "noise_outcome=\"rejected\"",
+        "handshake_request",
+        ENVIRONMENT_ID,
+        EXECUTOR_REGISTRATION_ID,
+    ] {
+        assert!(rejection.contains(field));
+    }
+    for (reason, detail) in [
+        ("handshake_request", "stream_id=\"invalid\""),
+        ("registry_http", "Some(503)"),
+        ("validation_timeout", "None"),
+        (
+            "reset_pending_validation",
+            "noise_outcome=\"reset_received\"",
+        ),
+    ] {
+        assert!(
+            events
+                .iter()
+                .any(|line| line.contains(reason) && line.contains(detail))
+        );
+    }
+    assert!(
+        events.iter().any(
+            |line| line.contains("reset_pending_validation") && line.contains(&reset_stream_id)
+        )
+    );
+    let exported = format!("{spans:?}\n{output}");
+    for secret in [
+        "malformed-1",
+        "after-cooldown",
+        "authorization-secret",
+        "registry-response-secret",
+        "untrusted-reset-secret",
+    ] {
+        assert!(!exported.contains(secret));
+    }
     Ok(())
 }
 
@@ -697,7 +892,7 @@ async fn early_data_during_validation_pauses_admission_without_disconnecting() -
     let harness_identity = NoiseChannelIdentity::generate()?;
     let environment_task = tokio::spawn(run_multiplexed_environment(
         environment_websocket,
-        ConnectionProcessor::new(ExecServerRuntimePaths::new(
+        ConnectionProcessor::new(ExecServerRuntimeOptions::new(
             std::env::current_exe()?,
             /*codex_linux_sandbox_exe*/ None,
         )?),
@@ -708,6 +903,7 @@ async fn early_data_during_validation_pauses_admission_without_disconnecting() -
             calls: Arc::new(AtomicUsize::new(0)),
             release: Arc::new(Notify::new()),
         },
+        /*admission*/ None,
     ));
 
     for attempt in 0..MAX_FAILED_NOISE_HANDSHAKES {
@@ -740,5 +936,100 @@ async fn early_data_during_validation_pauses_admission_without_disconnecting() -
         timeout(Duration::from_secs(1), environment_task).await??,
         RendezvousDisconnectReason::PeerClose,
     );
+    Ok(())
+}
+
+type Harness = WebSocketStream<tokio::io::DuplexStream>;
+
+async fn start_stream(
+    socket: &mut Harness,
+    stream: &str,
+    identity: &NoiseChannelIdentity,
+    validator: &Notify,
+) -> Result<InitiatorHandshake> {
+    let prologue = noise_channel_prologue(ENVIRONMENT_ID, EXECUTOR_REGISTRATION_ID, stream);
+    let (handshake, request) = InitiatorHandshake::start(
+        &NoiseChannelIdentity::generate()?,
+        &identity.public_key(),
+        &prologue,
+        b"authorization",
+    )?;
+    validator.notify_one();
+    let frame = RelayMessageFrame::handshake(stream.to_owned(), request);
+    socket
+        .send(Message::Binary(encode_relay_message_frame(&frame).into()))
+        .await?;
+    Ok(handshake)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_on_one_stream_leaves_room_for_a_new_handshake() -> Result<()> {
+    // Each echo fits in one Noise record but exceeds the pipe capacity. With
+    // the reader paused, the first echo stalls in the physical writer.
+    let (client, server) = tokio::io::duplex(512);
+    let ((mut socket, _), executor) = tokio::try_join!(
+        tokio_tungstenite::client_async("ws://localhost", client),
+        accept_async(server),
+    )?;
+    let identity = NoiseChannelIdentity::generate()?;
+    let release = Arc::new(Notify::new());
+    let _task = AbortOnDropHandle::new(tokio::spawn(run_multiplexed_environment(
+        executor,
+        EchoMessages,
+        ENVIRONMENT_ID.to_string(),
+        EXECUTOR_REGISTRATION_ID.to_string(),
+        identity.clone(),
+        BlockingValidator {
+            calls: Arc::new(AtomicUsize::new(0)),
+            release: release.clone(),
+        },
+        /*admission*/ None,
+    )));
+    let handshake = start_stream(&mut socket, "busy", &identity, &release).await?;
+    let mut busy = handshake.finish(
+        &next_relay_frame(&mut socket)
+            .await?
+            .into_handshake_payload()?,
+    )?;
+    let payload = frame_jsonrpc_message(&JSONRPCMessage::Response(JSONRPCResponse {
+        id: RequestId::Integer(1),
+        result: serde_json::Value::String("x".repeat(1024)),
+    }))?;
+    let count = crate::connection::CHANNEL_CAPACITY as u32 + 2;
+    for seq in 0..count {
+        let frame = RelayMessageFrame::data(
+            "busy".to_string(),
+            seq,
+            busy.encrypt(&payload)?,
+            /*trace*/ None,
+        );
+        socket
+            .send(Message::Binary(encode_relay_message_frame(&frame).into()))
+            .await?;
+    }
+    // Advance paused time only after all runnable tasks have yielded on I/O.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let mut joining = Some(start_stream(&mut socket, "joining", &identity, &release).await?);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+
+    let mut received = 0;
+    while received < count || joining.is_some() {
+        let frame = timeout(Duration::from_secs(1), next_relay_frame(&mut socket)).await??;
+        if frame.stream_id == "joining" {
+            // At most one record being flushed and one waiting in the FIFO.
+            assert!(received <= 2, "handshake waited behind {received} records");
+            joining
+                .take()
+                .expect("one handshake")
+                .finish(&frame.into_handshake_payload()?)?;
+        } else {
+            assert_eq!(frame.stream_id, "busy");
+            let data = frame.into_data()?;
+            assert_eq!(data.seq, received);
+            assert_eq!(busy.decrypt(&data.payload)?, payload);
+            received += 1;
+        }
+    }
+    assert_eq!(received, count);
     Ok(())
 }

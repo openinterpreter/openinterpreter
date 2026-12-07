@@ -12,6 +12,7 @@ fn verification_request() -> ServerRequest {
     ServerRequest::McpServerElicitationRequest {
         request_id: RequestId::Integer(7),
         params: McpServerElicitationRequestParams {
+            environment_id: None,
             thread_id: ThreadId::new().to_string(),
             turn_id: None,
             server_name: "deployments".to_string(),
@@ -29,7 +30,13 @@ fn verification_request() -> ServerRequest {
 enum RpcScenario {
     Success,
     MethodNotFound,
+    VerificationError {
+        error_type: &'static str,
+        reason: &'static str,
+        expected_reason: &'static str,
+    },
     CancelWhilePending,
+    CancelWithQueuedProof,
     RemoteWorkspace,
 }
 
@@ -47,13 +54,34 @@ async fn user_verification_controller_cancels_for_an_older_binary() -> color_eyr
 #[tokio::test]
 async fn user_verification_controller_suppresses_a_late_proof_after_cancellation()
 -> color_eyre::Result<()> {
-    run_verification_rpc_scenario(RpcScenario::CancelWhilePending).await
+    run_verification_rpc_scenario(RpcScenario::CancelWhilePending).await?;
+    run_verification_rpc_scenario(RpcScenario::CancelWithQueuedProof).await
 }
 
 #[tokio::test]
 async fn user_verification_remote_workspace_dismisses_the_waiting_prompt() -> color_eyre::Result<()>
 {
     run_verification_rpc_scenario(RpcScenario::RemoteWorkspace).await
+}
+
+#[tokio::test]
+async fn user_verification_controller_preserves_typed_error_reasons_in_the_rpc_response()
+-> color_eyre::Result<()> {
+    for (error_type, reason, expected_reason) in [
+        ("invalidRequest", "invalidParams", "invalidParams"),
+        ("unavailable", "credentialMissing", "credentialMissing"),
+        ("cancelled", "userCancelled", "userCancelled"),
+        ("failed", "authenticationFailed", "authenticationFailed"),
+        ("unavailable", "private native failure", "serviceError"),
+    ] {
+        run_verification_rpc_scenario(RpcScenario::VerificationError {
+            error_type,
+            reason,
+            expected_reason,
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Result<()> {
@@ -63,15 +91,13 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     let (mut app, mut event_rx, _op_rx) = crate::app::tests::make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let foreground_thread_id = ThreadId::new();
-    app.active_thread_id = Some(foreground_thread_id);
+    app.bind_thread_view(Some(foreground_thread_id));
     app.primary_thread_id = Some(foreground_thread_id);
     let request = verification_request();
     let ServerRequest::McpServerElicitationRequest { request_id, params } = &request else {
         unreachable!()
     };
     let thread_id = ThreadId::from_string(&params.thread_id)?;
-    app.pending_app_server_requests
-        .note_server_request(&request);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
     let expected_params = serde_json::json!({ "title": "Approve deployment?", "description": "Deploy the reviewed change.", "challenge": "AQID" });
@@ -106,6 +132,13 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
                             }
                             if scenario == RpcScenario::MethodNotFound {
                                 serde_json::json!({ "id": request.id, "error": { "code": -32601, "message": "unknown method: private server diagnostic" } })
+                            } else if let RpcScenario::VerificationError {
+                                error_type,
+                                reason,
+                                ..
+                            } = scenario
+                            {
+                                serde_json::json!({ "id": request.id, "error": { "code": -32603, "message": "private native provider diagnostic", "data": { "type": error_type, "reason": reason } } })
                             } else {
                                 serde_json::json!({ "id": request.id, "result": { "proof": proof } })
                             }
@@ -128,10 +161,23 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
                     );
                     response_received = true;
                     assert_eq!(response.id, RequestId::Integer(7));
-                    let expected = if scenario == RpcScenario::Success {
-                        serde_json::json!({ "action": "accept", "content": proof, "_meta": null })
-                    } else {
-                        serde_json::json!({ "action": "cancel", "content": null, "_meta": null })
+                    let expected = match scenario {
+                        RpcScenario::Success => {
+                            serde_json::json!({ "action": "accept", "content": proof, "_meta": null })
+                        }
+                        _ => {
+                            let reason = match scenario {
+                                RpcScenario::MethodNotFound => "serviceError",
+                                RpcScenario::CancelWhilePending
+                                | RpcScenario::CancelWithQueuedProof => "userCancelled",
+                                RpcScenario::RemoteWorkspace => "providerUnavailable",
+                                RpcScenario::VerificationError {
+                                    expected_reason, ..
+                                } => expected_reason,
+                                RpcScenario::Success => unreachable!(),
+                            };
+                            serde_json::json!({ "action": "cancel", "content": null, "_meta": {"openai/userVerificationReason": reason} })
+                        }
                     };
                     assert_eq!(response.result, expected);
                     if let Some(id) = pending_verification_id.take() {
@@ -152,10 +198,14 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
                 }
             }
         }
-        color_eyre::eyre::bail!("connection closed before the elicitation response")
+        color_eyre::eyre::bail!("connection closed before the elicitation response");
     });
     let client = crate::connect_remote_app_server(endpoint).await?;
-    let mode = if scenario == RpcScenario::RemoteWorkspace {
+    let shows_prompt = matches!(
+        scenario,
+        RpcScenario::Success | RpcScenario::CancelWithQueuedProof | RpcScenario::RemoteWorkspace
+    );
+    if shows_prompt {
         app.chat_widget
             .handle_elicitation_request_now(request_id.clone(), params.clone());
         app.chat_widget
@@ -170,15 +220,28 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
             )
             .contains("Waiting for verification")
         );
+    }
+    let mode = if scenario == RpcScenario::RemoteWorkspace {
         crate::app_server_session::ThreadParamsMode::Remote
     } else {
         crate::app_server_session::ThreadParamsMode::Embedded
     };
-    let mut session = AppServerSession::new(client, mode);
-    let approval = if scenario == RpcScenario::RemoteWorkspace {
+    let mut session = AppServerSession::new(crate::backend_id::BackendId::new(), client, mode);
+    if scenario == RpcScenario::Success {
+        app.app_server_backend_id = Some(session.backend_id());
+    }
+    let buffered = crate::app::app_server_requests::BufferedServerRequest::new(
+        request.clone(),
+        &session.request_handle(),
+    );
+    app.threads
+        .pending_app_server_requests
+        .note_buffered_request(&buffered);
+    let approval = if shows_prompt {
         event_rx.recv().await.expect("approval event")
     } else {
         AppEvent::UserVerificationApproved {
+            prompt_cancelled: Default::default(),
             thread_id,
             server_name: "deployments".to_string(),
             request_id: request_id.clone(),
@@ -217,7 +280,10 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
         )
         .await?;
     }
-    if matches!(scenario, RpcScenario::Success | RpcScenario::MethodNotFound) {
+    if !matches!(
+        scenario,
+        RpcScenario::RemoteWorkspace | RpcScenario::CancelWhilePending
+    ) {
         let completion =
             tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 5), event_rx.recv())
                 .await?
@@ -226,7 +292,26 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
             &completion,
             AppEvent::UserVerificationFinished { .. }
         ));
+        if scenario == RpcScenario::CancelWithQueuedProof {
+            app.chat_widget
+                .handle_key_event(crossterm::event::KeyCode::Esc.into());
+        }
         app.handle_event(&mut tui, &mut session, completion).await?;
+        if scenario == RpcScenario::CancelWithQueuedProof {
+            let AppEvent::SubmitThreadOp { thread_id, op } = event_rx.try_recv()? else {
+                panic!("expected queued Cancel");
+            };
+            app.submit_thread_op(&mut session, thread_id, op).await?;
+        }
+        if scenario == RpcScenario::Success {
+            assert!(
+                !crate::chatwidget::tests::helpers::render_bottom_popup(
+                    &app.chat_widget,
+                    /*width*/ 80
+                )
+                .contains("Waiting for verification")
+            );
+        }
     }
     if scenario == RpcScenario::CancelWhilePending {
         // Flush the client command queue after processing the late proof. The mock rejects any
@@ -251,7 +336,7 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     ) {
         // A failure for the background request must not enter the foreground transcript.
         assert!(event_rx.try_recv().is_err());
-        let snapshot = app.thread_event_channels[&thread_id]
+        let snapshot = app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await

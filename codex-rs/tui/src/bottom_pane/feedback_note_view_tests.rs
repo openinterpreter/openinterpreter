@@ -43,22 +43,22 @@ fn make_view(category: FeedbackCategory) -> FeedbackNoteView {
         /*turn_id*/ None,
         tx,
         /*include_logs*/ true,
-        FeedbackAudience::External,
+        Some(FeedbackAudience::External),
+        /*can_save*/ true,
     )
 }
 
 #[test]
-fn feedback_view_bad_result() {
-    let view = make_view(FeedbackCategory::BadResult);
-    let rendered = render(&view, /*width*/ 60);
-    insta::assert_snapshot!("feedback_view_bad_result", rendered);
-}
-
-#[test]
-fn feedback_view_good_result() {
-    let view = make_view(FeedbackCategory::GoodResult);
-    let rendered = render(&view, /*width*/ 60);
-    insta::assert_snapshot!("feedback_view_good_result", rendered);
+fn feedback_category_titles() {
+    for (category, title) in [
+        (FeedbackCategory::BadResult, "▌ Tell us more (bad result)"),
+        (FeedbackCategory::GoodResult, "▌ Tell us more (good result)"),
+        (FeedbackCategory::Bug, "▌ Tell us more (bug)"),
+        (FeedbackCategory::Other, "▌ Tell us more (other)"),
+    ] {
+        let rendered = render(&make_view(category), /*width*/ 60);
+        assert_eq!(rendered.lines().next(), Some(title));
+    }
 }
 
 #[test]
@@ -69,33 +69,10 @@ fn feedback_view_bug() {
 }
 
 #[test]
-fn feedback_view_other() {
-    let view = make_view(FeedbackCategory::Other);
-    let rendered = render(&view, /*width*/ 60);
-    insta::assert_snapshot!("feedback_view_other", rendered);
-}
-
-#[test]
 fn feedback_view_safety_check() {
     let view = make_view(FeedbackCategory::SafetyCheck);
     let rendered = render(&view, /*width*/ 60);
     insta::assert_snapshot!("feedback_view_safety_check", rendered);
-}
-
-#[test]
-fn feedback_view_with_connectivity_diagnostics() {
-    let (tx_raw, _rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
-    let tx = AppEventSender::new(tx_raw);
-    let view = FeedbackNoteView::new(
-        FeedbackCategory::Bug,
-        /*turn_id*/ None,
-        tx,
-        /*include_logs*/ false,
-        FeedbackAudience::External,
-    );
-    let rendered = render(&view, /*width*/ 60);
-
-    insta::assert_snapshot!("feedback_view_with_connectivity_diagnostics", rendered);
 }
 
 #[test]
@@ -116,7 +93,7 @@ fn feedback_disclosure_matches_audience_at_normal_and_narrow_widths() {
         ),
     ] {
         let mut view = make_view(FeedbackCategory::Bug);
-        view.feedback_audience = audience;
+        view.upload_audience = Some(audience);
         for width in [80, 40] {
             let area = Rect::new(
                 /*x*/ 0,
@@ -140,6 +117,12 @@ fn feedback_disclosure_matches_audience_at_normal_and_narrow_widths() {
             ));
         }
     }
+    let mut remote_view = make_view(FeedbackCategory::Bug);
+    remote_view.can_save = false;
+    rendered.push(format!(
+        "remote server (80 columns)\n{}",
+        render(&remote_view, /*width*/ 80)
+    ));
     insta::assert_snapshot!("feedback_disclosures", rendered.join("\n\n"));
 }
 
@@ -148,7 +131,7 @@ fn feedback_disclosure_scrolls_without_hiding_input_in_short_panes() {
     let mut rendered = Vec::new();
     for (width, height) in [(40, 12), (80, 8)] {
         let mut view = make_view(FeedbackCategory::Bug);
-        view.feedback_audience = FeedbackAudience::OpenAiEmployee;
+        view.upload_audience = Some(FeedbackAudience::OpenAiEmployee);
         view.handle_paste("A visible note.".to_string());
         let area = Rect::new(/*x*/ 0, /*y*/ 0, width, height);
         for (stage, key) in [
@@ -163,7 +146,7 @@ fn feedback_disclosure_scrolls_without_hiding_input_in_short_panes() {
             view.render(area, &mut buf);
             let text = render_buffer(area, &buf);
             assert!(text.contains("A visible note."));
-            assert!(text.contains("enter to submit"));
+            assert!(text.contains("enter send"));
             assert!(
                 view.cursor_pos(area)
                     .is_some_and(|(x, y)| x < width && y < height)
@@ -181,7 +164,7 @@ fn feedback_disclosure_scrolls_without_hiding_input_in_short_panes() {
 #[test]
 fn feedback_disclosure_keeps_editor_visible_in_four_rows() {
     let mut view = make_view(FeedbackCategory::Bug);
-    view.feedback_audience = FeedbackAudience::OpenAiEmployee;
+    view.upload_audience = Some(FeedbackAudience::OpenAiEmployee);
     view.handle_paste("A visible note.".to_string());
     let area = Rect::new(
         /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 4,
@@ -194,14 +177,20 @@ fn feedback_disclosure_keeps_editor_visible_in_four_rows() {
             .is_some_and(|(x, y)| area.contains((x, y).into()))
     );
     let initial = render_buffer(area, &buf);
-    assert!(initial.contains("Your data may be used to improve our models and products"));
+    assert!(
+        initial.contains("Feedback sent to OpenAI may be used to improve our models and products")
+    );
+    let mut saw_sensitive_information_notice = false;
     for _ in view.intro_lines(area.width, IntroContent::Full) {
         view.handle_key_event(KeyEvent::from(KeyCode::PageDown));
         buf = Buffer::empty(area);
         view.render(area, &mut buf);
+        saw_sensitive_information_notice |=
+            render_buffer(area, &buf).contains("personal information.");
     }
     let scrolled = render_buffer(area, &buf);
-    assert!(scrolled.contains("personal information."));
+    assert!(saw_sensitive_information_notice);
+    assert!(scrolled.contains("which is not sent to OpenAI"));
     insta::assert_snapshot!(
         "feedback_disclosure_four_rows",
         format!("{initial}\n\n{scrolled}")
@@ -210,15 +199,14 @@ fn feedback_disclosure_keeps_editor_visible_in_four_rows() {
     let narrow_area = Rect::new(
         /*x*/ 0, /*y*/ 0, /*width*/ 24, /*height*/ 4,
     );
-    for (audience, disclosure) in [
-        (FeedbackAudience::OpenAiEmployee, "Your data"),
-        (FeedbackAudience::External, "Your feedback"),
-    ] {
+    for audience in [FeedbackAudience::OpenAiEmployee, FeedbackAudience::External] {
         let mut view = make_view(FeedbackCategory::SafetyCheck);
-        view.feedback_audience = audience;
+        view.upload_audience = Some(audience);
         let mut buf = Buffer::empty(narrow_area);
         view.render(narrow_area, &mut buf);
-        assert!(render_buffer(narrow_area, &buf).contains(disclosure));
+        let text = render_buffer(narrow_area, &buf);
+        assert!(text.contains("Feedback sent to"));
+        assert!(text.contains("save · enter send"));
     }
 }
 
@@ -232,7 +220,8 @@ fn feedback_paste_burst_preserves_multiline_note_until_submit() {
                 /*turn_id*/ None,
                 AppEventSender::new(tx),
                 include_logs,
-                FeedbackAudience::External,
+                Some(FeedbackAudience::External),
+                /*can_save*/ true,
             );
             let now = Instant::now();
             for (index, ch) in note.chars().enumerate() {
@@ -262,9 +251,9 @@ fn feedback_paste_burst_preserves_multiline_note_until_submit() {
             let AppEvent::SubmitFeedback {
                 category,
                 reason,
-                report_passcode,
                 turn_id,
                 include_logs: submitted_logs,
+                destination: FeedbackDestination::OpenAi,
             } = rx.try_recv().expect("submit feedback event")
             else {
                 panic!("expected feedback submission");
@@ -278,7 +267,6 @@ fn feedback_paste_burst_preserves_multiline_note_until_submit() {
                     include_logs
                 )
             );
-            assert!(report_passcode.is_none());
             assert!(view.is_complete());
             assert!(rx.try_recv().is_err());
         }
@@ -296,7 +284,8 @@ fn feedback_bracketed_paste_does_not_reach_chat_composer() {
             /*turn_id*/ None,
             tx,
             include_logs,
-            FeedbackAudience::External,
+            Some(FeedbackAudience::External),
+            /*can_save*/ true,
         )));
         // An explicit paste ends any preceding keystroke burst.
         pane.handle_key_event(KeyEvent::from(KeyCode::Char('x')));
@@ -324,7 +313,7 @@ fn feedback_bracketed_paste_does_not_reach_chat_composer() {
 }
 
 #[test]
-fn submit_feedback_emits_submit_event_with_trimmed_note() {
+fn remote_save_shortcut_keeps_the_note_for_explicit_upload() {
     let (tx_raw, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
     let tx = AppEventSender::new(tx_raw);
     let mut view = FeedbackNoteView::new(
@@ -332,9 +321,13 @@ fn submit_feedback_emits_submit_event_with_trimmed_note() {
         Some("turn-123".to_string()),
         tx,
         /*include_logs*/ true,
-        FeedbackAudience::OpenAiEmployee,
+        Some(FeedbackAudience::OpenAiEmployee),
+        /*can_save*/ false,
     );
     view.textarea.insert_str("  something broke  ");
+    view.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(!view.is_complete());
+    assert!(rx.try_recv().is_err());
 
     view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
@@ -344,9 +337,9 @@ fn submit_feedback_emits_submit_event_with_trimmed_note() {
         AppEvent::SubmitFeedback {
             category: FeedbackCategory::Bug,
             reason: Some(reason),
-            report_passcode: None,
             turn_id: Some(turn_id),
             include_logs: true,
+            destination: FeedbackDestination::OpenAi,
         } if reason == "something broke" && turn_id == "turn-123"
     ));
     assert_eq!(view.is_complete(), true);
@@ -361,10 +354,11 @@ fn submit_feedback_omits_empty_note() {
         /*turn_id*/ None,
         tx,
         /*include_logs*/ false,
-        FeedbackAudience::External,
+        Some(FeedbackAudience::External),
+        /*can_save*/ true,
     );
 
-    view.submit();
+    view.handle_key_event(KeyCode::Enter.into());
 
     let event = rx.try_recv().expect("submit feedback event");
     assert!(matches!(
@@ -372,131 +366,45 @@ fn submit_feedback_omits_empty_note() {
         AppEvent::SubmitFeedback {
             category: FeedbackCategory::GoodResult,
             reason: None,
-            report_passcode: None,
             turn_id: None,
             include_logs: false,
+            destination: FeedbackDestination::OpenAi,
         }
     ));
 }
 
 #[test]
-fn dedicated_passcode_is_masked_separate_and_required_for_opt_in() {
-    let (tx_raw, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
-    let mut view = FeedbackNoteView::new_with_passcode_requirement(
-        FeedbackCategory::Bug,
-        None,
-        AppEventSender::new(tx_raw),
-        false,
-        FeedbackAudience::External,
-        true,
-    );
-    view.textarea.insert_str("ordinary report note");
-    view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(rx.try_recv().is_err());
-    view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(rx.try_recv().is_err(), "missing passcode cannot submit");
-    assert!(view.handle_paste("invalid\noperator-secret-123".into()));
-    view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert!(
-        rx.try_recv().is_err(),
-        "control characters cannot be pasted into passcodes"
-    );
-    assert!(view.handle_paste("operator-secret-123".into()));
-    let area = Rect::new(0, 0, 70, 4);
-    let mut buf = Buffer::empty(area);
-    view.render(area, &mut buf);
-    assert!(!render_buffer(area, &buf).contains("operator-secret-123"));
-    view.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    let event = rx.try_recv().unwrap();
-    let debug = format!("{event:?}");
-    assert!(!debug.contains("operator-secret-123"));
-    match event {
-        AppEvent::SubmitFeedback {
-            reason,
-            report_passcode,
-            ..
-        } => {
-            assert_eq!(reason.as_deref(), Some("ordinary report note"));
-            assert_eq!(report_passcode.unwrap().into_inner(), "operator-secret-123");
-        }
-        _ => panic!("expected feedback submission"),
-    }
-}
-
-#[test]
-fn dedicated_passcode_waits_for_multiline_note_paste_to_end() {
-    let (tx_raw, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
-    let mut view = FeedbackNoteView::new_with_passcode_requirement(
-        FeedbackCategory::Bug,
-        None,
-        AppEventSender::new(tx_raw),
-        false,
-        FeedbackAudience::External,
-        true,
-    );
-    let start = Instant::now();
-    for (index, ch) in "line one\nline two".chars().enumerate() {
-        view.handle_key_event_at(
-            KeyEvent::from(if ch == '\n' {
-                KeyCode::Enter
-            } else {
-                KeyCode::Char(ch)
-            }),
-            start + Duration::from_millis(index as u64),
+fn save_shortcut_keeps_note_and_consent_with_or_without_uploads() {
+    for audience in [None, Some(FeedbackAudience::External)] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut view = FeedbackNoteView::new(
+            FeedbackCategory::Bug,
+            Some("turn-123".into()),
+            AppEventSender::new(tx),
+            /*include_logs*/ false,
+            audience,
+            /*can_save*/ true,
         );
+        view.handle_paste("Review before sharing".into());
+        if audience.is_none() {
+            insta::assert_snapshot!(
+                "feedback_note_uploads_disabled",
+                render(&view, /*width*/ 60)
+            );
+            view.handle_key_event(KeyCode::Enter.into());
+            assert!(!view.is_complete());
+            assert!(rx.try_recv().is_err());
+        }
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::SubmitFeedback {
+            destination: FeedbackDestination::LocalZip,
+            category: FeedbackCategory::Bug,
+            reason: Some(note),
+            turn_id: Some(turn),
+            include_logs: false,
+        }) if note == "Review before sharing" && turn == "turn-123"));
+        assert!(view.is_complete());
     }
-    assert_eq!(view.textarea.text(), "line one\nline two");
-    assert!(!view.entering_passcode);
-    assert!(rx.try_recv().is_err());
-    view.handle_key_event_at(
-        KeyEvent::from(KeyCode::Enter),
-        start + Duration::from_millis(200),
-    );
-    assert!(view.entering_passcode);
-    assert!(rx.try_recv().is_err());
-    assert!(view.handle_paste("operator-secret-123".into()));
-    view.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    let AppEvent::SubmitFeedback {
-        reason,
-        report_passcode,
-        ..
-    } = rx.try_recv().unwrap()
-    else {
-        panic!("expected feedback submission");
-    };
-    assert_eq!(reason.as_deref(), Some("line one\nline two"));
-    assert_eq!(report_passcode.unwrap().into_inner(), "operator-secret-123");
-}
-
-#[test]
-fn server_requested_passcode_retries_original_note_without_putting_secret_in_reason() {
-    let (tx_raw, mut rx) = tokio::sync::mpsc::unbounded_channel::<AppEvent>();
-    let mut view = FeedbackNoteView::passcode_retry(
-        FeedbackCategory::Bug,
-        Some("turn-123".into()),
-        AppEventSender::new(tx_raw),
-        false,
-        FeedbackAudience::External,
-        Some("original report note".into()),
-    );
-    assert!(view.entering_passcode);
-    assert_eq!(view.textarea.text(), "original report note");
-    assert!(rx.try_recv().is_err());
-    assert!(view.handle_paste("operator-secret-123".into()));
-    assert!(!render(&view, 70).contains("operator-secret-123"));
-    view.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    let AppEvent::SubmitFeedback {
-        reason,
-        report_passcode,
-        turn_id,
-        ..
-    } = rx.try_recv().unwrap()
-    else {
-        panic!("expected feedback retry");
-    };
-    assert_eq!(reason.as_deref(), Some("original report note"));
-    assert_eq!(turn_id.as_deref(), Some("turn-123"));
-    assert_eq!(report_passcode.unwrap().into_inner(), "operator-secret-123");
 }
 
 #[test]
@@ -507,7 +415,8 @@ fn feedback_note_cancel_does_not_submit() {
         /*turn_id*/ None,
         AppEventSender::new(tx_raw),
         /*include_logs*/ false,
-        FeedbackAudience::OpenAiEmployee,
+        Some(FeedbackAudience::OpenAiEmployee),
+        /*can_save*/ true,
     );
     view.textarea.insert_str("unfinished feedback");
 

@@ -1,15 +1,14 @@
 //! Local activity disclosure keyed by retained tool identities, independent of text selection.
-//! Controls follow the activity preview; copied text and full-transcript search remain source based.
+//! Controls appear only while activity is focused; copied text and full-transcript search remain source based.
 
 use crate::style::accent_color;
 use std::collections::HashSet;
 
 use crate::bottom_pane::TranscriptFooter;
 use crate::key_hint::KeyBindingListExt;
-use crate::key_hint::key_label_spans;
-use crate::keymap::KeymapContext;
 use crate::keymap::ListAction;
 use crate::keymap::RuntimeKeymap;
+use codex_protocol::ThreadId;
 use crossterm::event::KeyEvent;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
@@ -18,7 +17,11 @@ use super::*;
 
 pub(super) struct Disclosure {
     pub(super) expanded: HashSet<String>,
-    pub(super) focused: Option<Vec<String>>,
+    pub(super) focused: Option<(EntryKey, Vec<String>)>,
+    pub(super) resume_after_approval: Option<(ThreadId, String)>,
+    // Resolve against the next layout, once a toggled live row has also been rebuilt.
+    pub(super) anchor_control: Option<EntryKey>,
+    pub(super) clamp_after_collapse: bool,
     pub(super) live_ids: Vec<String>,
     pub(super) keymap: RuntimeKeymap,
 }
@@ -28,6 +31,9 @@ impl Default for Disclosure {
         Self {
             expanded: HashSet::new(),
             focused: None,
+            resume_after_approval: None,
+            anchor_control: None,
+            clamp_after_collapse: false,
             live_ids: Vec::new(),
             keymap: RuntimeKeymap::defaults(),
         }
@@ -41,6 +47,14 @@ impl Disclosure {
 }
 
 impl TranscriptView {
+    pub(crate) fn sync_patch_approval(&mut self, current: Option<(ThreadId, &str)>) {
+        if let Some((thread_id, id)) = &self.disclosure.resume_after_approval
+            && current != Some((*thread_id, id.as_str()))
+        {
+            self.jump_to_latest();
+        }
+    }
+
     pub(crate) fn is_activity_focused(&self) -> bool {
         self.disclosure.focused.is_some() && !self.detailed && self.mode == HistoryRenderMode::Rich
     }
@@ -55,11 +69,26 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         ids: Vec<String>,
     ) -> bool {
-        // Disclosure follows its activity into history instead of an unrelated next live tail.
+        let previous = std::mem::replace(&mut self.disclosure.live_ids, ids);
+        let ids = &self.disclosure.live_ids;
+        if previous != *ids {
+            self.live_key = None;
+        }
+        // A completed single search retains its reading position even after its control goes away.
         if self.snapshot().is_none()
             && let Position::Reading(anchor) = self.position
             && anchor.key == EntryKey::Live
-            && let Some(index) = self.canonical_activity_index(cells, &self.disclosure.live_ids)
+            && let Some(index) = self.canonical_activity_index(cells, &previous).or_else(|| {
+                let id = previous
+                    .iter()
+                    .find_map(|id| id.strip_prefix("summary:web:"))?;
+                (anchor.index..cells.len()).rfind(|&index| {
+                    cells[index]
+                        .as_any()
+                        .downcast_ref::<crate::history_cell::WebSearchCell>()
+                        .is_some_and(|search| search.is_completed() && search.call_id() == id)
+                })
+            })
             && let Some(cell) = cells.get(index)
         {
             self.position = Position::Reading(Anchor {
@@ -69,21 +98,27 @@ impl TranscriptView {
                 row_bias: 0,
             });
         }
-        if self.disclosure.live_ids != ids {
-            self.live_key = None;
+        if self.snapshot().is_none()
+            && let Some((_, focused)) = &self.disclosure.focused
+            && focused.iter().any(|id| id.starts_with("summary:web:"))
+            && self.canonical_activity_index(cells, focused).is_none()
+        {
+            self.disclosure.focused = None;
         }
-        let expanded = self.disclosure.is_expanded(&ids);
+        let expanded = self.disclosure.is_expanded(ids);
         if expanded {
             self.disclosure.expanded.extend(ids.iter().cloned());
         }
-        self.disclosure.live_ids = ids;
         expanded
     }
 
     pub(super) fn activity_ids(&self, cells: &[Arc<dyn HistoryCell>], index: usize) -> Vec<String> {
         cells.get(index).map_or_else(
             || self.disclosure.live_ids.clone(),
-            |cell| cell.activity_ids(),
+            |cell| match self.turn_row(cells, index) {
+                Some(row) if !self.is_search_expanded(EntryKey::cell(cell)) => row.ids().to_vec(),
+                _ => cell.activity_ids(),
+            },
         )
     }
 
@@ -94,6 +129,9 @@ impl TranscriptView {
         index: usize,
     ) -> Arc<[String]> {
         let key = cells.get(index).map_or(EntryKey::Live, EntryKey::cell);
+        if self.is_search_expanded(key) {
+            return self.activity_ids(cells, index).into();
+        }
         self.snapshot()
             .and_then(|snapshot| snapshot.activities.get(&key))
             .cloned()
@@ -112,7 +150,7 @@ impl TranscriptView {
             .disclosure
             .focused
             .as_ref()
-            .is_some_and(|focused| ids.iter().any(|id| focused.contains(id)));
+            .is_some_and(|(_, focused)| ids.iter().any(|id| focused.contains(id)));
         if !focused || !layout.disclosure {
             return;
         }
@@ -130,9 +168,42 @@ impl TranscriptView {
                     .bold()
                     .remove_modifier(Modifier::DIM),
             );
+        } else if layout.is_turn_disclosure() {
+            buf.set_style(
+                area,
+                Style::default()
+                    .fg(crate::style::user_message_accent_color())
+                    .bold(),
+            );
         } else if row == usize::from(layout.separated) {
             buf.set_style(area, Style::default().underlined());
         }
+    }
+
+    pub(crate) fn disclosure_hover_area(&self, point: ratatui::layout::Position) -> Option<Rect> {
+        self.disclosure_at(point).map(|(_, area)| area)
+    }
+
+    fn disclosure_at(&self, point: ratatui::layout::Position) -> Option<(&VisibleRow, Rect)> {
+        if self.is_select_mode()
+            || self.detailed
+            || self.mode != HistoryRenderMode::Rich
+            || !self.area.contains(point)
+        {
+            return None;
+        }
+        let visible = self.visible.get(usize::from(point.y - self.area.y))?;
+        if visible.layout.disclosure_row() != Some(visible.row) {
+            return None;
+        }
+        let columns = visible.layout.disclosure_columns();
+        let area = Rect::new(
+            self.area.x + columns.start,
+            point.y,
+            columns.end - columns.start,
+            /*height*/ 1,
+        );
+        area.contains(point).then_some((visible, area))
     }
 
     pub(super) fn toggle_disclosure_at(
@@ -141,22 +212,9 @@ impl TranscriptView {
         column: u16,
         row: u16,
     ) -> bool {
-        if self.detailed || self.mode != HistoryRenderMode::Rich {
-            return false;
-        }
-        let Some(visible) = row
-            .checked_sub(self.area.y)
-            .and_then(|row| self.visible.get(usize::from(row)))
-        else {
+        let Some((visible, _)) = self.disclosure_at((column, row).into()) else {
             return false;
         };
-        if visible.layout.disclosure_row() != Some(visible.row)
-            || column
-                .checked_sub(self.area.x)
-                .is_none_or(|column| !visible.layout.disclosure_columns().contains(&column))
-        {
-            return false;
-        }
         let Some(index) = self.canonical_activity_index(cells, &visible.activity_ids) else {
             return false;
         };
@@ -169,7 +227,7 @@ impl TranscriptView {
         key: KeyEvent,
         cells: &[Arc<dyn HistoryCell>],
     ) -> Option<ViewAction> {
-        if self.detailed || self.mode != HistoryRenderMode::Rich || self.search.is_active() {
+        if self.detailed || self.mode != HistoryRenderMode::Rich || self.is_search_editing() {
             return None;
         }
         if self.disclosure.keymap.app.focus_activity.is_pressed(key) {
@@ -196,7 +254,7 @@ impl TranscriptView {
             .disclosure
             .focused
             .as_ref()
-            .and_then(|ids| self.canonical_activity_index(cells, ids));
+            .and_then(|(_, ids)| self.canonical_activity_index(cells, ids));
         let Some(focused) = focused else {
             self.disclosure.focused = None;
             return None;
@@ -211,7 +269,9 @@ impl TranscriptView {
             ListAction::Accept => self.toggle_activity(cells, focused),
             ListAction::MoveLeft | ListAction::MoveRight => {
                 let ids = self.activity_ids(cells, focused);
-                if self.disclosure.is_expanded(&ids) != (action == ListAction::MoveRight) {
+                let expanded = self.disclosure.is_expanded(&ids)
+                    || self.is_search_expanded(self.entry_key(cells, focused));
+                if expanded != (action == ListAction::MoveRight) {
                     self.toggle_activity(cells, focused);
                 }
             }
@@ -293,21 +353,31 @@ impl TranscriptView {
     }
 
     fn focus_activity(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) -> bool {
-        if self
-            .current_layout(cells, index)
-            .is_none_or(|layout| !layout.disclosure)
-        {
+        let Some(layout) = self.layout(cells, index) else {
             return false;
-        }
+        };
+        let Some(control) = layout.disclosure_row() else {
+            return false;
+        };
         let ids = self.activity_ids(cells, index);
-        let header_visible = self.visible.iter().any(|row| {
-            row.layout.disclosure
-                && row.activity_ids.iter().any(|id| ids.contains(id))
-                && row.row == usize::from(row.layout.separated)
+        let row = if matches!(
+            self.turn_row(cells, index),
+            Some(turn_details::TurnRow::Prompt { .. })
+        ) {
+            control
+        } else {
+            usize::from(layout.separated)
+        };
+        let visible = self.visible.iter().any(|visible| {
+            visible.row == row && visible.activity_ids.iter().any(|id| ids.contains(id))
         });
-        self.disclosure.focused = Some(ids);
-        if !header_visible {
+        self.disclosure.focused = Some((self.entry_key(cells, index), ids));
+        if !visible {
             self.jump_to_entry(cells, index);
+            if let Position::Reading(anchor) = &mut self.position {
+                anchor.offset = layout.position_at(row, /*column*/ 0);
+                anchor.row_bias = layout.row_for_offset(anchor.offset) as isize - row as isize;
+            }
         }
         true
     }
@@ -317,8 +387,18 @@ impl TranscriptView {
         if ids.is_empty() {
             return;
         }
+        let key = cells.get(index).map_or(EntryKey::Live, EntryKey::cell);
+        let matched = self.is_search_expanded(key);
+        self.disclosure.anchor_control = None;
         let previous_top = self.visible.first().map(|visible| {
             let offset = visible.layout.position_at(visible.row, /*column*/ 0);
+            if !matched
+                && offset == 0
+                && visible.layout.disclosure_row() == Some(visible.row)
+                && visible.activity_ids.iter().any(|id| ids.contains(id))
+            {
+                self.disclosure.anchor_control = Some(key);
+            }
             (
                 visible.key,
                 Arc::clone(&visible.activity_ids),
@@ -327,14 +407,30 @@ impl TranscriptView {
             )
         });
         self.end_selection(cells);
-        self.release_live_reading();
+        if self.search.has_active_query() && !matched {
+            if let Some(snapshot) = &mut self.held_reading {
+                snapshot.pinned.remove(&key);
+                if let Some(details) = &self.turn_details {
+                    for child in details.child_keys(index) {
+                        snapshot.pinned.remove(&child);
+                        snapshot.activities.remove(&child);
+                    }
+                }
+            }
+        } else {
+            self.release_live_reading();
+        }
         // Source offsets only survive an unchanged cell. Regrouped/retired live entries resolve
         // through their member IDs and anchor at their header, never a stale positional index.
         let anchor = previous_top
             .and_then(|(key, top_ids, offset, row_bias)| {
                 let unchanged = cells.iter().position(|cell| EntryKey::cell(cell) == key);
                 let top = unchanged.or_else(|| self.canonical_activity_index(cells, &top_ids))?;
-                let preserve_offset = unchanged.is_some() && top != index;
+                let prompt = matches!(
+                    self.turn_row(cells, top),
+                    Some(turn_details::TurnRow::Prompt { .. })
+                );
+                let preserve_offset = unchanged.is_some() && (top != index || prompt);
                 Some(Anchor {
                     key: cells.get(top).map_or(EntryKey::Live, EntryKey::cell),
                     index: top,
@@ -348,88 +444,64 @@ impl TranscriptView {
                 offset: 0,
                 row_bias: 0,
             });
-        if self.disclosure.is_expanded(&ids) {
+        let collapsing = matched || self.disclosure.is_expanded(&ids);
+        if collapsing {
             self.disclosure.expanded.retain(|id| !ids.contains(id));
         } else {
             self.disclosure.expanded.extend(ids.iter().cloned());
         }
-        self.disclosure.focused = Some(ids);
+        self.disclosure.clamp_after_collapse = collapsing;
+        self.disclosure.focused = Some((key, ids));
         self.position = Position::Reading(anchor);
         self.cache.clear();
         self.live_key = None;
         self.live_separated = None;
-        self.restart_search();
+        if matched {
+            self.invalidate_held_search();
+        }
     }
 
     pub(super) fn disclosure_footer(&self, width: u16) -> Option<TranscriptFooter> {
-        if self.detailed || self.mode != HistoryRenderMode::Rich {
-            return None;
-        }
-        let keymap = &self.disclosure.keymap;
-        let text = if self.is_activity_focused() {
-            let hints: Vec<_> = [
-                (ListAction::MoveUp, "previous"),
-                (ListAction::MoveDown, "next"),
-                (ListAction::Accept, "details"),
-                (ListAction::Cancel, "back"),
-            ]
-            .into_iter()
-            .filter_map(|(action, label)| {
-                keymap.list.primary_hint(action).map(|key| {
-                    let mut spans = key.spans();
-                    spans.push(format!(" {label}").dim());
-                    Line::from(spans)
-                })
-            })
-            .collect();
-            // Drop navigation before the details/back controls, retaining whole remapped chords.
-            crate::footer_hint::first_fitting_line(
-                (0..hints.len()).map(|start| {
-                    let mut spans = Vec::new();
-                    for (index, hint) in hints[start..].iter().enumerate() {
-                        if index > 0 {
-                            spans.push(" · ".dim());
-                        }
-                        spans.extend(hint.spans.clone());
-                    }
-                    Line::from(spans)
-                }),
-                width,
-            )
+        let (key, ids) = self.disclosure.focused.as_ref()?;
+        let toggle = if self.disclosure.is_expanded(ids) || self.is_search_expanded(*key) {
+            "collapse"
         } else {
-            if !self.visible.iter().any(|row| row.layout.disclosure) {
-                return None;
-            }
-            let key = keymap.primary_hint(KeymapContext::Global, "focus_activity")?;
-            let primary = key.display_label();
-            let alternatives = std::iter::once(primary.clone())
-                .chain(
-                    crate::keymap::user_bindings(&keymap.app.focus_activity)
-                        .iter()
-                        .map(crate::key_hint::KeyBinding::display_label)
-                        .filter(|label| *label != primary),
-                )
-                .take(/*n*/ 2)
-                .collect::<Vec<_>>()
-                .join("/");
-            crate::footer_hint::first_fitting_line(
-                [
-                    (alternatives.as_str(), " inspect activity"),
-                    (alternatives.as_str(), " activity"),
-                    (primary.as_str(), " activity"),
-                ]
-                .map(|(keys, action)| {
-                    let mut spans = key_label_spans(keys);
-                    spans.push(action.dim());
-                    Line::from(spans)
-                }),
-                width,
-            )
+            "expand"
         };
+        let keymap = &self.disclosure.keymap;
+        let hints: Vec<_> = [
+            (ListAction::MoveUp, "previous"),
+            (ListAction::MoveDown, "next"),
+            (ListAction::Accept, toggle),
+            (ListAction::Cancel, "back"),
+        ]
+        .into_iter()
+        .filter_map(|(action, label)| {
+            keymap.list.primary_hint(action).map(|key| {
+                let mut spans = key.spans();
+                spans.push(format!(" {label}").dim());
+                Line::from(spans)
+            })
+        })
+        .collect();
+        // Drop navigation before the details/back controls, retaining whole remapped chords.
+        let text = crate::footer_hint::first_fitting_line(
+            (0..hints.len()).map(|start| {
+                let mut spans = Vec::new();
+                for (index, hint) in hints[start..].iter().enumerate() {
+                    if index > 0 {
+                        spans.push(" · ".dim());
+                    }
+                    spans.extend(hint.spans.clone());
+                }
+                Line::from(spans)
+            }),
+            width,
+        );
         Some(TranscriptFooter {
             text: text.into(),
             cursor_column: None,
-            is_interactive: self.is_activity_focused(),
+            is_interactive: true,
         })
     }
 }

@@ -19,7 +19,7 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SkillsConfigWriteParams;
 use codex_app_server_protocol::SkillsConfigWriteResponse;
 use codex_config::default_project_root_markers;
-use codex_config::loader::find_project_root;
+use codex_config::loader::discover_project_root;
 use codex_config::loader::normalized_project_trust_keys;
 use codex_config::loader::project_trust_key;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
@@ -31,6 +31,7 @@ use codex_protocol::config_types::TrustLevel;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathConvention;
+use codex_utils_path_uri::PathUri;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
 use serde_json::Value as JsonValue;
@@ -50,6 +51,7 @@ pub(crate) struct RemoteProjectTrust {
     pub trust_level: Option<TrustLevel>,
     pub cwd: PathBuf,
     pub trust_target: PathBuf,
+    pub trust_key: String,
 }
 
 pub(crate) fn replace_config_value(key_path: impl Into<String>, value: JsonValue) -> ConfigEdit {
@@ -100,28 +102,6 @@ pub(crate) fn build_model_selection_edits(
         replace_config_value("model", serde_json::json!(model)),
         effort_edit,
     ]
-}
-
-pub(crate) fn build_provider_model_selection_edits(
-    provider_id: &str,
-    model: &str,
-    effort: Option<impl ToString>,
-    harness: Option<&str>,
-) -> Vec<ConfigEdit> {
-    let mut edits = vec![replace_config_value(
-        "model_provider",
-        serde_json::json!(provider_id),
-    )];
-    edits.extend(build_model_selection_edits(model, effort));
-    edits.push(build_harness_selection_edit(harness));
-    edits
-}
-
-pub(crate) fn build_harness_selection_edit(harness: Option<&str>) -> ConfigEdit {
-    harness.map_or_else(
-        || clear_config_value("harness"),
-        |harness| replace_config_value("harness", serde_json::json!(harness)),
-    )
 }
 
 pub(crate) fn build_service_tier_selection_edits(service_tier: Option<&str>) -> Vec<ConfigEdit> {
@@ -216,12 +196,28 @@ pub(crate) async fn read_effective_config(
         .wrap_err("config/read failed in TUI")
 }
 
+pub(crate) async fn read_mcp_servers(
+    handle: &AppServerRequestHandle,
+    cwd: String,
+) -> Result<serde_json::Map<String, JsonValue>> {
+    let mut response = read_effective_config(handle.clone(), cwd).await?;
+    Ok(match response.config.additional.remove("mcp_servers") {
+        Some(JsonValue::Object(servers)) => servers,
+        _ => serde_json::Map::new(),
+    })
+}
+
 pub(crate) async fn read_remote_project_trust(
     request_handle: AppServerRequestHandle,
     cwd: &Path,
     host: ProjectTrustHost,
 ) -> Result<Option<RemoteProjectTrust>> {
-    let cwd_string = cwd.to_string_lossy().into_owned();
+    let cwd_string = cwd
+        .to_str()
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!("Cannot check folder trust: directory path is not valid UTF-8")
+        })?
+        .to_owned();
     let cwd = match LegacyAppPathString::from_string(cwd_string.clone()).to_inferred_path_uri() {
         Some(cwd) => cwd,
         None => {
@@ -294,17 +290,25 @@ pub(crate) async fn read_remote_project_trust(
                     .min_by_key(|(path, _)| *path)
             })
     };
+    let mut projectless = false;
+    let mut git_trust_root = None;
     let local_roots = if host == ProjectTrustHost::Local && project_layers.is_empty() {
         let cwd = AbsolutePathBuf::from_absolute_path(&cwd)?;
         let markers = serde_json::from_value::<Option<Vec<String>>>(
             response["config"]["project_root_markers"].clone(),
         )?
         .unwrap_or_else(default_project_root_markers);
-        let project_root = find_project_root(LOCAL_FS.as_ref(), &cwd, &markers).await?;
-        let git_root = resolve_root_git_project_for_trust(LOCAL_FS.as_ref(), &cwd).await;
+        let project_root = discover_project_root(LOCAL_FS.as_ref(), &cwd, &markers).await?;
+        git_trust_root = resolve_root_git_project_for_trust(LOCAL_FS.as_ref(), &cwd).await;
+        projectless = project_root.is_none()
+            && discover_project_root(LOCAL_FS.as_ref(), &cwd, &default_project_root_markers())
+                .await?
+                .is_none();
         Some((
-            normalized_project_trust_keys(project_root.as_path()),
-            git_root.map(|root| normalized_project_trust_keys(root.as_path())),
+            normalized_project_trust_keys(project_root.as_ref().unwrap_or(&cwd).as_path()),
+            git_trust_root
+                .as_ref()
+                .map(|root| normalized_project_trust_keys(root.as_path())),
         ))
     } else {
         None
@@ -367,6 +371,7 @@ pub(crate) async fn read_remote_project_trust(
         });
     if !explicitly_untrusted
         && (trust_level == Some(TrustLevel::Trusted)
+            || trust_level.is_none() && projectless
             || (trust_level.is_none()
                 && disabled_project.is_none()
                 && project_layers
@@ -392,6 +397,31 @@ pub(crate) async fn read_remote_project_trust(
         ));
     }
 
+    // A folded trust key may name the worktree instead of the main checkout.
+    // Keep the original Git root for display and the selected key for persistence.
+    let mut display_target = PathBuf::from(trust_target);
+    if host == ProjectTrustHost::Local
+        && LegacyAppPathString::from_string(trust_target)
+            .to_inferred_path_uri()
+            .as_ref()
+            == Some(&cwd_uri)
+    {
+        if local_roots.is_none() {
+            git_trust_root = resolve_root_git_project_for_trust(
+                LOCAL_FS.as_ref(),
+                &AbsolutePathBuf::from_absolute_path(&cwd)?,
+            )
+            .await;
+        }
+        if let Some(root) = git_trust_root
+            && PathUri::from_abs_path(&root) == cwd_uri
+            && (root.as_path() != Path::new(&cwd)
+                || codex_utils_path::paths_match_after_normalization(&cwd, trust_target))
+        {
+            display_target = root.into();
+        }
+    }
+
     Ok(Some(RemoteProjectTrust {
         trust_level: if explicitly_untrusted {
             Some(TrustLevel::Untrusted)
@@ -399,15 +429,19 @@ pub(crate) async fn read_remote_project_trust(
             trust_level
         },
         cwd: PathBuf::from(&cwd),
-        trust_target: PathBuf::from(trust_target),
+        trust_target: display_target,
+        trust_key: trust_target.to_owned(),
     }))
 }
 
 pub(crate) async fn write_skill_enabled(
     request_handle: AppServerRequestHandle,
-    path: AbsolutePathBuf,
+    path: PathUri,
     enabled: bool,
 ) -> Result<()> {
+    // TODO(anp): Support foreign skill paths through skills/config/write and persisted config.
+    // Both still require host-native paths, so retain that restriction here.
+    let path = path.to_abs_path()?;
     let request_id = RequestId::String(format!("tui-skill-config-write-{}", Uuid::new_v4()));
     let _: SkillsConfigWriteResponse = request_handle
         .request_typed(ClientRequest::SkillsConfigWrite {
@@ -427,13 +461,44 @@ pub(crate) async fn write_skill_enabled(
 #[path = "config_update_tests.rs"]
 mod tests;
 
+/// Settings and layer kinds used by the TUI; ignore server-native paths and origins.
+#[derive(serde::Deserialize)]
+pub(crate) struct EffectiveConfig {
+    pub config: codex_app_server_protocol::Config,
+    pub layers: Option<Vec<JsonValue>>,
+}
+
+pub(crate) async fn read_effective_config_with_layers(
+    request_handle: &AppServerRequestHandle,
+    cwd: String,
+) -> Result<EffectiveConfig> {
+    read_effective_config_with_optional_layers(request_handle, cwd, /*include_layers*/ true).await
+}
+
+pub(crate) async fn read_effective_config_with_optional_layers(
+    request_handle: &AppServerRequestHandle,
+    cwd: String,
+    include_layers: bool,
+) -> Result<EffectiveConfig> {
+    request_handle
+        .request_typed(ClientRequest::ConfigRead {
+            request_id: RequestId::String(format!("tui-config-read-{}", Uuid::new_v4())),
+            params: ConfigReadParams {
+                include_layers,
+                cwd: Some(cwd),
+            },
+        })
+        .await
+        .wrap_err("config/read failed in TUI")
+}
+
 /// Read effective server settings, retaining compatibility with servers without config/read.
 pub(crate) async fn read_effective_config_if_supported(
     request_handle: AppServerRequestHandle,
     cwd: &Path,
-) -> Result<Option<codex_app_server_protocol::Config>> {
-    match read_effective_config(request_handle, cwd.display().to_string()).await {
-        Ok(response) => Ok(Some(response.config)),
+) -> Result<Option<EffectiveConfig>> {
+    match read_effective_config_with_layers(&request_handle, cwd.display().to_string()).await {
+        Ok(response) => Ok(Some(response)),
         Err(err)
             if matches!(
                 err.downcast_ref::<TypedRequestError>(),

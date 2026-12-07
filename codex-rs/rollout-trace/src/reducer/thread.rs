@@ -7,6 +7,7 @@
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use anyhow::ensure;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -41,6 +42,7 @@ impl TraceReducer {
 
         let metadata = metadata_payload
             .as_ref()
+            .filter(|p| p.capture.is_complete())
             .map(|payload| self.thread_started_metadata(payload))
             .transpose()?;
         let spawn = metadata
@@ -78,6 +80,12 @@ impl TraceReducer {
                 task_name,
                 agent_role,
             }
+        } else if thread_id != self.rollout.root_thread_id
+            && metadata_payload
+                .as_ref()
+                .is_some_and(|p| !p.capture.is_complete())
+        {
+            AgentOrigin::Unknown
         } else {
             AgentOrigin::Root
         };
@@ -98,8 +106,34 @@ impl TraceReducer {
                 },
                 default_model,
                 conversation_item_ids: Vec::new(),
+                internal_chat_message_metadata_passthrough: Default::default(),
             },
         );
+        Ok(())
+    }
+
+    /// Reopens a known thread after eviction, preserving its identity and history.
+    pub(super) fn resume_thread(&mut self, thread_id: &str, seq: RawEventSeq) -> Result<()> {
+        let thread = self.thread_mut(thread_id).with_context(|| {
+            format!(
+                "cannot resume thread {thread_id}: it was not started in this trace; resuming threads from an earlier trace is not supported"
+            )
+        })?;
+        ensure!(
+            thread.execution.ended_seq.is_some(),
+            "resumed thread {thread_id} has not ended"
+        );
+        thread.execution.ended_at_unix_ms = None;
+        thread.execution.ended_seq = None;
+        thread.execution.status = ExecutionStatus::Running;
+        // Reload creates fresh cell and process namespaces. Historical objects
+        // remain, but their runtime handles must not resolve in the new session.
+        self.last_thread_resume_seq
+            .insert(thread_id.to_owned(), seq);
+        self.code_cell_ids_by_runtime
+            .retain(|(owner, _), _| owner != thread_id);
+        self.terminal_ids_by_process
+            .retain(|(owner, _), _| owner != thread_id);
         Ok(())
     }
 
@@ -205,10 +239,10 @@ impl TraceReducer {
     }
 
     fn thread_started_metadata(
-        &self,
+        &mut self,
         metadata_payload: &RawPayloadRef,
     ) -> Result<ThreadStartedMetadata> {
-        let value = self.read_payload_json(metadata_payload)?;
+        let value = self.payload_reader.read_json(metadata_payload)?;
         serde_json::from_value(value)
             .with_context(|| format!("parse thread metadata {}", metadata_payload.raw_payload_id))
     }

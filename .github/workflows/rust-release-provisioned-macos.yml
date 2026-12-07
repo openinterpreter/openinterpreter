@@ -11,6 +11,11 @@ name: Provisioned macOS CLI candidate
 
 on:
   workflow_call:
+    inputs:
+      build-systems:
+        description: Release build systems selected during tag validation, as a JSON array.
+        type: string
+        default: '["cargo"]'
 
 permissions:
   contents: read
@@ -20,7 +25,7 @@ env:
 
 jobs:
   sign:
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true'
+    if: ${{ github.repository == 'openai/codex' && (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v') && vars.CODEX_PROVISIONED_MACOS_CANDIDATE == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment:
@@ -32,9 +37,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(inputs.build-systems) }}
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     env:
       TARGET: ${{ matrix.target }}
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
       PROVISIONED_MACOS: "true"
       PROFILE_SHA256: ${{ secrets.CODEX_CLI_PROVISIONING_PROFILE_SHA256 }}
       CERTIFICATE_SHA256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 }}
@@ -62,7 +69,7 @@ jobs:
             --certificate-sha256 "$CERTIFICATE_SHA256" --team-id "$TEAM_ID"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: standard
       - name: Extract the verified package from this tag-release run
         run: |
@@ -71,7 +78,7 @@ jobs:
           import os
           import tarfile
           from pathlib import Path
-          with tarfile.open(f"standard/codex-package-{os.environ['TARGET']}.tar.gz") as archive:
+          with tarfile.open(f"standard/codex-package-{os.environ['TARGET']}{os.environ['ARTIFACT_SUFFIX']}.tar.gz") as archive:
               archive.extractall("package", filter="data")
           metadata = json.loads(Path("package/codex-package.json").read_text())
           if metadata["target"] != os.environ["TARGET"]:
@@ -91,6 +98,10 @@ jobs:
           key-name: ${{ secrets.AKV_CODESIGN_KEY_NAME }}
           key-version: ${{ secrets.AKV_CODESIGN_KEY_VERSION || '' }}
           certificate-sha256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 }}
+          signer-service-enabled: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENABLED || 'false' }}
+          signer-service-endpoint: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_ENDPOINT }}
+          signer-service-purpose: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_PURPOSE }}
+          signer-service-key-id: ${{ vars.CODEX_PUBLIC_MACOS_SIGNER_SERVICE_KEY_ID }}
       - name: Sign and notarize the provisioned bundle
         env:
           APPLE_NOTARIZATION_AKV_KEY_NAME: ${{ secrets.AKV_NOTARIZATION_KEY_NAME }}
@@ -100,24 +111,25 @@ jobs:
             --profile "$RUNNER_TEMP/codex-cli.provisionprofile" --profile-sha256 "$PROFILE_SHA256" \
             --certificate-sha256 "$CERTIFICATE_SHA256" --team-id "$TEAM_ID"
           mkdir signed
-          tar -czf "signed/codex-provisioned-package-$TARGET.tar.gz" -C package \
+          tar -czf "signed/codex-provisioned-package-$TARGET$ARTIFACT_SUFFIX.tar.gz" -C package \
             bin codex-resources codex-path codex-package.json CodexCLI.app
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: provisioned-macos-signed-candidate-${{ matrix.target }}
+          name: provisioned-macos-signed-candidate-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: signed/*.tar.gz
           if-no-files-found: error
       - name: Retain signing reports
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: provisioned-macos-signing-reports-${{ matrix.target }}
+          name: provisioned-macos-signing-reports-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: signing-verification/
           if-no-files-found: warn
 
   verify:
+    if: github.repository == 'openai/codex'
     needs: sign
-    runs-on: macos-15-xlarge
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     environment:
       name: codesigning
@@ -129,9 +141,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        build-system: ${{ fromJSON(inputs.build-systems) }}
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15-xlarge
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
     env:
       TARGET: ${{ matrix.target }}
+      ARTIFACT_SUFFIX: ${{ matrix.build-system == 'bazel' && '-bazel' || '' }}
       PROVISIONED_MACOS: "true"
       PROFILE_SHA256: ${{ secrets.CODEX_CLI_PROVISIONING_PROFILE_SHA256 }}
       CERTIFICATE_SHA256: ${{ secrets.AKV_CODESIGN_CERTIFICATE_SHA256 }}
@@ -145,7 +164,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: provisioned-macos-signed-candidate-${{ matrix.target }}
+          name: provisioned-macos-signed-candidate-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: signed
       - name: Extract candidate and load independent verification profile
         env:
@@ -158,7 +177,7 @@ jobs:
           from pathlib import Path
           profile = Path(os.environ["RUNNER_TEMP"]) / "codex-cli.provisionprofile"
           profile.write_bytes(base64.b64decode("".join(os.environ["PROFILE_BASE64"].split()), validate=True))
-          with tarfile.open(f"signed/codex-provisioned-package-{os.environ['TARGET']}.tar.gz") as archive:
+          with tarfile.open(f"signed/codex-provisioned-package-{os.environ['TARGET']}{os.environ['ARTIFACT_SUFFIX']}.tar.gz") as archive:
               archive.extractall("package", filter="data")
           PY
       - name: Verify signatures, profile, architecture, stapling and Gatekeeper
@@ -172,20 +191,20 @@ jobs:
           spctl --assess --type execute --verbose=4 package/CodexCLI.app
           python3 .github/scripts/macos-signing/sign_macos_cli_package.py verify package "${profile_args[@]}"
           mkdir verified
-          tar -czf "verified/codex-provisioned-package-$TARGET.tar.gz" -C package \
+          tar -czf "verified/codex-provisioned-package-$TARGET$ARTIFACT_SUFFIX.tar.gz" -C package \
             bin codex-resources codex-path codex-package.json CodexCLI.app
-          (cd verified && shasum -a 256 "codex-provisioned-package-$TARGET.tar.gz" > SHA256SUMS)
+          (cd verified && shasum -a 256 "codex-provisioned-package-$TARGET$ARTIFACT_SUFFIX.tar.gz" > SHA256SUMS)
       - uses: ./.github/actions/setup-ci
-      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
-          version: "0.11.3"
+          version: "0.13.5"
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.target }}-app-server
+          name: ${{ matrix.target }}-app-server${{ env.ARTIFACT_SUFFIX }}
           path: app-server
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ matrix.target }}-symbols
+          name: ${{ matrix.target }}-symbols${{ env.ARTIFACT_SUFFIX }}
           path: symbols
       - name: Test the exact verified package, including sandboxed code mode
         working-directory: scripts/codex_package/smoke_tests
@@ -195,20 +214,20 @@ jobs:
           # This repackaging does not change debug code. The normal release's
           # primary symbols omit app-server symbols, so skip symbol-only tests.
           uv run --frozen pytest -v --compression gzip --package-target "$TARGET" \
-            --cli-archive "$CODEX_REPO_ROOT/verified/codex-provisioned-package-$TARGET.tar.gz" \
-            --app-server-archive "$CODEX_REPO_ROOT/app-server/codex-app-server-package-$TARGET.tar.gz" \
-            --symbols-archive "$CODEX_REPO_ROOT/symbols/codex-symbols-$TARGET.tar.gz" \
+            --cli-archive "$CODEX_REPO_ROOT/verified/codex-provisioned-package-$TARGET$ARTIFACT_SUFFIX.tar.gz" \
+            --app-server-archive "$CODEX_REPO_ROOT/app-server/codex-app-server-package-$TARGET$ARTIFACT_SUFFIX.tar.gz" \
+            --symbols-archive "$CODEX_REPO_ROOT/symbols/codex-symbols-$TARGET$ARTIFACT_SUFFIX.tar.gz" \
             test_codex_package.py -k 'not debug_symbols'
       - name: Retain verified candidate only after package tests pass
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: provisioned-macos-verified-candidate-${{ matrix.target }}
+          name: provisioned-macos-verified-candidate-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: verified/*
           if-no-files-found: error
       - name: Retain verification reports
         if: always()
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: provisioned-macos-verification-reports-${{ matrix.target }}
+          name: provisioned-macos-verification-reports-${{ matrix.target }}${{ env.ARTIFACT_SUFFIX }}
           path: signing-verification/
           if-no-files-found: warn

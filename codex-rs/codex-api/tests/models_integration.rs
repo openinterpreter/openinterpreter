@@ -18,6 +18,8 @@ use http::Method;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
@@ -28,7 +30,9 @@ use wiremock::matchers::path;
 struct DummyAuth;
 
 impl AuthProvider for DummyAuth {
-    fn add_auth_headers(&self, _headers: &mut HeaderMap) {}
+    fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), codex_api::AuthError> {
+        Ok(())
+    }
 }
 
 fn provider(base_url: &str) -> Provider {
@@ -53,7 +57,7 @@ async fn invalid_models_response_reports_bounded_decode_metadata() {
     let server = MockServer::start().await;
     for (body, category, column_offset) in [
         (
-            json!({ "data": [{ "id": "private-model" }] }).to_string(),
+            json!({ "object": "list", "data": [{ "id": "private-model" }] }).to_string(),
             "Data",
             0,
         ),
@@ -139,8 +143,6 @@ async fn models_client_hits_models_endpoint() {
             include_skills_usage_instructions: false,
             include_plugin_usage_instructions: false,
             include_apps_usage_instructions: false,
-            supports_reasoning_summaries: false,
-            reasoning_control: Default::default(),
             supports_reasoning_summary_parameter: true,
             default_reasoning_summary: ReasoningSummary::Auto,
             support_verbosity: false,
@@ -157,8 +159,8 @@ async fn models_client_hits_models_endpoint() {
             effective_context_window_percent: 95,
             experimental_supported_tools: Vec::new(),
             input_modalities: default_input_modalities(),
-            used_fallback_model_metadata: false,
             supports_search_tool: false,
+            deferred_message_user_tools: true,
             supports_experimental_context: false,
             use_responses_lite: false,
             supports_reasoning_effort_updates: true,
@@ -170,6 +172,8 @@ async fn models_client_hits_models_endpoint() {
             tool_mode: None,
             multi_agent_version: None,
             multi_agent_reasoning_effort: None,
+            multi_agent_tools_in_code_mode: None,
+            code_mode_all_tools_schema: None,
         }],
     };
 
@@ -213,4 +217,86 @@ async fn models_client_hits_models_endpoint() {
     assert_eq!(received.len(), 1);
     assert_eq!(received[0].method, Method::GET.as_str());
     assert_eq!(received[0].url.path(), "/api/codex/models");
+}
+
+#[derive(Default)]
+struct Dispatches(AtomicUsize);
+
+impl codex_api::RequestTelemetry for Dispatches {
+    fn on_dispatch(&self) {
+        self.0.fetch_add(/*val*/ 1, Ordering::Relaxed);
+    }
+
+    fn on_request(
+        &self,
+        _attempt: u64,
+        _status: Option<http::StatusCode>,
+        _error: Option<&codex_api::TransportError>,
+        _duration: std::time::Duration,
+    ) {
+    }
+}
+
+/// Each retry represents another dispatched GET for a single catalog lookup.
+#[tokio::test]
+async fn dispatch_telemetry_counts_retried_models_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let transport =
+        ReqwestTransport::from_http_client(HttpClientBuilder::new().build_direct().unwrap());
+    let provider = provider(&server.uri());
+    let url = ModelsClient::<ReqwestTransport>::request_url(&provider, "0.1.0");
+    let dispatches = Arc::new(Dispatches::default());
+    let client = ModelsClient::new(transport, provider, Arc::new(DummyAuth))
+        .with_telemetry(Some(dispatches.clone()));
+    client
+        .list_models(
+            url,
+            HeaderMap::new(),
+            /*response_body_limit_bytes*/ None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dispatches.0.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn auth_failure_before_transport_does_not_count_as_a_models_get_attempt() {
+    struct FailingAuth;
+    impl AuthProvider for FailingAuth {
+        fn add_auth_headers(&self, _headers: &mut HeaderMap) -> Result<(), codex_api::AuthError> {
+            Err(codex_api::AuthError::Build(
+                "cannot authenticate".to_owned(),
+            ))
+        }
+    }
+
+    let server = MockServer::start().await;
+    let provider = provider(&server.uri());
+    let url = ModelsClient::<ReqwestTransport>::request_url(&provider, "0.1.0");
+    let transport =
+        ReqwestTransport::from_http_client(HttpClientBuilder::new().build_direct().unwrap());
+    let dispatches = Arc::new(Dispatches::default());
+    let client = ModelsClient::new(transport, provider, Arc::new(FailingAuth))
+        .with_telemetry(Some(dispatches.clone()));
+    let error = client
+        .list_models(
+            url,
+            HeaderMap::new(),
+            /*response_body_limit_bytes*/ None,
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        codex_api::ApiError::Transport(codex_api::TransportError::Build(_))
+    ));
+    assert_eq!(dispatches.0.load(Ordering::Relaxed), 0);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

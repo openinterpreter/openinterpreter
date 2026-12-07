@@ -7,6 +7,7 @@ use crate::skills_helpers::skill_description;
 use crate::skills_helpers::skill_display_name;
 use crate::task_mentions::MAX_TASK_TITLE_CHARS;
 use crate::task_mentions::TaskMention;
+use crate::thread_label::ThreadLabelStyle;
 
 use super::candidate::Candidate;
 use super::candidate::MentionType;
@@ -48,12 +49,9 @@ pub(crate) fn build_search_catalog(
         Candidate {
             display_name: title.clone(),
             description: (!task.cwd.is_empty()).then(|| task.cwd.clone()),
-            search_terms: vec![
-                title.clone(),
-                task.cwd.chars().take(MAX_TASK_TITLE_CHARS).collect(),
-                task.snippet.chars().take(MAX_TASK_TITLE_CHARS).collect(),
-            ],
+            search_terms: Vec::new(),
             mention_type: MentionType::Task,
+            label_style: task.label_style,
             selection: Selection::Tool {
                 insert_text: format!("@{title}"),
                 path: Some(format!("thread://{}", task.thread_id)),
@@ -78,9 +76,10 @@ fn skill_candidate(skill: &SkillMetadata) -> Candidate {
         description,
         search_terms,
         mention_type: MentionType::Skill,
+        label_style: ThreadLabelStyle::Plain,
         selection: Selection::Tool {
             insert_text: format!("${skill_name}"),
-            path: Some(skill.path.to_string_lossy().into_owned()),
+            path: Some(skill.path.as_str().to_owned()),
         },
     }
 }
@@ -104,6 +103,7 @@ fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
         description: plugin_description(plugin),
         search_terms,
         mention_type: MentionType::Plugin,
+        label_style: ThreadLabelStyle::Plain,
         selection: Selection::Tool {
             insert_text: format!("@{mention_name}"),
             path: Some(format!("plugin://{}", plugin.config_name)),
@@ -130,6 +130,21 @@ fn plugin_mention_name(plugin_name: &str, display_name: &str) -> String {
             }
         }
         return result;
+    }
+
+    // Generated app IDs have no useful words to title-case; use a bounded mention label instead.
+    if let Some(app_id) = plugin_name.strip_prefix("app-")
+        && app_id.len() == 32
+        && app_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && (1..=64).contains(&display_name.len())
+        && display_name
+            .bytes()
+            .all(crate::mention_codec::is_mention_name_char)
+        && !crate::mention_codec::is_common_env_var(display_name)
+    {
+        return display_name.to_owned();
     }
 
     title_case_plugin_name(plugin_name)
@@ -242,6 +257,34 @@ mod tests {
             plugin_mention_name("google_calendar", "Google Calendar"),
             "Google_Calendar"
         );
+        assert_eq!(
+            plugin_mention_name(
+                "app-6a6b12e06c5c8191ac5d5252fa5f92c8",
+                "app_6a6b12e06c5c8191ac5d5252fa5f92c8"
+            ),
+            "app-6a6b12e06c5c8191ac5d5252fa5f92c8"
+        );
+    }
+
+    #[test]
+    fn generated_app_mentions_use_bounded_display_names() {
+        let plugin_name = "app-6a6b12e06c5c8191ac5d5252fa5f92c8";
+        for display_name in ["Postman", "foo-bar_baz", &"a".repeat(64)] {
+            assert_eq!(plugin_mention_name(plugin_name, display_name), display_name);
+        }
+        for display_name in [
+            "",
+            "Foo Bar",
+            "Café",
+            "PATH",
+            "XDG_CONFIG_HOME",
+            &"a".repeat(65),
+        ] {
+            assert_eq!(
+                plugin_mention_name(plugin_name, display_name),
+                "App-6a6b12e06c5c8191ac5d5252fa5f92c8"
+            );
+        }
     }
 
     #[test]
@@ -251,5 +294,19 @@ mod tests {
             plugin_mention_name("browser-use", "Browser Use"),
             "Browser-Use"
         );
+        for (plugin_name, expected) in [
+            ("1vault", "1vault"),
+            ("app-short", "App-Short"),
+            (
+                "app-6a6b12e06c5c8191ac5d5252fa5f92cg",
+                "App-6a6b12e06c5c8191ac5d5252fa5f92cg",
+            ),
+            (
+                "app-6A6B12E06C5C8191AC5D5252FA5F92C8",
+                "App-6A6B12E06C5C8191AC5D5252FA5F92C8",
+            ),
+        ] {
+            assert_eq!(plugin_mention_name(plugin_name, "Vault"), expected);
+        }
     }
 }

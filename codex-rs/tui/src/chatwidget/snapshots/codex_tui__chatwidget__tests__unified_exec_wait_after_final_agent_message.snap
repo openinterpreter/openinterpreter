@@ -1,9 +1,11 @@
 ---
 source: tui/src/chatwidget/tests/exec_flow.rs
-expression: normalize_completion_timestamps(& (combined))
+expression: combined
 ---
+$ cargo test -p codex-core
+
 • Waited for background terminal · cargo test -p codex-core
 
 • Final response.
 
-  [completion time]
+  Worked for [duration] • [completion time]

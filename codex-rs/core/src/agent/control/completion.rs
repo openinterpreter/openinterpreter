@@ -1,18 +1,22 @@
-//! Delivers terminal child results and completion activity to the agent tree.
+//! Delivers completion activity and errors. V2 also forwards successful results.
 //!
 //! Sessions capture terminal state; the controller owns routing and queue-only delivery.
-//! Delivery remains best effort, with tracing recorded only after the parent accepts it.
+//! Unconsumed results remain available to the source writer through graceful suspension.
 
 use super::LocalAgentControl;
 use crate::TurnStartOptions;
 use crate::agent::api::AgentTurnOutcome;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
+use crate::session_prefix::format_guardian_interruption_message;
 use crate::session_prefix::format_inter_agent_completion_message;
 use codex_protocol::AgentPath;
+use codex_protocol::ResponseItemId;
 use codex_protocol::items::SubAgentActivityItem;
 use codex_protocol::protocol::AgentStatus;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::InterAgentCommunication;
+use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentActivityKind;
 use codex_protocol::protocol::SubAgentSource;
@@ -25,6 +29,7 @@ impl LocalAgentControl {
     pub(crate) async fn notify_parent_of_terminal_turn(
         &self,
         outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
         trace: &ThreadTraceContext,
     ) {
         let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -50,7 +55,7 @@ impl LocalAgentControl {
         {
             let initiating_thread_id = match outcome.initiating_agent_path.as_ref() {
                 Some(initiating_agent_path) if initiating_agent_path != &parent_agent_path => {
-                    self.resolve_agent_reference(
+                    self.runtime.resolve_agent_reference(
                         outcome.thread_id,
                         &outcome.source,
                         initiating_agent_path.as_str(),
@@ -71,6 +76,8 @@ impl LocalAgentControl {
                         initiating_thread_id,
                         parent_turn_id,
                         SubAgentActivityItem {
+                            model: None,
+                            reasoning_effort: None,
                             id: format!("subagent-completed-{}", outcome.turn_id),
                             kind: SubAgentActivityKind::Completed,
                             agent_thread_id: outcome.thread_id,
@@ -85,34 +92,53 @@ impl LocalAgentControl {
             }
         }
 
-        let Some(message) = format_inter_agent_completion_message(
-            parent_agent_path.clone(),
-            child_agent_path.clone(),
-            &status,
-        ) else {
+        let message = match (&status, outcome.error_info) {
+            // V3 workers report successful results themselves.
+            (AgentStatus::Completed(_), _) if version == MultiAgentVersion::V3 => return,
+            (AgentStatus::Errored(error), Some(CodexErrorInfo::TooManyDenials)) => {
+                Some(format_guardian_interruption_message(
+                    parent_agent_path.clone(),
+                    child_agent_path.clone(),
+                    error,
+                ))
+            }
+            _ => format_inter_agent_completion_message(
+                parent_agent_path.clone(),
+                child_agent_path.clone(),
+                &status,
+            ),
+        };
+        let Some(message) = message else {
             return;
         };
-        // `communication` owns the message. Keep a second copy only when the
-        // recorder will actually need it after parent delivery succeeds.
         let trace_message = trace.is_enabled().then(|| message.clone());
-        let communication = InterAgentCommunication::new(
+        let mut communication = InterAgentCommunication::new(
             child_agent_path.clone(),
             parent_agent_path,
             Vec::new(),
             message,
             /*trigger_turn*/ false,
         );
-        let context =
-            AgentCommunicationContext::new(AgentCommunicationKind::Result, outcome.thread_id);
-        if let Err(err) = self
+        communication.id = Some(ResponseItemId::with_suffix("amsg", uuid::Uuid::now_v7()));
+        let delivery = self
             .send_inter_agent_communication(
                 parent_thread_id,
                 communication,
-                context,
+                AgentCommunicationContext::new(AgentCommunicationKind::Result, outcome.thread_id),
                 TurnStartOptions::default(),
             )
-            .await
-        {
+            .await;
+        if let Some(metrics) = codex_otel::global() {
+            let _ = metrics.counter(
+                "codex.multi_agent.result_delivery",
+                /*inc*/ 1,
+                &[(
+                    "outcome",
+                    if delivery.is_ok() { "queued" } else { "failed" },
+                )],
+            );
+        }
+        if let Err(err) = delivery {
             debug!("failed to notify parent thread {parent_thread_id}: {err}");
             return;
         }

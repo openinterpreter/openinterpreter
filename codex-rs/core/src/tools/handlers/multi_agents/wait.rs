@@ -1,17 +1,16 @@
 use super::*;
+use crate::agent::control::StatusSubscription;
 use crate::agent::status::is_final;
-use crate::session::session::Session;
 use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v1;
+use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_tools::ToolSpec;
 use futures::FutureExt;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch::Receiver;
 use tokio::time::Instant;
 
 use tokio::time::timeout_at;
@@ -43,10 +42,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
         )
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -66,12 +62,23 @@ impl Handler {
         let arguments = function_arguments(payload)?;
         let args: WaitArgs = parse_arguments(&arguments)?;
         let receiver_thread_ids = parse_agent_id_targets(args.targets)?;
+        let local_agent_control = session
+            .services
+            .local_agent_runtime
+            .control(session.session_id());
+        let mut threads = Vec::with_capacity(receiver_thread_ids.len());
         let mut receiver_agents = Vec::with_capacity(receiver_thread_ids.len());
         let mut target_by_thread_id = HashMap::with_capacity(receiver_thread_ids.len());
         for receiver_thread_id in &receiver_thread_ids {
-            let agent_metadata = session
-                .services
-                .agent_control
+            let thread = local_agent_control
+                .owned_live_thread(*receiver_thread_id)
+                .await;
+            let authorized = thread.is_ok();
+            threads.push(thread);
+            if !authorized {
+                continue;
+            }
+            let agent_metadata = local_agent_control
                 .get_agent_metadata(*receiver_thread_id)
                 .unwrap_or_default();
             target_by_thread_id.insert(
@@ -103,11 +110,14 @@ impl Handler {
             .emit_turn_item_started(
                 &turn,
                 &TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                    id: call_id.clone(),
+                    id: call_id.to_string(),
                     tool: CollabAgentTool::Wait,
                     status: CollabAgentToolCallStatus::InProgress,
                     sender_thread_id: session.thread_id,
-                    receiver_thread_ids: receiver_thread_ids.clone(),
+                    receiver_thread_ids: receiver_agents
+                        .iter()
+                        .map(|agent| agent.thread_id)
+                        .collect(),
                     receiver_agents: receiver_agents.clone(),
                     prompt: None,
                     model: None,
@@ -119,35 +129,43 @@ impl Handler {
 
         let mut status_rxs = Vec::with_capacity(receiver_thread_ids.len());
         let mut initial_final_statuses = Vec::new();
-        for id in &receiver_thread_ids {
-            match session.services.agent_control.subscribe_status(*id).await {
-                Ok(rx) => {
-                    let status = rx.borrow().clone();
+        for (id, thread) in receiver_thread_ids.iter().zip(threads) {
+            let subscription = async {
+                let mut updates = local_agent_control.subscribe_thread_status(thread?).await;
+                let initial = updates
+                    .next()
+                    .await
+                    .transpose()?
+                    .ok_or(CodexErr::InternalAgentDied)?;
+                Ok::<_, CodexErr>((initial, updates))
+            }
+            .await;
+            match subscription {
+                Ok((initial, updates)) => {
+                    let status = initial.status().cloned().unwrap_or(AgentStatus::NotFound);
                     if is_final(&status) {
                         initial_final_statuses.push((*id, status));
                     }
-                    status_rxs.push((*id, rx));
+                    status_rxs.push((*id, updates));
                 }
                 Err(err) if matches!(err.details(), CodexErrorDetails::ThreadNotFound(_)) => {
                     initial_final_statuses.push((*id, AgentStatus::NotFound));
                 }
                 Err(err) => {
-                    let mut statuses = HashMap::with_capacity(1);
-                    statuses.insert(*id, session.services.agent_control.get_status(*id).await);
                     session
                         .emit_turn_item_completed(
                             &turn,
                             TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                                id: call_id.clone(),
+                                id: call_id.to_string(),
                                 tool: CollabAgentTool::Wait,
-                                status: wait_tool_call_status(&statuses),
+                                status: CollabAgentToolCallStatus::Failed,
                                 sender_thread_id: session.thread_id,
-                                receiver_thread_ids: statuses.keys().copied().collect(),
-                                receiver_agents: wait_receiver_agents(&statuses, &receiver_agents),
+                                receiver_thread_ids: Vec::new(),
+                                receiver_agents: Vec::new(),
                                 prompt: None,
                                 model: None,
                                 reasoning_effort: None,
-                                agents_states: statuses,
+                                agents_states: Default::default(),
                             }),
                         )
                         .await;
@@ -161,26 +179,27 @@ impl Handler {
         } else {
             let mut futures = FuturesUnordered::new();
             for (id, rx) in status_rxs.into_iter() {
-                let session = session.clone();
-                futures.push(wait_for_final_status(session, id, rx));
+                futures.push(wait_for_final_status(id, rx));
             }
             let mut results = Vec::new();
             let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
             loop {
                 match timeout_at(deadline, futures.next()).await {
-                    Ok(Some(Some(result))) => {
+                    Ok(Some(Ok(Some(result)))) => {
                         results.push(result);
                         break;
                     }
-                    Ok(Some(None)) => continue,
+                    Ok(Some(Ok(None))) => continue,
+                    Ok(Some(Err(err))) => return Err(err),
                     Ok(None) | Err(_) => break,
                 }
             }
             if !results.is_empty() {
                 loop {
                     match futures.next().now_or_never() {
-                        Some(Some(Some(result))) => results.push(result),
-                        Some(Some(None)) => continue,
+                        Some(Some(Ok(Some(result)))) => results.push(result),
+                        Some(Some(Ok(None))) => continue,
+                        Some(Some(Err(err))) => return Err(err),
                         Some(None) | None => break,
                     }
                 }
@@ -189,15 +208,17 @@ impl Handler {
         };
 
         let timed_out = statuses.is_empty();
-        let statuses_by_id = statuses.clone().into_iter().collect::<HashMap<_, _>>();
+        let mut statuses_by_id = statuses.clone().into_iter().collect::<HashMap<_, _>>();
+        let status = wait_tool_call_status(&statuses_by_id);
+        statuses_by_id.retain(|id, status| {
+            target_by_thread_id.contains_key(id) && !matches!(status, AgentStatus::NotFound)
+        });
         let result = WaitAgentResult {
             status: statuses
                 .into_iter()
-                .filter_map(|(thread_id, status)| {
-                    target_by_thread_id
-                        .get(&thread_id)
-                        .cloned()
-                        .map(|target| (target, status))
+                .map(|(id, status)| {
+                    let target = target_by_thread_id.get(&id).cloned();
+                    (target.unwrap_or_else(|| id.to_string()), status)
                 })
                 .collect(),
             timed_out,
@@ -207,9 +228,9 @@ impl Handler {
             .emit_turn_item_completed(
                 &turn,
                 TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
-                    id: call_id,
+                    id: call_id.into(),
                     tool: CollabAgentTool::Wait,
-                    status: wait_tool_call_status(&statuses_by_id),
+                    status,
                     sender_thread_id: session.thread_id,
                     receiver_thread_ids: statuses_by_id.keys().copied().collect(),
                     receiver_agents: wait_receiver_agents(&statuses_by_id, &receiver_agents),
@@ -299,29 +320,22 @@ impl ToolOutput for WaitAgentResult {
         tool_output_response_item(call_id, payload, self, /*success*/ None, "wait_agent")
     }
 
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
+    fn code_mode_result(&self, _payload: &ToolPayload) -> CodeModeToolResult {
         tool_output_code_mode_result(self, "wait_agent")
     }
 }
 
 async fn wait_for_final_status(
-    session: Arc<Session>,
     thread_id: ThreadId,
-    mut status_rx: Receiver<AgentStatus>,
-) -> Option<(ThreadId, AgentStatus)> {
-    let mut status = status_rx.borrow().clone();
-    if is_final(&status) {
-        return Some((thread_id, status));
-    }
-
-    loop {
-        if status_rx.changed().await.is_err() {
-            let latest = session.services.agent_control.get_status(thread_id).await;
-            return is_final(&latest).then_some((thread_id, latest));
-        }
-        status = status_rx.borrow().clone();
+    mut updates: StatusSubscription,
+) -> Result<Option<(ThreadId, AgentStatus)>, FunctionCallError> {
+    while let Some(snapshot) = updates.next().await {
+        let snapshot = snapshot.map_err(|err| collab_agent_error(thread_id, err))?;
+        let status = snapshot.status().cloned().unwrap_or(AgentStatus::NotFound);
         if is_final(&status) {
-            return Some((thread_id, status));
+            return Ok(Some((thread_id, status)));
         }
     }
+    // The authorized runtime is gone; a new runtime with this ID has a different subscription.
+    Ok(Some((thread_id, AgentStatus::NotFound)))
 }

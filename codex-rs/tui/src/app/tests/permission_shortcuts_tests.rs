@@ -16,12 +16,8 @@ async fn permission_shortcut_rejections_leave_state_unchanged() -> Result<()> {
     for experimental_api in [false, true] {
         let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
         let thread_id = ThreadId::new();
-        app.active_thread_id = Some(thread_id);
-        app.chat_widget
-            .handle_thread_session_quiet(test_thread_session(
-                thread_id,
-                app.config.cwd.to_path_buf(),
-            ));
+        app.bind_thread_view(Some(thread_id));
+        app.configure_test_thread_quiet(thread_id);
         let original = RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref());
         let original_reviewer = app.config.approvals_reviewer;
         let client = crate::start_embedded_app_server_with(
@@ -35,6 +31,7 @@ async fn permission_shortcut_rejections_leave_state_unchanged() -> Result<()> {
             /*log_db*/ None,
             /*state_db*/ None,
             Arc::clone(&app.environment_manager),
+            Default::default(),
             |mut args| {
                 args.experimental_api = experimental_api;
                 codex_app_server_client::InProcessAppServerClient::start(args)
@@ -42,6 +39,7 @@ async fn permission_shortcut_rejections_leave_state_unchanged() -> Result<()> {
         )
         .await?;
         let mut app_server = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
             codex_app_server_client::AppServerClient::InProcess(client),
             crate::app_server_session::ThreadParamsMode::Embedded,
         );
@@ -89,8 +87,7 @@ async fn permission_shortcut_confirms_without_persisting() -> Result<()> {
     let mut app_server = start_config_write_test_app_server(&app).await?;
     let started = app_server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
-    app.chat_widget
-        .handle_thread_session_quiet(started.session.clone());
+    app.configure_test_session_quiet(started.session.clone());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     let contents = std::fs::read_to_string(&config_path)?;
@@ -104,7 +101,12 @@ async fn permission_shortcut_confirms_without_persisting() -> Result<()> {
         RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref()),
         before
     );
-    assert!(app.pending_server_profiles.contains_key(&thread_id));
+    assert!(
+        app.threads
+            .overview
+            .requested_permission_profiles
+            .contains_key(&thread_id)
+    );
     insta::assert_snapshot!(
         next_history_message(&mut events),
         @"• Permission selection requested: Read Only"
@@ -117,7 +119,7 @@ async fn permission_shortcut_confirms_without_persisting() -> Result<()> {
         ServerNotification::ThreadSettingsUpdated(notification),
     )
     .await?;
-    assert!(!app.pending_server_profiles.contains_key(&thread_id));
+    assert!(!app.threads.pending_server_profiles.contains_key(&thread_id));
     let profile = app
         .chat_widget
         .config_ref()

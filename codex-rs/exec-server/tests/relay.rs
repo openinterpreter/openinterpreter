@@ -18,13 +18,17 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use codex_exec_server::EnvironmentConnectionState;
 use codex_exec_server::EnvironmentManager;
+use codex_exec_server::EnvironmentObservedStatus;
 use codex_exec_server::EnvironmentReadyInfo;
 use codex_exec_server::ExecParams;
 use codex_exec_server::ExecResponse;
+use codex_exec_server::ExecServerClient;
 use codex_exec_server::ExecServerError;
-use codex_exec_server::ExecServerRuntimePaths;
+use codex_exec_server::ExecServerRuntimeOptions;
 use codex_exec_server::FsReadFileParams;
+use codex_exec_server::NoiseChannelIdentity;
 use codex_exec_server::NoiseChannelPublicKey;
+use codex_exec_server::NoiseRendezvousConnectArgs;
 use codex_exec_server::NoiseRendezvousConnectBundle;
 use codex_exec_server::NoiseRendezvousConnectProvider;
 use codex_exec_server::ProcessId;
@@ -82,6 +86,7 @@ impl NoiseRendezvousConnectProvider for FreshBundleNoiseConnectProvider {
     ) -> BoxFuture<'_, Result<NoiseRendezvousConnectBundle, ExecServerError>> {
         let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
         let bundle = NoiseRendezvousConnectBundle {
+            http_headers: Default::default(),
             websocket_url: self.websocket_url.clone(),
             environment_id: ENVIRONMENT_ID.to_string(),
             executor_registration_id: EXECUTOR_REGISTRATION_ID.to_string(),
@@ -95,6 +100,13 @@ impl NoiseRendezvousConnectProvider for FreshBundleNoiseConnectProvider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -> Result<()> {
+    use futures::StreamExt;
+    use std::io::ErrorKind;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Error as WebSocketError;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::error::ProtocolError;
+
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let rendezvous_address = listener.local_addr()?;
     let environment_rendezvous_url =
@@ -162,7 +174,7 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
         .await;
 
     let (codex_exe, codex_linux_sandbox_exe) = common::current_test_binary_helper_paths()?;
-    let runtime_paths = ExecServerRuntimePaths::new(codex_exe, codex_linux_sandbox_exe)?;
+    let runtime_paths = ExecServerRuntimeOptions::new(codex_exe, codex_linux_sandbox_exe)?;
     let http_client_factory = HttpClientFactory::new(OutboundProxyPolicy::RespectSystemProxy);
     let config = RemoteEnvironmentConfig::new(
         registry.uri(),
@@ -220,12 +232,44 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
             .await
             .is_empty()
     );
-    assert_eq!(provider.calls(), 0);
+    let mut pending_websocket = accept_websocket(&listener, "pending harness").await?;
+    // Drain resume and the handshake request so setup fails while the client awaits a reply.
+    for _ in 0..2 {
+        assert!(matches!(
+            timeout(TEST_TIMEOUT, pending_websocket.next()).await?,
+            Some(Ok(Message::Binary(_)))
+        ));
+    }
+    assert_eq!(
+        timeout(TEST_TIMEOUT, proxy_request_rx.recv()).await?,
+        Some(harness_proxy_request.to_string())
+    );
+    assert_eq!(
+        environment.status().await,
+        EnvironmentObservedStatus::Pending
+    );
     manager.report_environment_provisioning_status(
         ENVIRONMENT_ID.to_string(),
         Err("first provisioning attempt failed".to_string()),
         provider.clone(),
     )?;
+    // The peer must see cancellation before the normal ten-second handshake timeout.
+    match timeout(Duration::from_secs(2), pending_websocket.next())
+        .await
+        .context("failed setup must close the early harness socket")?
+    {
+        None | Some(Ok(Message::Close(_))) => {}
+        Some(Err(WebSocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {}
+        Some(Err(WebSocketError::Io(error)))
+            if matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::UnexpectedEof
+            ) => {}
+        Some(Err(error)) => return Err(error.into()),
+        Some(Ok(_)) => anyhow::bail!("unexpected frame after provisioning failure"),
+    }
     timeout(TEST_TIMEOUT, async {
         while !environment.startup_finished() {
             tokio::task::yield_now().await;
@@ -233,7 +277,7 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
     })
     .await
     .expect("failed capability startup should record its completion");
-    assert_eq!(provider.calls(), 0);
+    assert_eq!(provider.calls(), 1);
     let reported = manager
         .report_environment_provisioning_status(
             ENVIRONMENT_ID.to_string(),
@@ -244,7 +288,7 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
         )?
         .context("ready report should apply to the pending environment")?;
     assert!(Arc::ptr_eq(&environment, &reported));
-    assert_eq!(provider.calls(), 0);
+    assert_eq!(provider.calls(), 1);
     // Capability resolution must retry on its own, without an explicit connection call.
     let resolved_roots = tokio::spawn({
         let manager = Arc::clone(&manager);
@@ -294,7 +338,7 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
         environment.selected_capability_roots(),
         selected_capability_roots
     );
-    assert_eq!(provider.calls(), 1);
+    assert_eq!(provider.calls(), 2);
     assert_eq!(
         next_connection_state(&mut connection_state).await?,
         EnvironmentConnectionState::Connected
@@ -304,7 +348,7 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
     let _ = first_relay.await;
     assert_eq!(
         next_connection_state(&mut connection_state).await?,
-        EnvironmentConnectionState::Disconnected
+        EnvironmentConnectionState::Recovering
     );
     let first_reconnected_websocket = accept_websocket(&listener, "reconnected peer").await?;
     let second_reconnected_websocket = accept_websocket(&listener, "reconnected peer").await?;
@@ -340,7 +384,7 @@ async fn failed_noise_environment_recovers_and_reconnects_after_ready_report() -
         environment.selected_capability_roots(),
         selected_capability_roots
     );
-    assert_eq!(provider.calls(), 2);
+    assert_eq!(provider.calls(), 3);
     registry.verify().await;
 
     second_relay.abort();
@@ -361,7 +405,7 @@ async fn next_connection_state(
 async fn remote_environment_routes_encrypted_exec_server_rpc() -> Result<()> {
     let relay = RelayTest::new().await?;
     let (codex_exe, codex_linux_sandbox_exe) = common::current_test_binary_helper_paths()?;
-    let runtime_paths = ExecServerRuntimePaths::new(codex_exe, codex_linux_sandbox_exe)?;
+    let runtime_paths = ExecServerRuntimeOptions::new(codex_exe, codex_linux_sandbox_exe)?;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let remote_environment = AbortOnDropHandle::new(tokio::spawn(
         codex_exec_server::run_remote_environment_until_shutdown(
@@ -419,5 +463,140 @@ async fn remote_environment_routes_encrypted_exec_server_rpc() -> Result<()> {
     connection.close().await;
     let _ = shutdown_tx.send(());
     timeout(TEST_TIMEOUT, remote_environment).await???;
+    Ok(())
+}
+
+/// An inbound executor serves encrypted RPCs directly and rejects a registry-denied harness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_noise_executes_only_after_registry_authorization() -> Result<()> {
+    use codex_exec_server::RemoteEnvironmentTransport;
+    use futures::SinkExt;
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    use wiremock::matchers::body_partial_json;
+
+    let relay = RelayTest::new().await?;
+    let address = relay.listener.local_addr()?;
+    let registry = relay.registry;
+    drop(relay.listener);
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/cloud/environment/{ENVIRONMENT_ID}/validate"
+        )))
+        .and(body_partial_json(
+            serde_json::json!({"harness_key_authorization": "denied"}),
+        ))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .mount(&registry)
+        .await;
+    let config = RemoteEnvironmentConfig::new_with_transport(
+        registry.uri(),
+        ENVIRONMENT_ID.to_string(),
+        RemoteEnvironmentTransport::NoiseInbound(address),
+        static_registry_auth_provider(),
+        HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+    )?;
+    let (codex_exe, sandbox_exe) = common::current_test_binary_helper_paths()?;
+    let runtime = ExecServerRuntimeOptions::new(codex_exe, sandbox_exe)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = AbortOnDropHandle::new(tokio::spawn(
+        codex_exec_server::run_remote_environment_until_shutdown(config, runtime, async move {
+            let _ = stopped.await;
+        }),
+    ));
+    let executor_key = timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Ok(key) = registered_executor_public_key(&registry).await {
+                break key;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let (mut plaintext, _) = tokio_tungstenite::connect_async(format!("ws://{address}/")).await?;
+    plaintext
+        .send(Message::Text(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientName":"plaintext"}}"#
+                .into(),
+        ))
+        .await?;
+    assert!(
+        timeout(std::time::Duration::from_millis(150), plaintext.next())
+            .await
+            .is_err()
+    );
+    let idle = tokio::spawn(async move {
+        while let Some(message) = plaintext.next().await {
+            match message {
+                Ok(Message::Ping(payload)) => plaintext.send(Message::Pong(payload)).await?,
+                Ok(Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        anyhow::Ok(())
+    });
+    let connect = |authorization: &str| -> Result<NoiseRendezvousConnectArgs> {
+        Ok(NoiseRendezvousConnectArgs {
+            bundle: NoiseRendezvousConnectBundle {
+                http_headers: Default::default(),
+                websocket_url: format!("ws://{address}/"),
+                environment_id: ENVIRONMENT_ID.to_string(),
+                executor_registration_id: EXECUTOR_REGISTRATION_ID.to_string(),
+                executor_public_key: executor_key.clone(),
+                harness_key_authorization: authorization.to_string(),
+            },
+            harness_identity: NoiseChannelIdentity::generate()?,
+            client_name: "inbound-test".to_string(),
+            connect_timeout: TEST_TIMEOUT,
+            initialize_timeout: TEST_TIMEOUT,
+            resume_session_id: None,
+            http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+        })
+    };
+    assert!(
+        ExecServerClient::connect_noise_rendezvous(connect("denied")?)
+            .await
+            .is_err()
+    );
+    let client =
+        ExecServerClient::connect_noise_rendezvous(connect(HARNESS_KEY_AUTHORIZATION)?).await?;
+    let temp = TempDir::new()?;
+    let path = temp.path().join("proof");
+    std::fs::write(&path, b"inbound-noise-proof")?;
+    let response = client
+        .fs_read_file(FsReadFileParams {
+            path: PathUri::from_host_native_path(path.clone())?,
+            follow_symlinks: None,
+            sandbox: None,
+        })
+        .await?;
+    assert_eq!(
+        STANDARD.decode(response.data_base64)?,
+        b"inbound-noise-proof"
+    );
+    timeout(std::time::Duration::from_secs(25), idle).await???;
+    // The first-authorization deadline must not close an established Noise session.
+    client
+        .fs_read_file(FsReadFileParams {
+            path: PathUri::from_host_native_path(path.clone())?,
+            follow_symlinks: None,
+            sandbox: None,
+        })
+        .await?;
+    let _ = stop.send(());
+    timeout(TEST_TIMEOUT, server).await???;
+    assert!(
+        timeout(
+            TEST_TIMEOUT,
+            client.fs_read_file(FsReadFileParams {
+                path: PathUri::from_host_native_path(path)?,
+                follow_symlinks: None,
+                sandbox: None,
+            })
+        )
+        .await?
+        .is_err()
+    );
     Ok(())
 }

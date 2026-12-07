@@ -1,8 +1,8 @@
-use super::persistence::CODEX_APPS_TOOLS_CACHE_MAX_BYTES;
-use super::persistence::CODEX_APPS_TOOLS_CACHE_SCHEMA_VERSION;
-use super::persistence::read_cached_codex_apps_tools;
-use super::persistence::write_cached_codex_apps_tools;
-use super::persistence::write_cached_codex_apps_tools_for_test;
+use super::disk_persistence::CODEX_APPS_TOOLS_CACHE_MAX_BYTES;
+use super::disk_persistence::CODEX_APPS_TOOLS_CACHE_SCHEMA_VERSION;
+use super::disk_persistence::read_cached_codex_apps_tools;
+use super::disk_persistence::write_cached_codex_apps_tools;
+use super::disk_persistence::write_cached_codex_apps_tools_for_test;
 use super::*;
 use codex_protocol::mcp::McpServerInfo;
 use pretty_assertions::assert_eq;
@@ -45,12 +45,34 @@ fn create_test_tool_with_connector(
     tool
 }
 
+impl ConnectorRuntimeContext<TestTool> {
+    async fn load_tools(&self) -> Option<Vec<TestTool>> {
+        self.load_snapshot()
+            .await
+            .map(|snapshot| snapshot.tools().to_vec())
+    }
+}
+
+fn shared_context(
+    manager: &ConnectorRuntimeManager<TestTool>,
+    codex_home: PathBuf,
+    key: ConnectorRuntimeContextKey,
+) -> ConnectorRuntimeContext<TestTool> {
+    manager
+        .context(
+            ConnectorRuntimeIdentity { codex_home, key },
+            /*mcp*/ None,
+        )
+        .expect("shared account context")
+}
+
 fn create_codex_apps_tools_cache_context(
     codex_home: PathBuf,
     account_id: Option<&str>,
     chatgpt_user_id: Option<&str>,
 ) -> ConnectorRuntimeContext<TestTool> {
-    ConnectorRuntimeManager::<TestTool>::default().context(
+    shared_context(
+        &ConnectorRuntimeManager::default(),
         codex_home,
         ConnectorRuntimeContextKey {
             account_id: account_id.map(ToOwned::to_owned),
@@ -208,8 +230,8 @@ fn codex_apps_tools_cache_is_ignored_when_json_is_invalid() {
     assert!(read_cached_codex_apps_tools(&cache_context).is_none());
 }
 
-#[test]
-fn startup_cached_codex_apps_tools_loads_from_disk_cache() {
+#[tokio::test]
+async fn startup_cached_codex_apps_tools_loads_from_disk_cache() {
     let codex_home = tempdir().expect("tempdir");
     let writer_cache_context = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -229,7 +251,8 @@ fn startup_cached_codex_apps_tools_loads_from_disk_cache() {
     );
 
     let startup_tools = cache_context
-        .current_tools()
+        .load_tools()
+        .await
         .expect("expected startup snapshot to load from cache");
     let cached_server_info = cache_context.cached_server_info();
 
@@ -239,8 +262,8 @@ fn startup_cached_codex_apps_tools_loads_from_disk_cache() {
     assert_eq!(cached_server_info, Some(server_info));
 }
 
-#[test]
-fn startup_cached_codex_apps_tools_loads_without_server_info_cache() {
+#[tokio::test]
+async fn startup_cached_codex_apps_tools_loads_without_server_info_cache() {
     let codex_home = tempdir().expect("tempdir");
     let writer_cache_context = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -264,7 +287,8 @@ fn startup_cached_codex_apps_tools_loads_without_server_info_cache() {
     );
 
     let startup_tools = cache_context
-        .current_tools()
+        .load_tools()
+        .await
         .expect("legacy startup snapshot should remain available");
     let cached_server_info = cache_context.cached_server_info();
 
@@ -273,8 +297,8 @@ fn startup_cached_codex_apps_tools_loads_without_server_info_cache() {
     assert_eq!(cached_server_info, None);
 }
 
-#[test]
-fn codex_apps_server_info_cache_survives_legacy_tools_cache_write() {
+#[tokio::test]
+async fn codex_apps_server_info_cache_survives_legacy_tools_cache_write() {
     let codex_home = tempdir().expect("tempdir");
     let cache_context = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -311,11 +335,67 @@ fn codex_apps_server_info_cache_survives_legacy_tools_cache_write() {
         startup_cache_context.cached_server_info(),
         Some(server_info)
     );
-    assert!(startup_cache_context.current_tools().is_none());
+    assert!(startup_cache_context.load_tools().await.is_none());
 }
 
-#[test]
-fn codex_apps_tools_cache_context_does_not_reread_disk_after_creation() {
+#[tokio::test]
+async fn readers_share_the_initial_load_after_the_first_reader_is_cancelled() {
+    struct PendingMiss(Mutex<Option<tokio::sync::oneshot::Receiver<()>>>);
+
+    impl AppsCatalogPersistence<TestTool> for PendingMiss {
+        fn load<'a>(
+            &'a self,
+            _: &'a ConnectorRuntimeIdentity,
+            _: Option<&'a AppsMcpConfig>,
+            _: AppsDiscoveryRevision,
+        ) -> AppsCatalogLoad<'a, TestTool> {
+            let wait = lock_unpoisoned(&self.0).take().expect("only one load");
+            Box::pin(async move {
+                wait.await.expect("release the load");
+                None
+            })
+        }
+
+        fn store(
+            &self,
+            _: &ConnectorRuntimeIdentity,
+            _: Option<&AppsMcpConfig>,
+            _: AppsDiscoveryRevision,
+            _: &McpServerInfo,
+            _: Arc<ConnectorRuntimeSnapshot<TestTool>>,
+        ) {
+            unreachable!()
+        }
+    }
+
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let manager = ConnectorRuntimeManager {
+        persistence: Some(Arc::new(PendingMiss(Mutex::new(Some(wait))))),
+        ..Default::default()
+    };
+    let context = shared_context(
+        &manager,
+        PathBuf::from("unused"),
+        ConnectorRuntimeContextKey::personal(
+            /*account_id*/ None, /*chatgpt_user_id*/ None,
+        ),
+    );
+    // Poll the first reader once, then drop it while storage is pending.
+    assert!(context.load_snapshot().now_or_never().is_none());
+    assert!(!release.is_closed());
+
+    let mut first = std::pin::pin!(context.load_snapshot());
+    let mut second = std::pin::pin!(context.load_snapshot());
+    assert!(first.as_mut().now_or_never().is_none());
+    assert!(second.as_mut().now_or_never().is_none());
+    release.send(()).expect("original load is still pending");
+    assert!(first.await.is_none());
+    assert!(second.await.is_none());
+    assert!(context.load_snapshot().await.is_none());
+}
+
+#[tokio::test]
+async fn codex_apps_tools_cache_context_does_not_reread_disk_after_first_load() {
     let codex_home = tempdir().expect("tempdir");
     let writer_cache_context = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -329,12 +409,14 @@ fn codex_apps_tools_cache_context_does_not_reread_disk_after_creation() {
         Some("account-one"),
         Some("user-one"),
     );
+    assert_eq!(reader_cache_context.load_tools().await, Some(cached_tools));
     let updated_tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "updated")];
     write_cached_codex_apps_tools(&writer_cache_context, &updated_tools).expect("rewrite cache");
 
     assert_eq!(
         reader_cache_context
-            .current_tools()
+            .load_tools()
+            .await
             .expect("in-memory tools")[0]
             .callable_name,
         "cached"
@@ -345,11 +427,12 @@ fn codex_apps_tools_cache_context_does_not_reread_disk_after_creation() {
     );
 }
 
-#[test]
-fn codex_apps_tools_cache_publishes_newest_shared_snapshot() {
+#[tokio::test]
+async fn codex_apps_tools_cache_publishes_newest_shared_snapshot() {
     let codex_home = tempdir().expect("tempdir");
     let cache = ConnectorRuntimeManager::<TestTool>::default();
-    let cache_context_1 = cache.context(
+    let cache_context_1 = shared_context(
+        &cache,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-one".to_string()),
@@ -357,7 +440,8 @@ fn codex_apps_tools_cache_publishes_newest_shared_snapshot() {
             is_workspace_account: false,
         },
     );
-    let cache_context_2 = cache.context(
+    let cache_context_2 = shared_context(
+        &cache,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-one".to_string()),
@@ -371,15 +455,29 @@ fn codex_apps_tools_cache_publishes_newest_shared_snapshot() {
     let newer_tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "newer")];
     let older_tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "older")];
 
-    let published_tools =
-        cache_context_2.publish_if_newest_accepted(newer_ticket, &server_info, newer_tools);
-    assert_eq!(cache_context_1.current_tools(), Some(published_tools));
-    let current_tools =
-        cache_context_1.publish_if_newest_accepted(older_ticket, &server_info, older_tools);
+    let published_tools = cache_context_2
+        .publish_runtime_if_newest_accepted(
+            newer_ticket,
+            &server_info,
+            newer_tools,
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
+    assert_eq!(cache_context_1.load_tools().await, Some(published_tools));
+    let current_tools = cache_context_1
+        .publish_runtime_if_newest_accepted(
+            older_ticket,
+            &server_info,
+            older_tools,
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
 
     assert_eq!(current_tools[0].callable_name, "newer");
     assert_eq!(
-        cache_context_2.current_tools().expect("shared snapshot")[0].callable_name,
+        cache_context_2.load_tools().await.expect("shared snapshot")[0].callable_name,
         "newer"
     );
     assert_eq!(
@@ -389,12 +487,13 @@ fn codex_apps_tools_cache_publishes_newest_shared_snapshot() {
     );
 }
 
-#[test]
-fn codex_apps_tools_cache_keeps_live_publish_when_disk_persistence_fails() {
+#[tokio::test]
+async fn codex_apps_tools_cache_keeps_live_publish_when_disk_persistence_fails() {
     let codex_home = tempdir().expect("tempdir");
     let codex_home_file = codex_home.path().join("not-a-directory");
     std::fs::write(&codex_home_file, b"occupied").expect("create codex home file");
-    let cache_context = ConnectorRuntimeManager::<TestTool>::default().context(
+    let cache_context = shared_context(
+        &ConnectorRuntimeManager::default(),
         codex_home_file,
         ConnectorRuntimeContextKey {
             account_id: Some("account-one".to_string()),
@@ -403,18 +502,34 @@ fn codex_apps_tools_cache_keeps_live_publish_when_disk_persistence_fails() {
         },
     );
     let tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "live")];
-    let published_tools = cache_context.publish_if_newest_accepted(
-        cache_context.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
-        &create_test_server_info("Codex Apps"),
-        tools.clone(),
-    );
+    let published_tools = cache_context
+        .publish_runtime_if_newest_accepted(
+            cache_context.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
+            &create_test_server_info("Codex Apps"),
+            tools.clone(),
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
 
     assert_eq!(published_tools, tools);
-    assert_eq!(cache_context.current_tools(), Some(tools));
+    assert_eq!(cache_context.load_tools().await, Some(tools));
 }
 
 #[test]
-fn connector_runtime_without_cache_ignores_disk_state() {
+fn private_catalog_requires_server_config() {
+    let manager = ConnectorRuntimeManager::<TestTool>::with_persistence(NoopPersistence);
+    let identity = ConnectorRuntimeIdentity {
+        codex_home: PathBuf::from("unused"),
+        key: ConnectorRuntimeContextKey::personal(
+            /*account_id*/ None, /*chatgpt_user_id*/ None,
+        ),
+    };
+    assert!(manager.context(identity, /*mcp*/ None).is_none());
+}
+
+#[tokio::test]
+async fn connector_runtime_without_cache_ignores_disk_state() {
     let codex_home = tempdir().expect("tempdir");
     let writer = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -424,7 +539,8 @@ fn connector_runtime_without_cache_ignores_disk_state() {
     let tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "cached")];
     let server_info = create_test_server_info("Codex Apps");
     write_cached_codex_apps_tools_for_test(&writer, &server_info, &tools);
-    let context = ConnectorRuntimeManager::<TestTool>::new_without_cache().context(
+    let context = shared_context(
+        &ConnectorRuntimeManager::new_without_cache(),
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-one".to_string()),
@@ -433,15 +549,16 @@ fn connector_runtime_without_cache_ignores_disk_state() {
         },
     );
 
-    assert_eq!(context.current_tools(), None);
+    assert_eq!(context.load_tools().await, None);
     assert_eq!(context.cached_server_info(), None);
 }
 
-#[test]
-fn connector_runtime_without_cache_publishes_without_writing() {
+#[tokio::test]
+async fn connector_runtime_without_cache_publishes_without_writing() {
     let temp_dir = tempdir().expect("tempdir");
     let codex_home = temp_dir.path().join("codex-home");
-    let context = ConnectorRuntimeManager::<TestTool>::new_without_cache().context(
+    let context = shared_context(
+        &ConnectorRuntimeManager::new_without_cache(),
         codex_home.clone(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-one".to_string()),
@@ -450,14 +567,18 @@ fn connector_runtime_without_cache_publishes_without_writing() {
         },
     );
     let tools = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "live")];
-    let published_tools = context.publish_if_newest_accepted(
-        context.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
-        &create_test_server_info("Codex Apps"),
-        tools.clone(),
-    );
+    let published_tools = context
+        .publish_runtime_if_newest_accepted(
+            context.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
+            &create_test_server_info("Codex Apps"),
+            tools.clone(),
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
 
     assert_eq!(published_tools, tools);
-    assert_eq!(context.current_tools(), Some(tools));
+    assert_eq!(context.load_tools().await, Some(tools));
     assert!(!codex_home.exists());
 }
 
@@ -468,7 +589,8 @@ fn codex_apps_tools_cache_scopes_non_utf8_home_disk_paths() {
         b"/tmp/codex-home-\xff".to_vec(),
     ));
     let cache = ConnectorRuntimeManager::<TestTool>::default();
-    let user_one_context = cache.context(
+    let user_one_context = shared_context(
+        &cache,
         codex_home.clone(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-one".to_string()),
@@ -476,7 +598,8 @@ fn codex_apps_tools_cache_scopes_non_utf8_home_disk_paths() {
             is_workspace_account: false,
         },
     );
-    let user_two_context = cache.context(
+    let user_two_context = shared_context(
+        &cache,
         codex_home,
         ConnectorRuntimeContextKey {
             account_id: Some("account-two".to_string()),
@@ -492,11 +615,55 @@ fn codex_apps_tools_cache_scopes_non_utf8_home_disk_paths() {
     assert_ne!(cache_paths[0], cache_paths[1]);
 }
 
+#[tokio::test]
+async fn startup_returns_its_own_catalog_when_another_scope_fetches_first() -> anyhow::Result<()> {
+    let home = tempdir()?;
+    let context = create_codex_apps_tools_cache_context(
+        home.path().into(),
+        Some("account"),
+        /*chatgpt_user_id*/ None,
+    );
+    let first = context.clone().with_live_scope("one".into());
+    let other = context.with_live_scope("two".into());
+    let server = create_test_server_info("Apps");
+    let tools = vec![create_test_tool("apps", "one")];
+    let meta = Some(Arc::new(serde_json::json!({"version": "one"})));
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let mut list = std::pin::pin!(first.fetch_startup_tools(&server, async {
+        wait.await?;
+        Ok((tools.clone(), meta.clone()))
+    }));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(list.as_mut().poll(&mut cx).is_pending());
+    let other_reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        other.fetch_startup_tools(&server, async {
+            Ok((vec![create_test_tool("apps", "other")], None))
+        }),
+    )
+    .await??;
+    assert_eq!(other_reply.0.as_ref(), [create_test_tool("apps", "other")]);
+    release.send(()).unwrap();
+    let (listed, listed_meta) = list.await?;
+    assert_eq!(
+        (listed.as_ref(), listed_meta.as_deref()),
+        (tools.as_slice(), meta.as_deref())
+    );
+
+    let updated = vec![create_test_tool("apps", "updated")];
+    let (fresh, _) = first
+        .fetch_startup_tools(&server, async { Ok((updated.clone(), None)) })
+        .await?;
+    assert_eq!(fresh.as_ref(), updated);
+    Ok(())
+}
+
 #[test]
 fn live_catalogs_isolate_scopes_and_reject_older_refreshes() {
     let codex_home = tempdir().expect("tempdir");
     let manager = ConnectorRuntimeManager::<TestTool>::new_without_cache();
-    let context = manager.context(
+    let context = shared_context(
+        &manager,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey::personal(
             Some("account".to_string()),
@@ -514,15 +681,35 @@ fn live_catalogs_isolate_scopes_and_reject_older_refreshes() {
     let tools_a = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "newer-a")];
     let tools_b = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "newest-b")];
 
-    scope_b.publish_if_newest_accepted(newest_b, &server_info, tools_b.clone());
+    scope_b
+        .publish_runtime_if_newest_accepted(
+            newest_b,
+            &server_info,
+            tools_b.clone(),
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
     assert!(updates_a.borrow().is_none());
-    let discovery = scope_a.publish_if_newest_accepted(newer_a, &server_info, tools_a.clone());
+    let discovery = scope_a
+        .publish_runtime_if_newest_accepted(
+            newer_a,
+            &server_info,
+            tools_a.clone(),
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
     assert_eq!(discovery, tools_b);
-    scope_a.publish_if_newest_accepted(
-        older_a,
-        &server_info,
-        vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "stale-a")],
-    );
+    scope_a
+        .publish_runtime_if_newest_accepted(
+            older_a,
+            &server_info,
+            vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "stale-a")],
+            /*tool_list_meta*/ None,
+        )
+        .tools()
+        .to_vec();
     assert_eq!(
         updates_a.borrow().as_ref().expect("scope A tools").tools(),
         &tools_a
@@ -533,11 +720,12 @@ fn live_catalogs_isolate_scopes_and_reject_older_refreshes() {
     );
 }
 
-#[test]
-fn contexts_for_different_identities_keep_isolated_snapshots() {
+#[tokio::test]
+async fn contexts_for_different_identities_keep_isolated_snapshots() {
     let codex_home = tempdir().expect("tempdir");
     let manager = ConnectorRuntimeManager::<TestTool>::default();
-    let context_a = manager.context(
+    let context_a = shared_context(
+        &manager,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-a".to_string()),
@@ -552,9 +740,11 @@ fn contexts_for_different_identities_keep_isolated_snapshots() {
         context_a.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
         &create_test_server_info("Codex Apps"),
         tools_a.clone(),
+        /*tool_list_meta*/ None,
     );
     let older_ticket_a = context_a.begin_fetch(ConnectorRuntimeFetchSource::Startup);
-    let context_b = manager.context(
+    let context_b = shared_context(
+        &manager,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-b".to_string()),
@@ -564,7 +754,8 @@ fn contexts_for_different_identities_keep_isolated_snapshots() {
     );
     let context_b = context_b.with_live_scope("same-endpoint".to_string());
     let updates_b = context_b.subscribe().expect("account B subscription");
-    let same_context_a = manager.context(
+    let same_context_a = shared_context(
+        &manager,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account-a".to_string()),
@@ -577,27 +768,31 @@ fn contexts_for_different_identities_keep_isolated_snapshots() {
     assert!(Arc::ptr_eq(
         &snapshot_a,
         &same_context_a
-            .current_snapshot()
+            .load_snapshot()
+            .await
             .expect("context A snapshot")
     ));
-    assert!(context_b.current_snapshot().is_none());
+    assert!(context_b.load_snapshot().await.is_none());
 
     let tools_b = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "tool-b")];
     let snapshot_b = context_b.publish_runtime_if_newest_accepted(
         context_b.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
         &create_test_server_info("Codex Apps"),
         tools_b.clone(),
+        /*tool_list_meta*/ None,
     );
     let newer_tools_a = vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "newer-a")];
     let newer_snapshot_a = same_context_a.publish_runtime_if_newest_accepted(
         same_context_a.begin_fetch(ConnectorRuntimeFetchSource::HardRefresh),
         &create_test_server_info("Codex Apps"),
         newer_tools_a.clone(),
+        /*tool_list_meta*/ None,
     );
     let stale_snapshot_a = context_a.publish_runtime_if_newest_accepted(
         older_ticket_a,
         &create_test_server_info("Codex Apps"),
         vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "stale-a")],
+        /*tool_list_meta*/ None,
     );
 
     assert_eq!(snapshot_a.tools(), &tools_a);
@@ -606,11 +801,11 @@ fn contexts_for_different_identities_keep_isolated_snapshots() {
     assert!(Arc::ptr_eq(&newer_snapshot_a, &stale_snapshot_a));
     assert!(Arc::ptr_eq(
         &newer_snapshot_a,
-        &context_a.current_snapshot().expect("context A snapshot")
+        &context_a.load_snapshot().await.expect("context A snapshot")
     ));
     assert!(Arc::ptr_eq(
         &snapshot_b,
-        &context_b.current_snapshot().expect("context B snapshot")
+        &context_b.load_snapshot().await.expect("context B snapshot")
     ));
     assert_eq!(
         updates_a
@@ -630,10 +825,11 @@ fn contexts_for_different_identities_keep_isolated_snapshots() {
     );
 }
 
-#[test]
-fn live_provider_reuses_equal_tools_only_within_its_scope() {
+#[tokio::test]
+async fn live_provider_reuses_equal_tools_only_within_its_scope() {
     let manager = ConnectorRuntimeManager::<TestTool>::new_without_cache();
-    let context = manager.context(
+    let context = shared_context(
+        &manager,
         PathBuf::from("unused"),
         ConnectorRuntimeContextKey::personal(
             /*account_id*/ None, /*chatgpt_user_id*/ None,
@@ -657,6 +853,7 @@ fn live_provider_reuses_equal_tools_only_within_its_scope() {
             context.begin_fetch(ConnectorRuntimeFetchSource::Startup),
             &create_test_server_info("Apps"),
             tools.clone(),
+            /*tool_list_meta*/ None,
         )
     };
     let original = publish(&first);
@@ -676,12 +873,12 @@ fn live_provider_reuses_equal_tools_only_within_its_scope() {
     let restarted = context
         .with_live_scope("endpoint".into())
         .with_live_scope("capabilities".into());
-    assert!(restarted.current_snapshot().is_some());
+    assert!(restarted.load_snapshot().await.is_some());
     assert!(restarted.subscribe().unwrap().borrow().is_none());
 }
 
-#[test]
-fn oversized_tools_cache_is_ignored_during_initial_load() {
+#[tokio::test]
+async fn oversized_tools_cache_is_ignored_during_initial_load() {
     let codex_home = tempdir().expect("tempdir");
     let context = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -701,11 +898,11 @@ fn oversized_tools_cache_is_ignored_during_initial_load() {
         Some("user-one"),
     );
 
-    assert!(reloaded.current_snapshot().is_none());
+    assert!(reloaded.load_snapshot().await.is_none());
 }
 
-#[test]
-fn cold_loaded_snapshot_uses_cache_modification_time() {
+#[tokio::test]
+async fn cold_loaded_snapshot_uses_cache_modification_time() {
     let codex_home = tempdir().expect("tempdir");
     let writer = create_codex_apps_tools_cache_context(
         codex_home.path().to_path_buf(),
@@ -723,7 +920,10 @@ fn cold_loaded_snapshot_uses_cache_modification_time() {
         Some("account-one"),
         Some("user-one"),
     );
-    let snapshot = reloaded.current_snapshot().expect("cold-loaded snapshot");
+    let snapshot = reloaded
+        .load_snapshot()
+        .await
+        .expect("cold-loaded snapshot");
 
     assert_eq!(snapshot.tools(), &tools);
     assert_eq!(snapshot.refreshed_at(), modified_at);
@@ -746,6 +946,7 @@ fn accepted_generations_finish_persistence_in_order() {
             older_ticket,
             &create_test_server_info("Codex Apps"),
             vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "older")],
+            /*tool_list_meta*/ None,
             move |_, _, _| {
                 older_persisting_tx
                     .send(())
@@ -765,6 +966,7 @@ fn accepted_generations_finish_persistence_in_order() {
             newer_ticket,
             &create_test_server_info("Codex Apps"),
             vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "newer")],
+            /*tool_list_meta*/ None,
             move |_, _, _| {
                 newer_persisting_tx
                     .send(())
@@ -790,11 +992,12 @@ fn accepted_generations_finish_persistence_in_order() {
     assert_eq!(newer_snapshot.tools()[0].callable_name, "newer");
 }
 
-#[test]
-fn personal_and_workspace_contexts_are_distinct_even_with_matching_ids() {
+#[tokio::test]
+async fn personal_and_workspace_contexts_are_distinct_even_with_matching_ids() {
     let codex_home = tempdir().expect("tempdir");
     let manager = ConnectorRuntimeManager::<TestTool>::default();
-    let personal_context = manager.context(
+    let personal_context = shared_context(
+        &manager,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account".to_string()),
@@ -807,9 +1010,11 @@ fn personal_and_workspace_contexts_are_distinct_even_with_matching_ids() {
         personal_context.begin_fetch(ConnectorRuntimeFetchSource::Startup),
         &create_test_server_info("Codex Apps"),
         personal_tools.clone(),
+        /*tool_list_meta*/ None,
     );
 
-    let workspace_context = manager.context(
+    let workspace_context = shared_context(
+        &manager,
         codex_home.path().to_path_buf(),
         ConnectorRuntimeContextKey {
             account_id: Some("account".to_string()),
@@ -823,10 +1028,11 @@ fn personal_and_workspace_contexts_are_distinct_even_with_matching_ids() {
         workspace_context.begin_fetch(ConnectorRuntimeFetchSource::Startup),
         &create_test_server_info("Codex Apps"),
         workspace_tools.clone(),
+        /*tool_list_meta*/ None,
     );
 
-    assert_eq!(personal_context.current_tools(), Some(personal_tools));
-    assert_eq!(workspace_context.current_tools(), Some(workspace_tools));
+    assert_eq!(personal_context.load_tools().await, Some(personal_tools));
+    assert_eq!(workspace_context.load_tools().await, Some(workspace_tools));
     assert_ne!(
         personal_context.tools_cache_path(),
         workspace_context.tools_cache_path()
@@ -848,6 +1054,7 @@ fn live_publish_sets_timestamp_and_stale_publish_preserves_it() {
         current_ticket,
         &create_test_server_info("Codex Apps"),
         vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "current")],
+        /*tool_list_meta*/ None,
     );
     let after = SystemTime::now();
 
@@ -858,6 +1065,7 @@ fn live_publish_sets_timestamp_and_stale_publish_preserves_it() {
         stale_ticket,
         &create_test_server_info("Codex Apps"),
         vec![create_test_tool(CODEX_APPS_MCP_SERVER_NAME, "stale")],
+        /*tool_list_meta*/ None,
     );
     assert!(Arc::ptr_eq(&current, &stale));
     assert_eq!(stale.refreshed_at(), current.refreshed_at());

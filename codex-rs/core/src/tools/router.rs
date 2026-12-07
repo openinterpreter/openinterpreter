@@ -10,17 +10,28 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 #[cfg(test)]
 use crate::tools::handlers::ToolSearchHandlerCache;
+use crate::tools::handlers::request_tool_namespace;
+use crate::tools::handlers::request_user_input_spec::MESSAGE_USER_NAMESPACE;
+use crate::tools::handlers::request_user_input_spec::SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME;
 use crate::tools::registry::AnyToolResult;
-use crate::tools::registry::CoreToolRuntime;
+use crate::tools::registry::NativeReview;
+use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolArgumentDiffConsumer;
+use crate::tools::registry::ToolExposure;
 use crate::tools::registry::ToolRegistry;
 #[cfg(test)]
 use crate::tools::spec_plan::finalize_tool_router;
+use crate::tools::spec_plan::is_hidden_by_code_mode_only;
+use crate::tools::spec_plan::is_native_agent_tool;
+use codex_otel::SessionTelemetry;
+use codex_otel::TOOL_REGISTRATIONS_METRIC;
+use codex_otel::TOOL_REGISTRATIONS_METRIC_BUCKETS;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::SearchToolCallParams;
 #[cfg(test)]
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ToolMode;
+use codex_tool_call_id::ToolCallId;
 use codex_tools::DiscoverableTool;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -33,12 +44,32 @@ use tracing::instrument;
 
 pub use crate::tools::context::ToolCallSource;
 
-#[derive(Clone, Debug, PartialEq)]
+const EXPOSURE_DIRECT: &str = "direct";
+const EXPOSURE_DIRECT_MODEL_ONLY: &str = "direct_model_only";
+const EXPOSURE_DEFERRED: &str = "deferred";
+const EXPOSURE_DEFERRED_MODEL_ONLY: &str = "deferred_model_only";
+const EXPOSURE_CODE_MODE_ONLY: &str = "code_mode_only";
+const EXPOSURE_HIDDEN: &str = "hidden";
+
+#[derive(Clone, PartialEq)]
 pub struct ToolCall {
     pub tool_name: ToolName,
-    pub call_id: String,
+    pub call_id: ToolCallId,
     pub payload: ToolPayload,
     pub encrypted_function_args: Option<Vec<String>>,
+    /// Original function call, retained only for tools that opt into native review.
+    pub native_call: Option<Arc<ResponseItem>>,
+}
+
+// The original call can contain credentials, plaintext messages, or replay ciphertext.
+impl std::fmt::Debug for ToolCall {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ToolCall")
+            .field("tool_name", &self.tool_name)
+            .field("call_id", &self.call_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ToolCall {
@@ -76,6 +107,7 @@ pub struct ToolRouter {
     model_visible_specs: Arc<[ToolSpec]>,
     tool_mode: ToolMode,
     code_mode_tool_names: BTreeMap<String, ToolName>,
+    exec_definitions: Option<Arc<codex_code_mode::ExecDefinitions>>,
     tool_namespaces_info: Option<TurnToolNamespacesInfo>,
     can_manage_children: bool,
 }
@@ -116,6 +148,7 @@ impl ToolRouter {
         model_visible_specs: Vec<ToolSpec>,
         tool_mode: ToolMode,
         code_mode_tool_names: BTreeMap<String, ToolName>,
+        exec_definitions: Option<Arc<codex_code_mode::ExecDefinitions>>,
         tool_namespaces_info: Option<TurnToolNamespacesInfo>,
         child_management_tools: &[ToolName],
     ) -> Self {
@@ -124,6 +157,7 @@ impl ToolRouter {
             model_visible_specs: model_visible_specs.into(),
             tool_mode,
             code_mode_tool_names,
+            exec_definitions,
             tool_namespaces_info,
             can_manage_children: false,
         };
@@ -138,6 +172,10 @@ impl ToolRouter {
         Arc::clone(&self.model_visible_specs)
     }
 
+    pub(crate) fn exec_definitions(&self) -> Option<Arc<codex_code_mode::ExecDefinitions>> {
+        self.exec_definitions.clone()
+    }
+
     pub(crate) fn tool_mode(&self) -> ToolMode {
         self.tool_mode
     }
@@ -148,8 +186,6 @@ impl ToolRouter {
     }
 
     /// The normalized nested identities chosen after exclusions and collisions.
-    // Consumed by the follow-up cell-origin migration.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn code_mode_tool_names(&self) -> &BTreeMap<String, ToolName> {
         &self.code_mode_tool_names
     }
@@ -173,17 +209,14 @@ impl ToolRouter {
     }
 
     // Answers if the tool plan lets the model invoke the tool directly, through code mode, or deferred tool search.
-    fn exposes_tool(&self, name: &ToolName) -> bool {
+    pub(crate) fn exposes_tool(&self, name: &ToolName) -> bool {
         let name = name.clone().with_default_namespace();
         if self
             .code_mode_tool_names
             .values()
             .any(|nested| nested.clone().with_default_namespace() == name)
             || self.model_visible_specs.iter().any(|spec| match spec {
-                ToolSpec::Function(_)
-                | ToolSpec::Freeform(_)
-                | ToolSpec::LocalShell {}
-                | ToolSpec::ImageGeneration { .. } => {
+                ToolSpec::Function(_) | ToolSpec::Freeform(_) => {
                     name.is_default_namespace() && spec.name() == name.name
                 }
                 ToolSpec::Namespace(namespace) => {
@@ -213,6 +246,16 @@ impl ToolRouter {
         self.registry.deferred_tool_namespaces()
     }
 
+    pub(crate) fn indirect_namespace_prefixes<'a>(
+        &self,
+        prefixes: Option<&'a codex_protocol::openai_models::IndirectDescriptionPrefixes>,
+    ) -> Result<
+        codex_tools::IndirectNamespacePrefixes<'a>,
+        codex_tools::IndirectNamespacePrefixConflict,
+    > {
+        self.registry.indirect_namespace_prefixes(prefixes)
+    }
+
     #[cfg(test)]
     pub(crate) fn registered_tool_names_for_test(&self) -> Vec<ToolName> {
         self.registry.tool_names_for_test()
@@ -239,27 +282,63 @@ impl ToolRouter {
             .unwrap_or(false)
     }
 
-    pub(crate) fn tool_runtime(&self, tool_name: &ToolName) -> Option<Arc<dyn CoreToolRuntime>> {
-        self.registry.tool(tool_name)
+    pub(crate) fn registered_tool(&self, tool_name: &ToolName) -> Option<&RegisteredTool> {
+        self.registry.registered_tool(tool_name)
     }
 
     #[instrument(level = "trace", skip_all, err)]
-    pub fn build_tool_call(item: ResponseItem) -> Result<Option<ToolCall>, FunctionCallError> {
+    pub fn build_tool_call(
+        &self,
+        mut item: ResponseItem,
+    ) -> Result<Option<ToolCall>, FunctionCallError> {
         match item {
             ResponseItem::FunctionCall {
-                name,
-                namespace,
-                arguments,
-                encrypted_function_args,
-                call_id,
+                ref name,
+                ref namespace,
+                ref mut arguments,
+                ref mut call_id,
+                ref mut encrypted_function_args,
                 ..
             } => {
-                let tool_name = ToolName::new(namespace, name).with_default_namespace();
+                let mut tool_name =
+                    ToolName::new(namespace.clone(), name.clone()).with_default_namespace();
+                // Older conversations can still reference the default namespace.
+                if tool_name.is_default_namespace()
+                    && let Some(namespace) = request_tool_namespace(name)
+                    && self.registry.registered_tool(&tool_name).is_none()
+                {
+                    let current = ToolName::namespaced(namespace, name);
+                    if self
+                        .registry
+                        .registered_tool(&current)
+                        .is_some_and(|tool| tool.is_trusted)
+                    {
+                        tool_name = current;
+                    }
+                }
+                let retain_native_call = self
+                    .registry
+                    .registered_tool(&tool_name)
+                    .is_some_and(|tool| tool.native_review == NativeReview::Required);
+                let (arguments, encrypted_function_args, call_id) = if retain_native_call {
+                    (
+                        arguments.clone(),
+                        encrypted_function_args.clone(),
+                        call_id.clone(),
+                    )
+                } else {
+                    (
+                        std::mem::take(arguments),
+                        encrypted_function_args.take(),
+                        std::mem::take(call_id),
+                    )
+                };
                 Ok(Some(ToolCall {
                     tool_name,
-                    call_id,
+                    call_id: call_id.into(),
                     payload: ToolPayload::Function { arguments },
                     encrypted_function_args,
+                    native_call: retain_native_call.then(|| Arc::new(item)),
                 }))
             }
             ResponseItem::ToolSearchCall {
@@ -276,9 +355,10 @@ impl ToolRouter {
                     })?;
                 Ok(Some(ToolCall {
                     tool_name: ToolName::plain("tool_search"),
-                    call_id,
+                    call_id: call_id.into(),
                     payload: ToolPayload::ToolSearch { arguments },
                     encrypted_function_args: None,
+                    native_call: None,
                 }))
             }
             ResponseItem::ToolSearchCall { .. } => Ok(None),
@@ -290,9 +370,10 @@ impl ToolRouter {
                 ..
             } => Ok(Some(ToolCall {
                 tool_name: ToolName::new(namespace, name).with_default_namespace(),
-                call_id,
+                call_id: call_id.into(),
                 payload: ToolPayload::Custom { input },
                 encrypted_function_args: None,
+                native_call: None,
             })),
             _ => Ok(None),
         }
@@ -360,9 +441,41 @@ impl ToolRouter {
             tool_name,
             call_id,
             payload,
+            native_call,
             ..
         } = call;
 
+        // Only async messages require this dispatch restriction; other tools'
+        // exposure remains advertisement policy.
+        if tool_name.name == SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME
+            && (tool_name.is_default_namespace()
+                || tool_name.namespace.as_deref() == Some(MESSAGE_USER_NAMESPACE))
+            && !matches!(source, ToolCallSource::CodeMode { .. })
+            && self
+                .registry
+                .registered_tool(&tool_name)
+                .is_some_and(|tool| {
+                    tool.is_trusted
+                        && is_hidden_by_code_mode_only(self.tool_mode, &tool_name, tool.exposure)
+                })
+        {
+            let tool_name = codex_tools::code_mode_name_for_tool_name(&tool_name);
+            return Err(FunctionCallError::RespondToModel(format!(
+                "{tool_name} requires code mode"
+            )));
+        }
+
+        // Observe reports here so a denial before the handler runs also reaches the worker.
+        let worker_stop = step_context
+            .worker_self_stop
+            .as_ref()
+            .filter(|_| {
+                matches!(tool_name.name.as_str(), "send_message" | "post")
+                    && self
+                        .registered_tool(&tool_name)
+                        .is_some_and(|tool| is_native_agent_tool(tool, &step_context.turn))
+            })
+            .cloned();
         // Keep the legacy ToolInvocation.turn field tied to the same request state until handlers migrate.
         let turn = Arc::clone(&step_context.turn);
         let invocation = ToolInvocation {
@@ -375,11 +488,73 @@ impl ToolRouter {
             tool_name,
             source,
             payload,
+            native_call,
+            environments: Default::default(),
         };
 
-        self.registry
+        let result = self
+            .registry
             .dispatch_any_with_state(invocation, call_state)
-            .await
+            .await;
+        if let Some(stop) = worker_stop
+            && !result
+                .as_ref()
+                .is_ok_and(|output| output.result.success_for_logging())
+        {
+            stop.send_failed.get_or_init(|| ());
+        }
+        result
+    }
+}
+
+/// Records the registered inventory once per sampling request, before transport retries.
+/// Registrations do not imply model visibility or reachability; hosted tools are excluded.
+pub(crate) fn record_registration_metrics(
+    router: &ToolRouter,
+    telemetry: &SessionTelemetry,
+    incremental_tools: bool,
+) {
+    let mut direct = 0usize;
+    let mut direct_model_only = 0usize;
+    let mut deferred = 0usize;
+    let mut deferred_model_only = 0usize;
+    let mut code_mode_only = 0usize;
+    let mut hidden = 0usize;
+    for tool in router.registry.entries() {
+        match tool.exposure {
+            ToolExposure::Direct => direct += 1,
+            ToolExposure::DirectModelOnly => direct_model_only += 1,
+            ToolExposure::Deferred => deferred += 1,
+            ToolExposure::DeferredModelOnly => deferred_model_only += 1,
+            ToolExposure::CodeModeOnly => code_mode_only += 1,
+            ToolExposure::Hidden => hidden += 1,
+        }
+    }
+
+    let tool_mode = match router.tool_mode {
+        ToolMode::Direct => "direct",
+        ToolMode::CodeMode => "code_mode",
+        ToolMode::CodeModeOnly => "code_mode_only",
+    };
+    let incremental_tools = if incremental_tools { "true" } else { "false" };
+    for (exposure, count) in [
+        (EXPOSURE_DIRECT, direct),
+        (EXPOSURE_DIRECT_MODEL_ONLY, direct_model_only),
+        (EXPOSURE_DEFERRED, deferred),
+        (EXPOSURE_DEFERRED_MODEL_ONLY, deferred_model_only),
+        (EXPOSURE_CODE_MODE_ONLY, code_mode_only),
+        (EXPOSURE_HIDDEN, hidden),
+    ] {
+        telemetry.histogram_with_boundaries(
+            TOOL_REGISTRATIONS_METRIC,
+            i64::try_from(count).unwrap_or(i64::MAX),
+            TOOL_REGISTRATIONS_METRIC_BUCKETS,
+            &[
+                ("exposure", exposure),
+                ("tool_mode", tool_mode),
+                ("incremental_tools", incremental_tools),
+            ],
+        );
     }
 }
 

@@ -40,7 +40,7 @@ use rmcp::model::Resource;
 use rmcp::model::ResourceContents;
 use rmcp::model::ResourceTemplate;
 use rmcp::model::ServerCapabilities;
-use rmcp::model::ServerInfo;
+use rmcp::model::ServerConfig;
 use rmcp::model::Tool;
 use rmcp::model::ToolAnnotations;
 use rmcp::transport::StreamableHttpServerConfig;
@@ -113,29 +113,39 @@ struct EchoArgs {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref() {
-        Some(value) if value == std::ffi::OsStr::new("--http-headers-helper") => {
-            if std::env::var_os("MCP_TEST_AMBIENT_SECRET").is_some() {
-                return Err("helper inherited ambient secret".into());
-            }
-            if let Some(invocations) = args.next() {
-                let count = fs::read_to_string(&invocations).unwrap_or_default().len() + 1;
-                fs::write(invocations, "x".repeat(count))?;
-                let header =
-                    if args.next().as_deref() == Some(std::ffi::OsStr::new("--authorization")) {
-                        "Authorization"
-                    } else {
-                        "Proxy-Authorization"
-                    };
-                println!(
-                    r#"{{"{header}":"Bearer gateway-token","X-Helper-Generation":"{count}"}}"#
-                );
-            } else {
-                println!(r#"{{"Proxy-Authorization":"Bearer gateway-token"}}"#);
-            }
-            return Ok(());
+    let executable = std::env::current_exe()?;
+    let path_only_helper = executable.file_stem() == Some(std::ffi::OsStr::new("header helper"));
+    if path_only_helper
+        || args.next().as_deref() == Some(std::ffi::OsStr::new("--http-headers-helper"))
+    {
+        if std::env::var_os("MCP_TEST_AMBIENT_SECRET").is_some() {
+            return Err("helper inherited ambient secret".into());
         }
-        _ => {}
+        let invocations = if path_only_helper {
+            Some(executable.with_file_name("helper-invocations"))
+        } else {
+            args.next().map(std::path::PathBuf::from)
+        };
+        if let Some(invocations) = invocations {
+            let mut log = fs::read_to_string(&invocations).unwrap_or_default();
+            log.push(match std::env::var_os("MCP_TEST_HELPER_GRANT") {
+                Some(value) if value == "granted" => 'g',
+                Some(_) => return Err("unexpected helper grant value".into()),
+                None => 'x',
+            });
+            let count = log.len();
+            fs::write(invocations, log)?;
+            let header = if args.next().as_deref() == Some(std::ffi::OsStr::new("--authorization"))
+            {
+                "Authorization"
+            } else {
+                "Proxy-Authorization"
+            };
+            println!(r#"{{"{header}":"Bearer gateway-token","X-Helper-Generation":"{count}"}}"#);
+        } else {
+            println!(r#"{{"Proxy-Authorization":"Bearer gateway-token"}}"#);
+        }
+        return Ok(());
     }
     let bind_addr = parse_bind_addr()?;
     let post_failure_state = PostFailureState::default();
@@ -164,6 +174,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(bound_addr_file, actual_bind_addr.to_string())?;
     }
     eprintln!("starting rmcp streamable http test server on http://{actual_bind_addr}/mcp");
+
+    let mut transport_config = StreamableHttpServerConfig::default();
+    if !actual_bind_addr.ip().is_loopback() {
+        transport_config
+            .allowed_hosts
+            .push(actual_bind_addr.to_string());
+        transport_config =
+            transport_config.with_allowed_origins([format!("http://{actual_bind_addr}")]);
+    }
 
     let router = Router::new()
         .route(
@@ -220,7 +239,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             StreamableHttpService::new(
                 || Ok(TestToolServer::new()),
                 Arc::new(LocalSessionManager::default()),
-                StreamableHttpServerConfig::default(),
+                transport_config,
             ),
         )
         .layer(middleware::from_fn_with_state(
@@ -251,8 +270,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 impl ServerHandler for TestToolServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()

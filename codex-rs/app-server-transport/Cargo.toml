@@ -13,7 +13,9 @@ doctest = false
 workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
+codex-app-server-remote-client = { workspace = true }
+codex-http-client = { workspace = true }
+codex-websocket-client = { workspace = true }
 axum = { workspace = true, default-features = false, features = [
     "http1",
     "json",
@@ -21,27 +23,28 @@ axum = { workspace = true, default-features = false, features = [
     "ws",
 ] }
 base64 = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
 codex-api = { workspace = true }
 codex-app-server-protocol = { workspace = true }
-codex-core = { workspace = true }
+codex-features = { workspace = true }
 codex-login = { workspace = true }
 codex-model-provider = { workspace = true }
 codex-protocol = { workspace = true }
+codex-runtime-agent-instance = { workspace = true }
 codex-state = { workspace = true }
 codex-uds = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
+codex-utils-home-dir = { workspace = true }
+codex-utils-path = { workspace = true }
 codex-utils-rustls-provider = { workspace = true }
-constant_time_eq = { workspace = true }
+codex-websocket-auth = { workspace = true }
 futures = { workspace = true }
 gethostname = { workspace = true }
-hmac = { workspace = true }
 httpdate = { workspace = true }
-jsonwebtoken = { workspace = true }
 owo-colors = { workspace = true, features = ["supports-colors"] }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+# Preserve large numbers in JSON-RPC payloads and daemon recovery snapshots.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 sha2 = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true, features = [
@@ -60,9 +63,20 @@ uuid = { workspace = true, features = ["serde", "v7"] }
 libc = { workspace = true }
 signal-hook = { workspace = true }
 
+# Build OpenSSL from source for standalone musl builds.
+[target.x86_64-unknown-linux-musl.dependencies]
+openssl-sys = { workspace = true, features = ["vendored"] }
+
+[target.aarch64-unknown-linux-musl.dependencies]
+openssl-sys = { workspace = true, features = ["vendored"] }
+
 [dev-dependencies]
+anyhow = { workspace = true }
+core_test_support = { workspace = true }
+wiremock = { workspace = true }
 chrono = { workspace = true }
 codex-config = { workspace = true }
+codex-core = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

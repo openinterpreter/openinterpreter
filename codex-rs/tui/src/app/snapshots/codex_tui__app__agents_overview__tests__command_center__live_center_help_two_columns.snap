@@ -2,26 +2,26 @@
 source: tui/src/app/agent_center_tests.rs
 expression: "screen(&view, width, height)"
 ---
-  Agent command center  Group: Project  g
+  Agent command center  Group: Project
    All 3   Needs you 1   Working 0   Ready 1   Inactive 1
   ────────────────────────────────────────────────────────
   Task shortcuts
 
-  Navigate             Tasks
-  ↑       Up           n          New
-  ↓       Down         w          New worktree
-  enter   Open         o          Resume
-  pgup    Page up      r          Rename
-  pgdn    Page down    x          Stop
-  ctrl+c  Quit         a          Archive
-                       h          Hide
-                       backspace  Delete
+  Navigate                 Tasks
+  ↑      Up                n          New
+  ↓      Down              w          New worktree
+  enter  Open              o          Resume
+  pgup   Page up           f          Fork
+  pgdn   Page down         r          Rename
+  ⇧↓     Next group        x          Stop
+  ⇧↑     Previous group    a          Archive
+  ⌃c     Quit              h          Hide
+                           backspace  Delete
 
-                       View
-                       tab/shift+tab  Filter
-                       f              Search
-                       g              Group
-
+                           View
+                           tab/⇧tab  Filter
+                           /         Search
+                           g         Group
 
 
 

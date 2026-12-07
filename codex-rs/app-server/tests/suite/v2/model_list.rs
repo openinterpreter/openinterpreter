@@ -1,12 +1,12 @@
 use std::time::Duration;
 
+use super::https_mock::https_mock_server;
 use anyhow::Error;
 use anyhow::Result;
 use app_test_support::ChatGptAuthFixture;
 use app_test_support::TestAppServer;
 use app_test_support::write_chatgpt_auth;
 use app_test_support::write_models_cache;
-use app_test_support::write_models_cache_with_models;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ExperimentalFeatureEnablementSetParams;
 use codex_app_server_protocol::ExperimentalFeatureEnablementSetResponse;
@@ -21,7 +21,7 @@ use codex_app_server_protocol::RequestId;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_login::AuthKeyringBackendKind;
 use codex_login::login_with_api_key;
-use codex_model_provider_info::ModelProviderInfo;
+use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::openai_models::MODEL_SPECIALTY_CYBER;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelPreset;
@@ -38,19 +38,21 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+use wiremock::matchers::query_param;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 
-#[test_case(None, false, true; "default off")]
-#[test_case(None, true, true; "app rollout")]
-#[test_case(Some(false), true, true; "user opt out")]
-#[test_case(Some(true), false, true; "user opt in")]
-#[test_case(Some(true), false, false; "base URL without catalog opt in")]
+#[test_case(None, None, true; "default on")]
+#[test_case(None, Some(false), true; "app rollback")]
+#[test_case(None, Some(true), true; "app rollout")]
+#[test_case(Some(false), Some(true), true; "user opt out")]
+#[test_case(Some(true), Some(false), true; "user opt in")]
+#[test_case(Some(true), Some(false), false; "base URL without catalog opt in")]
 #[tokio::test]
 async fn api_key_model_discovery_startup_enablement_respects_user_config(
     user_enablement: Option<bool>,
-    app_enablement: bool,
+    app_enablement: Option<bool>,
     catalog_opt_in: bool,
 ) -> Result<()> {
     let server = MockServer::start().await;
@@ -104,15 +106,38 @@ requires_openai_auth = true
         .with_env_overrides(&[("OPENAI_API_KEY", None), ("CODEX_API_KEY", None)])
         .build_initialized()
         .await?;
-    let provider = ModelProviderInfo::create_openai_provider(Some(format!("{server_uri}/v1")));
-    let mut provider_models =
-        codex_models_manager::provider_catalog_models::bundled_provider_model_infos(&provider);
-    provider_models.sort_by_key(|model| model.priority);
-    let mut provider_models = ModelPreset::filter_by_auth(
-        provider_models.into_iter().map(Into::into).collect(),
+    // Exercise runtime toggles after login has replaced the startup catalog manager.
+    if let Some(enabled) = app_enablement {
+        let _: ExperimentalFeatureEnablementSetResponse = mcp
+            .request(
+                |request_id| ClientRequest::ExperimentalFeatureEnablementSet {
+                    request_id,
+                    params: ExperimentalFeatureEnablementSetParams {
+                        enablement: [("api_key_model_discovery".to_string(), !enabled)].into(),
+                    },
+                },
+            )
+            .await?;
+    }
+    let config_path = codex_home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?
+        .replace("name = \"OpenAI\"", "name = \"After login\"");
+    std::fs::write(config_path, config)?;
+    let login = mcp.send_login_account_api_key_request("test-key").await?;
+    let _: codex_app_server_protocol::LoginAccountResponse = mcp.read_response(login).await?;
+    let _: ModelListResponse = mcp
+        .request(|request_id| ClientRequest::ModelList {
+            request_id,
+            params: ModelListParams::default(),
+        })
+        .await?;
+    let mut bundled = codex_models_manager::bundled_models_response()?.models;
+    bundled.sort_by_key(|model| model.priority);
+    let mut bundled = ModelPreset::filter_by_auth(
+        bundled.into_iter().map(Into::into).collect(),
         /*chatgpt_mode*/ false,
     );
-    ModelPreset::mark_default_by_picker_visibility(&mut provider_models);
+    ModelPreset::mark_default_by_picker_visibility(&mut bundled);
     let mut remote = vec![ModelPreset::from(remote_model)];
     ModelPreset::mark_default_by_picker_visibility(&mut remote);
     let _: ExperimentalFeatureEnablementSetResponse = mcp
@@ -120,7 +145,10 @@ requires_openai_auth = true
             |request_id| ClientRequest::ExperimentalFeatureEnablementSet {
                 request_id,
                 params: ExperimentalFeatureEnablementSetParams {
-                    enablement: [("api_key_model_discovery".to_string(), app_enablement)].into(),
+                    enablement: app_enablement
+                        .into_iter()
+                        .map(|enabled| ("api_key_model_discovery".to_string(), enabled))
+                        .collect(),
                 },
             },
         )
@@ -132,27 +160,29 @@ requires_openai_auth = true
                 limit: Some(100),
                 include_hidden: Some(true),
                 cursor: None,
-                model_provider: None,
+                ..Default::default()
             },
         })
         .await?;
-    let enabled = user_enablement.unwrap_or(app_enablement) && catalog_opt_in;
-    let expected = if enabled { &remote } else { &provider_models };
+    let enabled = user_enablement.or(app_enablement).unwrap_or(true) && catalog_opt_in;
+    let expected: &[ModelPreset] = if enabled {
+        &remote
+    } else if catalog_opt_in {
+        // The rollout gate suppresses discovery, but an explicit catalog still
+        // prevents bundled models from being advertised for this provider.
+        &[]
+    } else {
+        &bundled
+    };
     assert_eq!(
         response,
         ModelListResponse {
-            data: expected
-                .iter()
-                .map(|preset| Model {
-                    // These catalogs retain personality metadata; the cache fixture does not.
-                    supports_personality: preset.supports_personality,
-                    ..model_from_preset(preset)
-                })
-                .collect(),
+            data: expected.iter().map(model_from_preset).collect(),
             next_cursor: None,
         }
     );
-    if !enabled {
+    // Only startup opt-outs prevent fetches before the app sends its enablement.
+    if user_enablement == Some(false) || !catalog_opt_in {
         assert!(
             server
                 .received_requests()
@@ -195,10 +225,6 @@ fn model_from_preset(preset: &ModelPreset) -> Model {
             .collect(),
         default_reasoning_effort: preset.default_reasoning_effort.clone(),
         input_modalities: preset.input_modalities.clone(),
-        // `write_models_cache().await` round-trips through a simplified ModelInfo fixture that does not
-        // preserve personality placeholders in base instructions, so app-server list results from
-        // cache report `supports_personality = false`.
-        // todo(sayan): fix, maybe make roundtrip use ModelInfo only
         supports_personality: false,
         multi_agent_version: preset.multi_agent_version.map(Into::into),
         additional_speed_tiers: preset.additional_speed_tiers.clone(),
@@ -234,20 +260,91 @@ fn expected_visible_models() -> Vec<Model> {
         .collect()
 }
 
-async fn write_visible_bundled_models_cache(codex_home: &std::path::Path) -> Result<()> {
-    let models = codex_models_manager::bundled_models_response()?
-        .models
+#[tokio::test]
+async fn model_list_discovers_https_gateway_preserves_picker_without_catalog() -> Result<()> {
+    let bundled: Vec<_> = expected_visible_models()
         .into_iter()
-        .filter(|model| model.visibility == ModelVisibility::List)
+        .map(|model| model.id)
         .collect();
-    write_models_cache_with_models(codex_home, models).await?;
+    for response in [
+        ResponseTemplate::new(200).set_body_json(json!({
+            "object": "list",
+            "data": [
+                {"id": "gateway-coder", "object": "model", "created": 1, "owned_by": "gateway"},
+                {"id": "gateway-image-only", "object": "model", "created": 1, "owned_by": "gateway"}
+            ]
+        })),
+        ResponseTemplate::new(403),
+    ] {
+        assert_eq!(https_gateway_picker_ids(response).await?, bundled);
+    }
     Ok(())
+}
+
+#[tokio::test]
+async fn model_list_discovers_https_gateway_uses_codex_catalog() -> Result<()> {
+    let model = ModelInfo {
+        visibility: codex_protocol::openai_models::ModelVisibility::List,
+        ..codex_models_manager::model_info::model_info_from_slug("gateway-coder")
+    };
+    let picker =
+        https_gateway_picker_ids(ResponseTemplate::new(200).set_body_json(ModelsResponse {
+            models: vec![model],
+        }))
+        .await?;
+    assert_eq!(picker, ["gateway-coder"]);
+    Ok(())
+}
+
+async fn https_gateway_picker_ids(response: ResponseTemplate) -> Result<Vec<String>> {
+    let home = TempDir::new()?;
+    let gateway = MockServer::start().await;
+    let (origin, ca, _tls) = https_mock_server(home.path(), &gateway).await?;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(query_param(
+            "client_version",
+            codex_models_manager::client_version_to_whole(),
+        ))
+        .and(header("authorization", "Bearer gateway-test-key"))
+        .respond_with(response)
+        .expect(1..)
+        .mount(&gateway)
+        .await;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            r#"model_provider = "gateway"
+[model_providers.gateway]
+name = "Test Gateway"
+base_url = "{origin}/v1"
+env_key = "GATEWAY_TEST_KEY"
+"#
+        ),
+    )?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("CODEX_CA_CERTIFICATE", ca.to_str()),
+            ("GATEWAY_TEST_KEY", Some("gateway-test-key")),
+            ("NO_PROXY", Some("127.0.0.1")),
+        ])
+        .build_initialized()
+        .await?;
+    let result: ModelListResponse = app
+        .request(|request_id| ClientRequest::ModelList {
+            request_id,
+            params: ModelListParams::default(),
+        })
+        .await?;
+    Ok(result.data.into_iter().map(|model| model.id).collect())
 }
 
 #[tokio::test]
 async fn list_models_returns_all_models_with_large_limit() -> Result<()> {
     let codex_home = TempDir::new()?;
-    write_visible_bundled_models_cache(codex_home.path()).await?;
+    write_models_cache(codex_home.path()).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -263,30 +360,14 @@ async fn list_models_returns_all_models_with_large_limit() -> Result<()> {
                 limit: Some(100),
                 cursor: None,
                 include_hidden: None,
-                model_provider: None,
+                ..Default::default()
             },
         })
         .await?;
 
     let expected_models = expected_visible_models();
 
-    assert_eq!(
-        items
-            .iter()
-            .map(|model| (&model.id, model.is_default, model.hidden))
-            .collect::<Vec<_>>(),
-        expected_models
-            .iter()
-            .map(|model| (&model.id, model.is_default, model.hidden))
-            .collect::<Vec<_>>(),
-    );
-    for slug in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] {
-        assert_eq!(
-            items.iter().find(|model| model.id == slug),
-            expected_models.iter().find(|model| model.id == slug),
-            "bundled GPT-6 metadata differs for {slug}",
-        );
-    }
+    assert_eq!(items, expected_models);
     assert!(next_cursor.is_none());
     Ok(())
 }
@@ -294,11 +375,7 @@ async fn list_models_returns_all_models_with_large_limit() -> Result<()> {
 #[tokio::test]
 async fn list_models_includes_hidden_models() -> Result<()> {
     let codex_home = TempDir::new()?;
-    write_models_cache_with_models(
-        codex_home.path(),
-        codex_models_manager::bundled_models_response()?.models,
-    )
-    .await?;
+    write_models_cache(codex_home.path()).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -314,7 +391,7 @@ async fn list_models_includes_hidden_models() -> Result<()> {
                 limit: Some(100),
                 cursor: None,
                 include_hidden: Some(true),
-                model_provider: None,
+                ..Default::default()
             },
         })
         .await?;
@@ -335,9 +412,30 @@ async fn list_models_uses_remote_catalog_as_source_of_truth(
     let remote_models = [
         (
             json!("2030-01-01T00:00:00Z"),
-            json!({ "cyber": ["standard", "daybreak_blue"] }),
+            json!({
+                "cyber": ["standard", "daybreak_blue"],
+                "daybreak_availability": "available",
+            }),
         ),
-        (json!(null), json!({ "cyber": ["daybreak_red"] })),
+        (
+            json!(null),
+            json!({
+                "cyber": ["daybreak_red"],
+                "daybreak_availability": "available",
+            }),
+        ),
+        (
+            json!(null),
+            json!({ "cyber": [], "daybreak_availability": "unavailable_for_model" }),
+        ),
+        (
+            json!(null),
+            json!({ "cyber": ["standard"], "daybreak_availability": "future_status" }),
+        ),
+        (
+            json!(null),
+            json!({ "cyber": ["standard"], "daybreak_availability": "enrollment_required" }),
+        ),
         (json!(null), json!({ "cyber": [] })),
         (json!(null), json!(null)),
     ]
@@ -384,7 +482,8 @@ async fn list_models_uses_remote_catalog_as_source_of_truth(
         .and(header("authorization", format!("Bearer {bearer_token}")))
         .respond_with(
             ResponseTemplate::new(/*s*/ 200).set_body_json(ModelsResponse {
-                models: remote_models.clone(),
+                // This custom provider expects priority ordering even if the array is unsorted.
+                models: remote_models.iter().rev().cloned().collect(),
             }),
         )
         .expect(1..)
@@ -437,7 +536,7 @@ model_catalog_url = "{server_uri}/v1/models"
             limit: Some(100),
             cursor: None,
             include_hidden: None,
-            model_provider: None,
+            ..Default::default()
         })
         .await?;
     let response = mcp
@@ -459,9 +558,18 @@ model_catalog_url = "{server_uri}/v1/models"
             .map(|model| model["availableAccessPrograms"].clone())
             .collect::<Vec<_>>(),
         vec![
-            json!({ "cyber": ["standard", "daybreakBlue"] }),
-            json!({ "cyber": ["daybreakRed"] }),
-            json!({ "cyber": [] }),
+            json!({
+                "cyber": ["standard", "daybreakBlue"],
+                "daybreakAvailability": "available",
+            }),
+            json!({
+                "cyber": ["daybreakRed"],
+                "daybreakAvailability": "available",
+            }),
+            json!({ "cyber": [], "daybreakAvailability": "unavailableForModel" }),
+            json!({ "cyber": ["standard"], "daybreakAvailability": "default" }),
+            json!({ "cyber": ["standard"], "daybreakAvailability": "enrollmentRequired" }),
+            json!({ "cyber": [], "daybreakAvailability": "default" }),
             json!(null),
         ]
     );
@@ -497,9 +605,60 @@ model_catalog_url = "{server_uri}/v1/models"
 }
 
 #[tokio::test]
+async fn list_models_uses_display_order_and_marks_the_selection_default() -> Result<()> {
+    let home = TempDir::new()?;
+    let backend = MockServer::start().await;
+    let models = [("z-model", 3), ("a-model", 2), ("recommended", 1)]
+        .into_iter()
+        .map(|(slug, priority)| ModelInfo {
+            priority,
+            visibility: ModelVisibility::List,
+            ..model_info_from_slug(slug)
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/backend-api/codex/models"))
+        .respond_with(ResponseTemplate::new(/*s*/ 200).set_body_json(ModelsResponse { models }))
+        .mount(&backend)
+        .await;
+    write_chatgpt_auth(
+        home.path(),
+        ChatGptAuthFixture::new("chatgpt-access-token").plan_type("team"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!("openai_base_url = \"{}/backend-api/codex\"", backend.uri()),
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let response: ModelListResponse = server
+        .request(|request_id| ClientRequest::ModelList {
+            request_id,
+            params: ModelListParams::default(),
+        })
+        .await?;
+    assert_eq!(
+        response
+            .data
+            .iter()
+            .map(|row| (row.model.as_str(), row.is_default))
+            .collect::<Vec<_>>(),
+        [
+            ("z-model", false),
+            ("a-model", false),
+            ("recommended", true)
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_models_pagination_works() -> Result<()> {
     let codex_home = TempDir::new()?;
-    write_visible_bundled_models_cache(codex_home.path()).await?;
+    write_models_cache(codex_home.path()).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -521,7 +680,7 @@ async fn list_models_pagination_works() -> Result<()> {
                     limit: Some(1),
                     cursor: cursor.clone(),
                     include_hidden: None,
-                    model_provider: None,
+                    ..Default::default()
                 },
             })
             .await?;
@@ -532,16 +691,7 @@ async fn list_models_pagination_works() -> Result<()> {
         if let Some(next_cursor) = next_cursor {
             cursor = Some(next_cursor);
         } else {
-            assert_eq!(
-                items
-                    .iter()
-                    .map(|model| (&model.id, model.is_default, model.hidden))
-                    .collect::<Vec<_>>(),
-                expected_models
-                    .iter()
-                    .map(|model| (&model.id, model.is_default, model.hidden))
-                    .collect::<Vec<_>>(),
-            );
+            assert_eq!(items, expected_models);
             return Ok(());
         }
     }
@@ -567,7 +717,7 @@ async fn list_models_rejects_invalid_cursor() -> Result<()> {
             limit: None,
             cursor: Some("invalid".to_string()),
             include_hidden: None,
-            model_provider: None,
+            ..Default::default()
         })
         .await?;
 

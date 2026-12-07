@@ -2,22 +2,18 @@
 source: tui/src/status/tests.rs
 expression: sanitized
 ---
-/status
+  >_ OpenAI Codex (v0.0.0)
 
-╭─────────────────────────────────────────────────────────────────────────────╮
-│  >_ OpenAI Codex (v0.0.40)                                                  │
-│                                                                             │
-│ Visit https://chatgpt.com/codex/settings/usage for up-to-date               │
-│ information on rate limits and credits                                      │
-│                                                                             │
-│  Model:            gpt-5.1-codex (reasoning none, summaries auto)           │
-│  Directory: [[workspace]]                                                   │
-│  Permissions:      Custom (workspace with network access, Ask for approval) │
-│  Agents.md:        <none>                                                   │
-│                                                                             │
-│  Token usage:      2K total  (1.4K input + 600 output)                      │
-│  Context window:   100% left (2.2K used / 272K)                             │
-│  5h limit:         [███████████░░░░░░░░░] 55% left (resets 09:25)           │
-│  Weekly limit:     [██████████████░░░░░░] 70% left (resets 09:55)           │
-│  Credits:          Available                                                │
-╰─────────────────────────────────────────────────────────────────────────────╯
+  Visit https://chatgpt.com/settings/usage for up-to-date
+  information on rate limits and credits
+
+  Model:           gpt-5.1-codex (reasoning none, summaries auto)
+  Directory:       [[workspace]]
+  Permissions:     Custom (workspace with network access, Ask for approval)
+  Agents.md:       <none>
+  Account:         user@example.com (Pro 200)
+
+  Context window:  100% left (2.2K used / 272K)
+  5h limit:        [███████████░░░░░░░░░] 55% left (resets 09:25)
+  Weekly limit:    [██████████████░░░░░░] 70% left (resets 09:55)
+  Credits:         Available

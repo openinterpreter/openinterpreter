@@ -31,6 +31,25 @@ fn primary_runtime_cache_uses_user_profile_on_windows() {
     ));
 }
 
+#[cfg(windows)]
+#[test]
+fn managed_windows_root_accepts_redirected_target_but_not_unowned_alias() {
+    let temp = TempDir::new().unwrap();
+    let target = temp.path().join("redirected-cache");
+    let owned = temp.path().join(".cache");
+    let alias = temp.path().join("unowned-alias");
+    let other = temp.path().join("different-source");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    crate::test_support::create_directory_junction(&target, &owned);
+    crate::test_support::create_directory_junction(&target, &alias);
+    let canonical = owned.canonicalize().unwrap();
+    assert!(is_expected_managed_path(&canonical, &owned));
+    assert!(is_expected_managed_path(&owned, &owned));
+    assert!(!is_expected_managed_path(&alias, &owned));
+    assert!(!is_expected_managed_path(&other, &owned));
+}
+
 fn config_layer_stack_with_user_config(
     requirements_toml: &str,
     user_config: Option<(&str, AbsolutePathBuf)>,
@@ -138,15 +157,28 @@ restrict_to_allowed_sources = true
 
 [marketplaces.allowed_sources.internal]
 source = "host_pattern"
-host_pattern = '^git\.example\.com$'
+host_pattern = '^(git\.example\.com|\[2001:db8::7\])$'
 url = "https://github.com/example/ignored.git"
 ref = "ignored"
 "#,
     );
 
     for source in [
+        "http://git.example.com/team/plugins.git",
         "https://git.example.com/team/plugins.git",
+        "https://user@git.example.com:8443/team/plugins.git",
+        "https://user%5Cname@git.example.com/team/plugins.git",
+        r"http://git.example.com/team\plugins.git",
+        r"https://git.example.com/team\@plugins.git",
+        r"https://git.example.com?repository=team\@plugins.git",
         "ssh://git@git.example.com/team/plugins.git",
+        "ssh://alice%40example.com@git.example.com/team/plugins.git",
+        "ssh://alice@example.com@git.example.com/team/plugins.git",
+        "ssh://team%2Bci@git.example.com:02222/team/my%20plugins.git",
+        "ssh://DOMAIN%5Cgit@git.example.com/team/plugins.git",
+        "ssh://git@[2001:db8:0:0:0:0:0:7]/team/plugins@[stable].git",
+        "ssh://git@git.example.com/team/plugins%40%5Bnext.git",
+        "git@git.example.com:team/plugins@[next.git",
         "git@git.example.com:team/plugins.git",
     ] {
         assert_eq!(
@@ -551,6 +583,28 @@ enabled = true
             .collect::<Vec<_>>(),
         vec!["sample@allowed".to_string()]
     );
+
+    let opt_ins = serde_json::from_value(serde_json::json!({
+        "sample@blocked": { "enabled": true },
+        "extra@allowed": {},
+        "extra@blocked": {},
+    }))
+    .expect("executor plugin settings");
+    let catalog = crate::PluginCatalogConfig::from_thread_and_executors(
+        &stack,
+        codex_home.path(),
+        [("a", &opt_ins), ("b", &opt_ins)],
+    );
+    // A shared policy decision for the same extra ID must preserve both opt-ins.
+    for environment in ["a", "b", "c"] {
+        assert!(catalog.includes(environment, "sample@allowed"));
+        assert!(!catalog.includes(environment, "sample@blocked"));
+        assert!(!catalog.includes(environment, "extra@blocked"));
+        assert_eq!(
+            catalog.includes(environment, "extra@allowed"),
+            environment != "c"
+        );
+    }
 
     let raw = stack.effective_user_config().expect("raw user config");
     assert!(raw["marketplaces"]["blocked"].is_table());

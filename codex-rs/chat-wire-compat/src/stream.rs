@@ -20,6 +20,8 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio::time::timeout;
 
+const MAX_TOOL_CALLS_PER_RESPONSE: usize = 1024;
+
 #[derive(Debug, Deserialize, Default)]
 pub(crate) struct ChatCompletionChunk {
     #[serde(default)]
@@ -98,12 +100,12 @@ struct StreamState {
     message_item_id: String,
     reasoning_item_id: String,
     created_sent: bool,
+    saw_finish: bool,
     assistant_item_started: bool,
     assistant_text: String,
     reasoning_item_started: bool,
     reasoning_content: String,
     tool_calls: Vec<PartialToolCall>,
-    finalized_tool_call_count: usize,
     usage: Option<ChatUsage>,
     server_model: Option<String>,
 }
@@ -112,15 +114,15 @@ impl StreamState {
     fn new() -> Self {
         Self {
             response_id: "chatcmpl-compat".to_string(),
-            message_item_id: std::convert::identity("chat-message-1".to_string()),
-            reasoning_item_id: std::convert::identity("chat-reasoning-1".to_string()),
+            message_item_id: "chat-message-1".to_string(),
+            reasoning_item_id: "chat-reasoning-1".to_string(),
             created_sent: false,
+            saw_finish: false,
             assistant_item_started: false,
             assistant_text: String::new(),
             reasoning_item_started: false,
             reasoning_content: String::new(),
             tool_calls: Vec::new(),
-            finalized_tool_call_count: 0,
             usage: None,
             server_model: None,
         }
@@ -142,8 +144,10 @@ pub(crate) fn spawn_chat_stream(
         tool_kinds,
     ));
     ResponseStream {
+        routing_affinity: None,
         rx_event,
         upstream_request_id: None,
+        interrupt: None,
     }
 }
 
@@ -173,7 +177,15 @@ async fn process_chat_sse(
                 return;
             }
             Ok(None) => {
-                let _ = finalize_and_complete(&tx_event, &mut state, &tool_kinds).await;
+                if state.saw_finish {
+                    finish_stream(&tx_event, &mut state, &tool_kinds).await;
+                } else {
+                    let _ = tx_event
+                        .send(Err(ApiError::Stream(
+                            "chat stream closed before a terminal signal".to_string(),
+                        )))
+                        .await;
+                }
                 return;
             }
             Err(_) => {
@@ -187,7 +199,7 @@ async fn process_chat_sse(
         };
 
         if sse.data.trim() == "[DONE]" {
-            let _ = finalize_and_complete(&tx_event, &mut state, &tool_kinds).await;
+            finish_stream(&tx_event, &mut state, &tool_kinds).await;
             return;
         }
 
@@ -284,12 +296,16 @@ async fn process_chat_sse(
                             state.assistant_item_started = true;
                             if tx_event
                                 .send(Ok(ResponseEvent::OutputItemAdded(ResponseItem::Message {
+                                    encrypted_content: None,
+                                    status: None,
                                     id: Some(ResponseItemId::from_server(
                                         state.message_item_id.clone(),
                                     )),
                                     role: "assistant".to_string(),
                                     content: vec![ContentItem::OutputText {
                                         text: String::new(),
+                                        annotations: None,
+                                        logprobs: None,
                                     }],
                                     phase: None,
                                     internal_chat_message_metadata_passthrough: None,
@@ -320,17 +336,12 @@ async fn process_chat_sse(
                         let index = tool_call
                             .index
                             .unwrap_or_else(|| state.tool_calls.len().saturating_sub(1));
-                        let starts_new_tool_call = index > state.finalized_tool_call_count
-                            && tool_call.id.is_some()
-                            && tool_call
-                                .function
-                                .as_ref()
-                                .is_some_and(|function| function.name.is_some());
-                        if starts_new_tool_call
-                            && finalize_tool_calls_until(&tx_event, &mut state, &tool_kinds, index)
-                                .await
-                                .is_err()
-                        {
+                        if index >= MAX_TOOL_CALLS_PER_RESPONSE {
+                            let _ = tx_event
+                                .send(Err(ApiError::Stream(
+                                    "chat stream exceeded the tool call limit".to_string(),
+                                )))
+                                .await;
                             return;
                         }
                         let partial = ensure_partial_tool_call(&mut state.tool_calls, index);
@@ -349,28 +360,14 @@ async fn process_chat_sse(
                 }
             }
 
-            if let Some(finish_reason) = choice.finish_reason {
-                match finish_reason.as_str() {
-                    "tool_calls" => {
-                        if finalize_reasoning(&tx_event, &mut state).await.is_err() {
-                            return;
-                        }
-                        if finalize_assistant_message(&tx_event, &mut state)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        if finalize_tool_calls(&tx_event, &mut state, &tool_kinds)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    "stop" | "length" | "content_filter" => {}
-                    _ => {}
+            if let Some(finish_reason) = choice.finish_reason.as_deref() {
+                if finish_reason == "content_filter" {
+                    let _ = tx_event.send(Err(ApiError::ContentFilter)).await;
+                    return;
                 }
+                // Do not finalize a tool when its neighbor starts. Parallel deltas
+                // can still append fragments to earlier calls until stream completion.
+                state.saw_finish |= matches!(finish_reason, "stop" | "tool_calls" | "length");
             }
         }
     }
@@ -408,6 +405,24 @@ async fn finalize_and_complete(
     state: &mut StreamState,
     tool_kinds: &ToolKinds,
 ) -> Result<(), ApiError> {
+    if !state.created_sent {
+        return Err(ApiError::Stream(
+            "chat stream returned no response".to_string(),
+        ));
+    }
+    // Validate the whole tool group before publishing any completed call.
+    for call in &mut state.tool_calls {
+        if call.arguments.is_empty() {
+            call.arguments.push_str("{}");
+        }
+        if call.name.is_none()
+            || !serde_json::from_str::<Value>(&call.arguments).is_ok_and(|value| value.is_object())
+        {
+            return Err(ApiError::Stream(
+                "chat stream returned an incomplete tool call".to_string(),
+            ));
+        }
+    }
     finalize_reasoning(tx_event, state).await?;
 
     finalize_assistant_message(tx_event, state).await?;
@@ -424,16 +439,30 @@ async fn finalize_and_complete(
                 output_tokens: usage.completion_tokens.unwrap_or(0),
                 reasoning_output_tokens: 0,
                 total_tokens: usage.total_tokens.unwrap_or_else(|| {
-                    usage.prompt_tokens.unwrap_or(0) + usage.completion_tokens.unwrap_or(0)
+                    usage
+                        .prompt_tokens
+                        .unwrap_or(0)
+                        .saturating_add(usage.completion_tokens.unwrap_or(0))
                 }),
                 codex_rollout_budget_units: None,
             }),
             usage_metadata: None,
+            reasoning_removals: None,
             end_turn: None,
         }))
         .await
         .map_err(|_| ApiError::Stream("chat stream channel closed".to_string()))?;
     Ok(())
+}
+
+async fn finish_stream(
+    tx_event: &mpsc::Sender<Result<ResponseEvent, ApiError>>,
+    state: &mut StreamState,
+    tool_kinds: &ToolKinds,
+) {
+    if let Err(error) = finalize_and_complete(tx_event, state, tool_kinds).await {
+        let _ = tx_event.send(Err(error)).await;
+    }
 }
 
 async fn finalize_assistant_message(
@@ -445,10 +474,14 @@ async fn finalize_assistant_message(
     }
     tx_event
         .send(Ok(ResponseEvent::OutputItemDone(ResponseItem::Message {
+            encrypted_content: None,
+            status: None,
             id: Some(ResponseItemId::from_server(state.message_item_id.clone())),
             role: "assistant".to_string(),
             content: vec![ContentItem::OutputText {
                 text: state.assistant_text.clone(),
+                annotations: None,
+                logprobs: None,
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
@@ -488,25 +521,7 @@ async fn finalize_tool_calls(
     state: &mut StreamState,
     tool_kinds: &ToolKinds,
 ) -> Result<(), ApiError> {
-    finalize_tool_calls_until(tx_event, state, tool_kinds, state.tool_calls.len()).await?;
-    state.tool_calls.clear();
-    state.finalized_tool_call_count = 0;
-    Ok(())
-}
-
-async fn finalize_tool_calls_until(
-    tx_event: &mpsc::Sender<Result<ResponseEvent, ApiError>>,
-    state: &mut StreamState,
-    tool_kinds: &ToolKinds,
-    end_index: usize,
-) -> Result<(), ApiError> {
-    while state.finalized_tool_call_count < end_index {
-        let Some(slot) = state.tool_calls.get_mut(state.finalized_tool_call_count) else {
-            return Err(ApiError::Stream(
-                "tool call missing streamed index".to_string(),
-            ));
-        };
-        let tool_call = std::mem::take(slot);
+    for tool_call in state.tool_calls.drain(..) {
         let name = tool_call
             .name
             .ok_or_else(|| ApiError::Stream("tool call missing name".to_string()))?;
@@ -515,6 +530,8 @@ async fn finalize_tool_calls_until(
             .unwrap_or_else(|| format!("call_{}", name.replace('.', "_")));
         let item = match tool_kinds.get(&name) {
             Some(ToolOutputKind::Function) => ResponseItem::FunctionCall {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 name,
                 namespace: None,
@@ -527,6 +544,8 @@ async fn finalize_tool_calls_until(
                 name: output_name,
                 namespace,
             }) => ResponseItem::FunctionCall {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 name: output_name.clone(),
                 namespace: Some(namespace.clone()),
@@ -545,6 +564,7 @@ async fn finalize_tool_calls_until(
                     Err(_) => tool_call.arguments.clone(),
                 };
                 ResponseItem::CustomToolCall {
+                    encrypted_content: None,
                     id: None,
                     status: None,
                     call_id,
@@ -555,6 +575,8 @@ async fn finalize_tool_calls_until(
                 }
             }
             None => ResponseItem::FunctionCall {
+                encrypted_content: None,
+                status: None,
                 id: None,
                 name,
                 namespace: None,
@@ -568,7 +590,6 @@ async fn finalize_tool_calls_until(
             .send(Ok(ResponseEvent::OutputItemDone(item)))
             .await
             .map_err(|_| ApiError::Stream("chat stream channel closed".to_string()))?;
-        state.finalized_tool_call_count += 1;
     }
     Ok(())
 }
@@ -759,16 +780,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_chat_stream_finalizes_previous_tool_call_when_next_starts() {
+    async fn spawn_chat_stream_waits_for_interleaved_parallel_tool_arguments() {
         let sse = concat!(
             "data: {\"id\":\"chatcmpl-tool-2\",\"object\":\"chat.completion.chunk\",\"created\":0,",
             "\"model\":\"kimi-k2.5\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,",
-            "\"id\":\"call-shell-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":[\\\"/bin/echo\\\",\\\"one\\\"]}\"}}]},",
+            "\"id\":\"call-shell-1\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":[\\\"/bin/echo\\\"\"}}]},",
             "\"finish_reason\":null}]}\n\n",
             "data: {\"id\":\"chatcmpl-tool-2\",\"object\":\"chat.completion.chunk\",\"created\":0,",
             "\"model\":\"kimi-k2.5\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,",
             "\"id\":\"call-shell-2\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":[\\\"/bin/echo\\\",\\\"two\\\"]}\"}}]},",
             "\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,",
+            "\"function\":{\"arguments\":\",\\\"one\\\"]}\"}}]}}]}\n\n",
             "data: {\"id\":\"chatcmpl-tool-2\",\"object\":\"chat.completion.chunk\",\"created\":0,",
             "\"model\":\"kimi-k2.5\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: [DONE]\n\n"
@@ -795,20 +818,40 @@ mod tests {
             stream
                 .next()
                 .await
-                .expect("first tool should finalize before finish_reason")
+                .expect("first tool finalized")
                 .expect("event"),
-            ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, .. })
-                if call_id == "call-shell-1"
+            ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, arguments, .. })
+                if call_id == "call-shell-1" && arguments == r#"{"command":["/bin/echo","one"]}"#
         ));
         assert!(matches!(
             stream
                 .next()
                 .await
-                .expect("second tool should finalize at finish_reason")
+                .expect("second tool finalized")
                 .expect("event"),
             ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, .. })
                 if call_id == "call-shell-2"
         ));
+    }
+
+    #[tokio::test]
+    async fn chat_stream_eof_without_terminal_signal_is_not_completion() {
+        let sse =
+            "data: {\"id\":\"partial\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+        let events = spawn_chat_stream(
+            Box::pin(futures::stream::once(async move { Ok(sse.into()) })),
+            Duration::from_secs(1),
+            None,
+            ToolKinds::new(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+        assert!(matches!(events.last(), Some(Err(ApiError::Stream(_)))));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ResponseEvent::Completed { .. })))
+        );
     }
 
     #[tokio::test]

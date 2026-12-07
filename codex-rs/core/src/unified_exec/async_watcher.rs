@@ -1,15 +1,16 @@
+use codex_protocol::openai_models::CatalogModel;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use tokio::sync::Mutex;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio::time::Sleep;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::SharedPluginMetricsSidecar;
 use super::UnifiedExecContext;
-use super::process::OutputHandles;
+use super::process::OutputBuffers;
 use super::process::UnifiedExecProcess;
 use super::take_plugin_metrics_sidecar;
 use crate::exec::MAX_EXEC_OUTPUT_DELTAS_PER_CALL;
@@ -20,11 +21,9 @@ use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::events::ToolEventFailure;
 use crate::tools::events::ToolEventStage;
-use crate::unified_exec::head_tail_buffer::HeadTailBuffer;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
-use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
 use codex_protocol::protocol::ExecCommandSource;
@@ -50,26 +49,15 @@ struct Emitter {
 
 struct Buffer<const MAX_BYTES: usize = UNIFIED_EXEC_OUTPUT_DELTA_MAX_BYTES> {
     pending: Vec<u8>,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
     emitter: Emitter,
 }
 
-/// Spawn a background task that continuously reads from the PTY, appends to the
-/// shared transcript, and emits ExecCommandOutputDelta events on UTF‑8
-/// boundaries.
-pub(crate) fn start_streaming_output(
-    process: &UnifiedExecProcess,
-    context: &UnifiedExecContext,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
-) {
+/// Spawn a background task that emits ExecCommandOutputDelta events on UTF‑8 boundaries.
+pub(crate) fn start_streaming_output(process: &UnifiedExecProcess, context: &UnifiedExecContext) {
     let mut receiver = process.output_receiver();
     let output_drained = process.output_drained_notify();
     let exit_token = process.cancellation_token();
-    let OutputHandles {
-        output_closed,
-        output_closed_notify,
-        ..
-    } = process.output_handles().clone();
+    let output_closed = process.output_handles().output_closed.clone();
 
     let emitter = Emitter {
         remaining_deltas: MAX_EXEC_OUTPUT_DELTAS_PER_CALL,
@@ -83,24 +71,12 @@ pub(crate) fn start_streaming_output(
 
         let mut output: Buffer = Buffer {
             pending: Vec::new(),
-            transcript,
             emitter,
         };
 
         let mut grace_sleep: Option<Pin<Box<Sleep>>> = None;
-        let output_closed_notified = output_closed_notify.notified();
-        tokio::pin!(output_closed_notified);
-        let mut output_complete = false;
 
         loop {
-            // Register before checking the atomic so a close between the check
-            // and the select cannot miss the notification.
-            output_closed_notified.as_mut().enable();
-            if grace_sleep.is_some() && output_closed.load(Ordering::Acquire) {
-                output_complete = true;
-                break;
-            }
-
             tokio::select! {
                 _ = exit_token.cancelled(), if grace_sleep.is_none() => {
                     let deadline = Instant::now() + TRAILING_OUTPUT_GRACE;
@@ -115,20 +91,13 @@ pub(crate) fn start_streaming_output(
                     break;
                 }
 
-                _ = &mut output_closed_notified, if grace_sleep.is_some() => {
-                    output_closed_notified.set(output_closed_notify.notified());
-                }
+                _ = output_closed.cancelled(), if grace_sleep.is_some() => break,
 
                 received = receiver.recv() => {
                     let chunk = match received {
                         Ok(chunk) => chunk,
-                        Err(RecvError::Lagged(_)) => {
-                            continue;
-                        },
-                        Err(RecvError::Closed) => {
-                            output_complete = true;
-                            break;
-                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
                     };
 
                     output.push(chunk).await;
@@ -136,11 +105,8 @@ pub(crate) fn start_streaming_output(
             }
         }
 
-        output_complete |= output_closed.load(Ordering::Acquire);
-        if output_complete {
-            // Output producers publish all chunks before setting output_closed
-            // with Release ordering, so the Acquire above makes this a final
-            // safe drain.
+        // Closure can win the select while the receiver still has queued chunks.
+        if output_closed.is_cancelled() {
             loop {
                 let chunk = match receiver.try_recv() {
                     Ok(chunk) => chunk,
@@ -160,21 +126,22 @@ pub(crate) fn start_streaming_output(
     });
 }
 
-/// Spawn a background watcher that waits for the PTY to exit and then emits a
+/// Build an owned watcher that waits for the PTY to exit and then emits a
 /// single ExecCommandEnd event with the aggregated transcript.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_exit_watcher(
+pub(crate) fn exit_watcher(
     process: Arc<UnifiedExecProcess>,
     context: &UnifiedExecContext,
     command: Vec<String>,
     cwd: PathUri,
     process_id: i32,
     plugin_attribution: Option<PluginCommandAttribution>,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
+    output_buffer: Arc<Mutex<OutputBuffers>>,
     started_at: Instant,
     network_denial_monitor: Option<tokio::task::JoinHandle<()>>,
+    publication: Option<TaskTrackerToken>,
     plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
-) {
+) -> impl Future<Output = ()> + Send + 'static + use<> {
     let session_ref = Arc::clone(&context.session);
     let turn_ref = Arc::clone(&context.step_context.turn);
     let model_info = Arc::clone(&context.step_context.settings.model_info);
@@ -184,7 +151,8 @@ pub(crate) fn spawn_exit_watcher(
     let output_drained = process.output_drained_notify();
     let interaction_lock = process.interaction_lock();
 
-    tokio::spawn(async move {
+    async move {
+        let _publication = publication;
         exit_token.cancelled().await;
         output_drained.notified().await;
         // Deferred network denial deliberately remains observable for a short
@@ -202,6 +170,7 @@ pub(crate) fn spawn_exit_watcher(
         if let Some(message) = process.failure_message() {
             drop(plugin_metrics_sidecar);
             emit_failed_exec_end_for_unified_exec(
+                process.sandbox_type(),
                 session_ref,
                 turn_ref,
                 model_info,
@@ -210,7 +179,7 @@ pub(crate) fn spawn_exit_watcher(
                 cwd,
                 Some(process_id.to_string()),
                 plugin_attribution,
-                transcript,
+                output_buffer,
                 String::new(),
                 message,
                 duration,
@@ -229,6 +198,7 @@ pub(crate) fn spawn_exit_watcher(
             )
             .await;
             emit_exec_end_for_unified_exec(
+                process.sandbox_type(),
                 session_ref,
                 turn_ref,
                 model_info,
@@ -237,7 +207,7 @@ pub(crate) fn spawn_exit_watcher(
                 cwd,
                 Some(process_id.to_string()),
                 plugin_attribution,
-                transcript,
+                output_buffer,
                 String::new(),
                 exit_code,
                 duration,
@@ -245,7 +215,7 @@ pub(crate) fn spawn_exit_watcher(
             )
             .await;
         }
-    });
+    }
 }
 
 impl<const MAX_BYTES: usize> Buffer<MAX_BYTES> {
@@ -256,13 +226,7 @@ impl<const MAX_BYTES: usize> Buffer<MAX_BYTES> {
                 "a frame must fit one UTF-8 scalar"
             )
         };
-        let Self {
-            pending,
-            transcript,
-            emitter,
-        } = self;
-
-        transcript.lock().await.push_chunk(&bytes);
+        let Self { pending, emitter } = self;
 
         // Reuse a producer chunk when it fits, retaining only an incomplete
         // UTF-8 suffix for the next push.
@@ -297,7 +261,6 @@ impl<const MAX_BYTES: usize> Buffer<MAX_BYTES> {
     async fn finish(self) {
         let Self {
             pending,
-            transcript: _,
             mut emitter,
         } = self;
         debug_assert!(
@@ -342,21 +305,22 @@ impl Emitter {
 /// text when the transcript is empty.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit_exec_end_for_unified_exec(
+    sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
     session_ref: Arc<Session>,
     turn_ref: Arc<TurnContext>,
-    model_info: Arc<ModelInfo>,
+    model_info: Arc<CatalogModel>,
     call_id: String,
     command: Vec<String>,
     cwd: PathUri,
     process_id: Option<String>,
     plugin_attribution: Option<PluginCommandAttribution>,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
+    output_buffer: Arc<Mutex<OutputBuffers>>,
     fallback_output: String,
     exit_code: i32,
     duration: Duration,
     timed_out: bool,
 ) {
-    let aggregated_output = resolve_aggregated_output(&transcript, fallback_output).await;
+    let aggregated_output = resolve_aggregated_output(&output_buffer, fallback_output).await;
     let output = ExecToolCallOutput {
         exit_code,
         stdout: StreamOutput::new(aggregated_output.clone()),
@@ -365,13 +329,14 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         duration,
         timed_out,
     };
-    let event_ctx = ToolEventCtx::new(
+    let mut event_ctx = ToolEventCtx::new(
         session_ref.as_ref(),
         turn_ref.as_ref(),
         &model_info,
         &call_id,
         /*turn_diff_tracker*/ None,
     );
+    event_ctx.sandbox_type = sandbox_type;
     let emitter = ToolEmitter::unified_exec(
         &command,
         cwd,
@@ -392,21 +357,22 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn emit_failed_exec_end_for_unified_exec(
+    sandbox_type: Option<codex_protocol::sandbox::SandboxType>,
     session_ref: Arc<Session>,
     turn_ref: Arc<TurnContext>,
-    model_info: Arc<ModelInfo>,
+    model_info: Arc<CatalogModel>,
     call_id: String,
     command: Vec<String>,
     cwd: PathUri,
     process_id: Option<String>,
     plugin_attribution: Option<PluginCommandAttribution>,
-    transcript: Arc<Mutex<HeadTailBuffer>>,
+    output_buffer: Arc<Mutex<OutputBuffers>>,
     fallback_output: String,
     message: String,
     duration: Duration,
 ) {
     let stdout = if fallback_output.is_empty() {
-        resolve_aggregated_output(&transcript, fallback_output).await
+        resolve_aggregated_output(&output_buffer, fallback_output).await
     } else {
         fallback_output
     };
@@ -423,13 +389,14 @@ pub(crate) async fn emit_failed_exec_end_for_unified_exec(
         duration,
         timed_out: false,
     };
-    let event_ctx = ToolEventCtx::new(
+    let mut event_ctx = ToolEventCtx::new(
         session_ref.as_ref(),
         turn_ref.as_ref(),
         &model_info,
         &call_id,
         /*turn_diff_tracker*/ None,
     );
+    event_ctx.sandbox_type = sandbox_type;
     let emitter = ToolEmitter::unified_exec(
         &command,
         cwd,
@@ -466,15 +433,15 @@ fn utf8_boundary(bytes: &[u8]) -> usize {
 }
 
 async fn resolve_aggregated_output(
-    transcript: &Arc<Mutex<HeadTailBuffer>>,
+    output_buffer: &Arc<Mutex<OutputBuffers>>,
     fallback: String,
 ) -> String {
-    let guard = transcript.lock().await;
-    if guard.retained_bytes() == 0 {
+    let guard = output_buffer.lock().await;
+    if guard.transcript.retained_bytes() == 0 {
         return fallback;
     }
 
-    String::from_utf8_lossy(&guard.to_bytes_with_omission_marker()).to_string()
+    String::from_utf8_lossy(&guard.transcript.to_bytes_with_omission_marker()).to_string()
 }
 
 #[cfg(test)]

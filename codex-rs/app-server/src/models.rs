@@ -1,55 +1,12 @@
-use std::sync::Arc;
-
 use codex_app_server_protocol::Model;
 use codex_app_server_protocol::ModelServiceTier;
 use codex_app_server_protocol::ModelUpgradeInfo;
 use codex_app_server_protocol::ReasoningEffortOption;
-use codex_core::build_models_manager;
-use codex_core::config::Config;
-use codex_http_client::HttpClientFactory;
-use codex_login::AuthManager;
-use codex_models_manager::manager::RefreshStrategy;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 
 pub fn supported_models(models: Vec<ModelPreset>, include_hidden: bool) -> Vec<Model> {
     models
-        .into_iter()
-        .filter(|preset| include_hidden || preset.show_in_picker)
-        .map(model_from_preset)
-        .collect()
-}
-
-pub async fn supported_models_for_provider(
-    config: &Config,
-    auth_manager: Arc<AuthManager>,
-    provider_id: &str,
-    include_hidden: bool,
-    http_client_factory: HttpClientFactory,
-) -> Vec<Model> {
-    let Some(provider) = config.model_providers.get(provider_id).cloned() else {
-        return Vec::new();
-    };
-    let mut provider_config = config.clone();
-    provider_config.model_provider_id = provider_id.to_string();
-    provider_config.model_provider = provider;
-    provider_config.codex_home = config.codex_home.join("models-cache").join(provider_id);
-    let models_manager = build_models_manager(&provider_config, auth_manager);
-    if codex_product_info::Product::current() == codex_product_info::Product::OpenInterpreter
-        && let Some(models) = models_manager.list_models_from_cache_if_present().await
-    {
-        return models_from_presets(models, include_hidden);
-    }
-    models_from_presets(
-        models_manager
-            .list_models(RefreshStrategy::OnlineIfUncached, http_client_factory)
-            .await,
-        include_hidden,
-    )
-}
-
-fn models_from_presets(presets: Vec<ModelPreset>, include_hidden: bool) -> Vec<Model> {
-    presets
         .into_iter()
         .filter(|preset| include_hidden || preset.show_in_picker)
         .map(model_from_preset)
@@ -81,7 +38,7 @@ fn model_from_preset(preset: ModelPreset) -> Model {
         ),
         default_reasoning_effort: preset.default_reasoning_effort,
         input_modalities: preset.input_modalities,
-        supports_personality: preset.supports_personality,
+        supports_personality: false,
         multi_agent_version: preset.multi_agent_version.map(Into::into),
         additional_speed_tiers: preset.additional_speed_tiers,
         service_tiers: preset

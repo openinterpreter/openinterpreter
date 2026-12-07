@@ -1,77 +1,39 @@
----
-title: Contributing
-description: How to report issues, propose changes, and work on Open Interpreter.
----
+## Contributing
 
-Open Interpreter is a fork of Codex with a narrower product focus. We accept
-contributions that affect what this fork owns: Open Interpreter's low-memory
-multi-tab runtime, model/provider harness behavior, Open Interpreter-specific
-TUI and onboarding changes, installer/update behavior, and product
-documentation.
+We welcome community contributions through the [openai/codex issue tracker](https://github.com/openai/codex/issues). Bug reports, root-cause analyses, and feature requests help us understand what matters most and improve Codex.
 
-For generic Codex CLI behavior that is not specific to Open Interpreter, please
-contribute upstream to [OpenAI Codex](https://github.com/openai/codex). Keeping
-general-purpose fixes upstream helps both projects and reduces long-term fork
-drift.
+**We do not accept external code contributions or pull requests.**
 
-## Good First Step
+### Why we do not accept external code contributions
 
-Before opening a pull request, open or join an issue so the behavior and scope
-are clear. That is especially important for changes to:
+Effective changes to Codex require architectural context, an understanding of system-level constraints, and visibility into the project's roadmap. External pull requests often focus on issues that are lower priority, affect a small number of users, or need substantial changes to fit the broader system. Reviewing and iterating on those changes can take more time than implementing a fix directly, diverting attention from higher-priority work.
 
-- low-memory multi-tab behavior and shared-runtime work;
-- harness selection, harness compatibility, and provider-specific coding-agent
-  behavior;
-- Open Interpreter-specific TUI, onboarding, model picker, or status UI;
-- installer, standalone layout, and update behavior;
-- provider/model catalog generation for Open Interpreter-supported providers;
-- Open Interpreter docs, examples, and migration guidance.
+Community expertise is most valuable when shared through detailed bug reports, reproduction steps, logs, root-cause analysis, and design discussions in issues. Understanding the problem, identifying the right solution, and prioritizing the work are typically the hard parts; implementation is comparatively straightforward with the help of Codex itself.
 
-Changes that are primarily upstream Codex concerns should start in the upstream
-Codex repository instead. Examples include generic sandbox internals, generic
-MCP protocol behavior, generic app-server protocol changes, or broad CLI
-features that are not tied to Open Interpreter's product direction.
+For these reasons, we focus community contributions on issue reports, analysis, and feedback, while the Codex team handles code changes.
 
-## Pull Requests
+### Reporting bugs
 
-Keep changes focused and easy to review. If a change affects user behavior,
-update the relevant docs in this folder and the CLI help where appropriate.
+Before opening a new issue, search the issue tracker to see whether the problem has already been reported. If it has, add any new information to the existing issue.
 
-For code changes:
+When reporting a bug, include as much relevant detail as possible:
 
-- run the formatter for the area you changed;
-- run the narrowest meaningful test target first;
-- include regression tests for behavior changes when practical;
-- avoid unrelated refactors in the same pull request.
+- Clear, detailed steps to reproduce the problem.
+- Expected and actual behavior.
+- Your Codex version, operating system, and other relevant environment details.
+- Logs, error messages, or other diagnostic information, with sensitive information removed.
+- Root-cause analysis, technical observations, or potential approaches to a fix, if available.
 
-## Model And Provider Metadata
+### Requesting features
 
-Provider/model membership is generated. Do not hand-patch model lists in Rust
-as a product fix.
+Open a feature request in the issue tracker, or upvote an existing request that describes the same need. Explain your use case, the behavior you would like, and why it would improve your workflow.
 
-When model catalog behavior changes, update the generator inputs or overrides
-and regenerate the catalog artifacts. The main generators live under:
+### Community values
 
-```text
-codex-rs/scripts/write_provider_catalog.py
-codex-rs/scripts/write_model_compatibility_catalog.py
-```
+- **Be kind and inclusive.** Treat others with respect; we follow the [Contributor Covenant](https://www.contributor-covenant.org/).
+- **Assume good intent.** Written communication is hard, so err on the side of generosity.
+- **Share what you learn.** Reproduction details, logs, and analysis help the entire community.
 
-`write_provider_catalog.py --provider <id>` refreshes only the named provider
-in the existing generated artifact. Repeat the option to refresh a related set
-without requiring credentials for unrelated live provider sources.
+### Security
 
-Update [Models](/docs/models), [Providers](/docs/providers), or
-[Config reference](/docs/config-reference) when the user-facing setup changes.
-
-## Security
-
-Do not report vulnerabilities in public issue threads. Follow the repository's
-[security policy](https://github.com/openinterpreter/openinterpreter/blob/main/SECURITY.md) instead.
-
-## Community values
-
-- Be kind and inclusive, and treat other contributors with respect.
-- Assume good intent when written communication is ambiguous.
-- Share reproduction details and technical findings so the whole community can
-  benefit.
+If you discover a security vulnerability, follow the [security policy](../SECURITY.md) instead of reporting it in a public issue.

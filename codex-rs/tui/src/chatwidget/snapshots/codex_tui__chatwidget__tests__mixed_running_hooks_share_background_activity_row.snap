@@ -4,6 +4,8 @@ expression: "format!(\"80 columns:\\n{}\\n120 columns:\\n{}\", hook_status_frame
 ---
 80 columns:
 "                                                                                "
+"• Running sleep 2                                                               "
+"                                                                                "
 "• Working (0s • esc to interrupt) · 1 background terminal running · /ps to view…"
 "  └ Running hooks                                                               "
 "                                                                                "
@@ -11,7 +13,10 @@ expression: "format!(\"80 columns:\\n{}\\n120 columns:\\n{}\", hook_status_frame
 "› Ask Codex to do anything                                                      "
 "                                                                                "
 "  GPT-5.6-Sol default · /tmp/project                                            "
+"  ? for shortcuts                                                               "
 120 columns:
+"                                                                                                                        "
+"• Running sleep 2                                                                                                       "
 "                                                                                                                        "
 "• Working (0s • esc to interrupt) · 1 background terminal running · /ps to view · /stop to close · Running hooks        "
 "                                                                                                                        "
@@ -19,3 +24,4 @@ expression: "format!(\"80 columns:\\n{}\\n120 columns:\\n{}\", hook_status_frame
 "› Ask Codex to do anything                                                                                              "
 "                                                                                                                        "
 "  GPT-5.6-Sol default · /tmp/project                                                                                    "
+"  ? for shortcuts                                                                                                       "

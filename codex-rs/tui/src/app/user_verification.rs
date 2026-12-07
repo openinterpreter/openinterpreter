@@ -14,11 +14,14 @@ use uuid::Uuid;
 
 use super::App;
 use super::app_server_requests::ResolvedAppServerRequest;
-use super::user_verification_errors::verification_error_message;
+use super::user_verification_errors::verification_failure;
 use crate::app_command::AppCommand;
+use crate::app_command::UserVerificationFailure;
 use crate::app_command::UserVerificationResponse;
 use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
+use codex_app_server_protocol::UserVerificationErrorDetails;
+use codex_app_server_protocol::UserVerificationUnavailableReason;
 
 impl App {
     pub(super) async fn start_user_verification(
@@ -27,6 +30,7 @@ impl App {
         thread_id: ThreadId,
         server_name: String,
         request_id: RequestId,
+        prompt_cancelled: tokio_util::sync::CancellationToken,
     ) -> color_eyre::Result<()> {
         if app_server.uses_remote_workspace() {
             self.chat_widget.dismiss_app_server_request(
@@ -47,19 +51,25 @@ impl App {
                 thread_id,
                 server_name,
                 request_id,
-                UserVerificationResponse::Cancel,
+                UserVerificationResponse::Failed {
+                    error: UserVerificationErrorDetails::Unavailable {
+                        reason: UserVerificationUnavailableReason::ProviderUnavailable,
+                    },
+                },
             );
             return Ok(());
         }
         let Some(attempt) = self
+            .threads
             .pending_app_server_requests
             .user_verification
-            .begin(&server_name, &request_id)
+            .begin(&thread_id.to_string(), &server_name, &request_id)
         else {
             return Ok(());
         };
         let handle = app_server.request_handle();
-        let app_event_tx = self.app_event_tx.clone();
+        let backend_id = app_server.backend_id();
+        let app_event_tx = self.backend_completion_sender(backend_id);
         tokio::spawn(async move {
             let attempt_id = attempt.id;
             let verification = handle.request_typed::<UserVerificationVerifyResponse>(
@@ -74,8 +84,10 @@ impl App {
                 result = verification => result,
             }
             .map(|response| response.proof)
-            .map_err(|error| verification_error_message(&error).to_string());
+            .map_err(|error| verification_failure(&error));
             app_event_tx.send(AppEvent::UserVerificationFinished {
+                prompt_cancelled,
+                backend_id,
                 thread_id,
                 server_name,
                 request_id,
@@ -94,43 +106,56 @@ impl App {
         server_name: String,
         request_id: RequestId,
         attempt_id: Uuid,
-        result: Result<UserVerificationProof, String>,
+        result: Result<UserVerificationProof, UserVerificationFailure>,
     ) -> color_eyre::Result<()> {
-        if self.abandoned_side_threads.contains(&thread_id)
+        if self.threads.abandoned_side_threads.contains(&thread_id)
             || !self
+                .threads
                 .pending_app_server_requests
                 .user_verification
-                .is_pending(&server_name, &request_id, attempt_id)
+                .is_pending(
+                    &thread_id.to_string(),
+                    &server_name,
+                    &request_id,
+                    attempt_id,
+                )
         {
             return Ok(());
         }
         let response = match result {
             Ok(proof) => UserVerificationResponse::Accept { proof },
-            Err(message) => {
+            Err(failure) => {
                 self.enqueue_thread_notification(
                     thread_id,
                     ServerNotification::Warning(WarningNotification {
                         thread_id: Some(thread_id.to_string()),
-                        message,
+                        message: failure.message.to_string(),
                     }),
                 )
                 .await?;
                 // Another trusted device may be supported later. For now every incomplete
                 // verification cancels the original elicitation without a fallback provider.
-                UserVerificationResponse::Cancel
+                UserVerificationResponse::Failed {
+                    error: failure.details,
+                }
             }
         };
-        self.chat_widget
-            .dismiss_app_server_request(&ResolvedAppServerRequest::McpElicitation {
-                server_name: server_name.clone(),
-                request_id: request_id.clone(),
-            });
-        self.submit_thread_op(
-            app_server,
-            thread_id,
-            AppCommand::resolve_user_verification(server_name, request_id, response),
-        )
-        .await
+        if self.app_server_backend_id == Some(app_server.backend_id()) {
+            self.chat_widget.dismiss_app_server_request(
+                &ResolvedAppServerRequest::McpElicitation {
+                    server_name: server_name.clone(),
+                    request_id: request_id.clone(),
+                },
+            );
+        }
+        let op = AppCommand::resolve_user_verification(server_name, request_id, response);
+        if self.app_server_backend_id != Some(app_server.backend_id())
+            || self.current_displayed_thread_id() != Some(thread_id)
+        {
+            self.try_resolve_app_server_request(thread_id, &op).await?;
+            return Ok(());
+        }
+        self.submit_thread_op(app_server, thread_id, op).await
     }
 }
 

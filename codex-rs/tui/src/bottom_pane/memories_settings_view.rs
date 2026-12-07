@@ -33,6 +33,8 @@ use super::popup_consts::MAX_POPUP_ROWS;
 use super::scroll_state::ScrollState;
 use super::selection_popup_common::GenericDisplayRow;
 
+const MEMORIES_DOC_URL: &str = "https://developers.openai.com/codex/memories";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MemoriesSetting {
     Use,
@@ -80,19 +82,19 @@ impl MemoriesSettingsView {
                 MemoriesMenuItem::Setting {
                     setting: MemoriesSetting::Use,
                     name: "Use memories",
-                    description: "Use memories in the following threads. Applied at next thread.",
+                    description: "Use memories starting with the next thread",
                     enabled: use_memories,
                 },
                 MemoriesMenuItem::Setting {
                     setting: MemoriesSetting::Generate,
                     name: "Generate memories",
-                    description: "Generate memories from the following threads. Current thread included.",
+                    description: "Generate memories from this thread and future threads",
                     enabled: generate_memories,
                 },
                 MemoriesMenuItem::Action {
                     action: MemoriesAction::Reset,
                     name: "Reset all memories",
-                    description: "Clear local memory files and summaries. Existing threads stay intact.",
+                    description: "Clear local memory files and summaries without changing existing threads",
                 },
             ],
             state: ScrollState::new(),
@@ -101,9 +103,8 @@ impl MemoriesSettingsView {
             app_event_tx,
             docs_link: Line::from(vec![
                 "Learn more: ".dim(),
-                codex_product_info::Product::current()
-                    .memories_docs_url()
-                    .cyan()
+                MEMORIES_DOC_URL
+                    .fg(crate::style::accent_color())
                     .underlined(),
             ]),
             keymap,
@@ -119,13 +120,13 @@ impl MemoriesSettingsView {
     fn settings_header(&self) -> ColumnRenderable<'_> {
         let mut header = ColumnRenderable::new();
         header.push(Paragraph::new(Line::from("Memories".bold())).wrap(Wrap { trim: false }));
-        header.push(Line::from(
-            format!(
-                "Choose how {} uses and creates memories. Changes are saved to config.toml",
-                codex_product_info::Product::current().short_display_name()
-            )
-            .dim(),
-        ));
+        header.push(
+            Paragraph::new(Line::from(
+                "Choose how Codex uses and creates memories. Changes are saved to config.toml"
+                    .dim(),
+            ))
+            .wrap(Wrap { trim: false }),
+        );
         header
     }
 
@@ -136,11 +137,8 @@ impl MemoriesSettingsView {
         );
         header.push(
             Paragraph::new(Line::from(
-                format!(
-                    "This clears local memory files and rollout summaries for the current {} home.",
-                    codex_product_info::Product::current().short_display_name()
-                )
-                .dim(),
+                "This clears local memory files and rollout summaries for the current Codex home."
+                    .dim(),
             ))
             .wrap(Wrap { trim: false }),
         );
@@ -177,8 +175,8 @@ impl MemoriesSettingsView {
                         format!("  {name}")
                     },
                     description: Some(match idx {
-                        0 => "Delete local memory files and rollout summaries.".to_string(),
-                        1 => "Return to memory settings.".to_string(),
+                        0 => "Delete local memory files and rollout summaries".to_string(),
+                        1 => "Return to memory settings".to_string(),
                         _ => unreachable!("reset confirmation only renders two rows"),
                     }),
                     ..Default::default()
@@ -223,50 +221,6 @@ impl MemoriesSettingsView {
                 }
             })
             .collect()
-    }
-
-    fn move_up(&mut self) {
-        let len = self.visible_len();
-        if len == 0 {
-            return;
-        }
-        let state = self.active_state_mut();
-        state.move_up_wrap(len);
-        state.ensure_visible(len, MAX_POPUP_ROWS.min(len));
-    }
-
-    fn move_down(&mut self) {
-        let len = self.visible_len();
-        if len == 0 {
-            return;
-        }
-        let state = self.active_state_mut();
-        state.move_down_wrap(len);
-        state.ensure_visible(len, MAX_POPUP_ROWS.min(len));
-    }
-
-    fn page_up(&mut self) {
-        let len = self.visible_len();
-        let visible = MAX_POPUP_ROWS.min(len);
-        self.active_state_mut().page_up_clamped(len, visible);
-    }
-
-    fn page_down(&mut self) {
-        let len = self.visible_len();
-        let visible = MAX_POPUP_ROWS.min(len);
-        self.active_state_mut().page_down_clamped(len, visible);
-    }
-
-    fn jump_top(&mut self) {
-        let len = self.visible_len();
-        let visible = MAX_POPUP_ROWS.min(len);
-        self.active_state_mut().jump_top(len, visible);
-    }
-
-    fn jump_bottom(&mut self) {
-        let len = self.visible_len();
-        let visible = MAX_POPUP_ROWS.min(len);
-        self.active_state_mut().jump_bottom(len, visible);
     }
 
     fn toggle_selected(&mut self) {
@@ -323,13 +277,22 @@ impl BottomPaneView for MemoriesSettingsView {
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent) {
+        if let Some(action) = self.keymap.vertical_action_for(key_event) {
+            let len = self.visible_len();
+            if len == 0
+                && matches!(
+                    action,
+                    crate::keymap::ListAction::MoveUp | crate::keymap::ListAction::MoveDown
+                )
+            {
+                return;
+            }
+            self.active_state_mut()
+                .apply_vertical_action(action, len, MAX_POPUP_ROWS.min(len));
+            return;
+        }
+
         match key_event {
-            _ if self.keymap.move_up.is_pressed(key_event) => self.move_up(),
-            _ if self.keymap.move_down.is_pressed(key_event) => self.move_down(),
-            _ if self.keymap.page_up.is_pressed(key_event) => self.page_up(),
-            _ if self.keymap.page_down.is_pressed(key_event) => self.page_down(),
-            _ if self.keymap.jump_top.is_pressed(key_event) => self.jump_top(),
-            _ if self.keymap.jump_bottom.is_pressed(key_event) => self.jump_bottom(),
             KeyEvent {
                 code: KeyCode::Char(' '),
                 modifiers: KeyModifiers::NONE,
@@ -451,11 +414,7 @@ impl Renderable for MemoriesSettingsView {
                 /*top*/ 0, /*left*/ 2, /*bottom*/ 0, /*right*/ 2,
             ));
             self.docs_link.clone().render(docs_area, buf);
-            crate::terminal_hyperlinks::mark_url_hyperlink(
-                buf,
-                docs_area,
-                codex_product_info::Product::current().memories_docs_url(),
-            );
+            crate::terminal_hyperlinks::mark_url_hyperlink(buf, docs_area, MEMORIES_DOC_URL);
         }
 
         let hint_area = Rect {

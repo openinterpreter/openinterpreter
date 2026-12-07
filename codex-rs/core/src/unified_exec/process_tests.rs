@@ -1,5 +1,9 @@
+#![cfg(test)]
+
+use super::process::OutputDrainPolicy;
 use super::process::UnifiedExecProcess;
 use crate::unified_exec::UnifiedExecError;
+use codex_exec_server::ExecOutputStream;
 use codex_exec_server::ExecProcess;
 use codex_exec_server::ExecProcessEventReceiver;
 use codex_exec_server::ExecProcessFuture;
@@ -14,7 +18,14 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc;
 use tokio::sync::watch;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    Terminate,
+    AbandonStart,
+}
 
 struct MockExecProcess {
     process_id: ProcessId,
@@ -22,6 +33,7 @@ struct MockExecProcess {
     read_responses: Mutex<VecDeque<ReadResponse>>,
     terminate_error: Option<String>,
     wake_tx: watch::Sender<u64>,
+    cleanup: mpsc::UnboundedSender<Cleanup>,
 }
 
 impl MockExecProcess {
@@ -43,6 +55,7 @@ impl MockExecProcess {
     }
 
     async fn terminate(&self) -> Result<(), ExecServerError> {
+        let _ = self.cleanup.send(Cleanup::Terminate);
         if let Some(message) = &self.terminate_error {
             return Err(ExecServerError::Protocol(message.clone()));
         }
@@ -83,14 +96,19 @@ impl ExecProcess for MockExecProcess {
     fn terminate(&self) -> ExecProcessFuture<'_, ()> {
         Box::pin(MockExecProcess::terminate(self))
     }
+
+    fn abandon_start(self: Arc<Self>) {
+        let _ = self.cleanup.send(Cleanup::AbandonStart);
+    }
 }
 
-pub(super) async fn remote_process(
+fn remote_start(
     write_status: WriteStatus,
     terminate_error: Option<String>,
-    sandbox_type: codex_sandboxing::SandboxType,
-) -> UnifiedExecProcess {
+    sandbox_type: impl Into<Option<codex_sandboxing::SandboxType>>,
+) -> (StartedExecProcess, mpsc::UnboundedReceiver<Cleanup>) {
     let (wake_tx, _wake_rx) = watch::channel(0);
+    let (cleanup, observed) = mpsc::unbounded_channel();
     let started = StartedExecProcess {
         process: Arc::new(MockExecProcess {
             process_id: "test-process".to_string().into(),
@@ -100,13 +118,70 @@ pub(super) async fn remote_process(
             read_responses: Mutex::new(VecDeque::new()),
             terminate_error,
             wake_tx,
+            cleanup,
         }),
-        sandbox_type: Some(sandbox_type),
+        sandbox_type: sandbox_type.into(),
     };
 
-    UnifiedExecProcess::from_exec_server_started(started)
+    (started, observed)
+}
+
+pub(super) async fn remote_process(
+    write_status: WriteStatus,
+    terminate_error: Option<String>,
+    sandbox_type: impl Into<Option<codex_sandboxing::SandboxType>>,
+) -> UnifiedExecProcess {
+    remote_process_with_cleanup(write_status, terminate_error, sandbox_type)
         .await
-        .expect("remote process should start")
+        .0
+}
+
+pub(super) async fn remote_process_with_cleanup(
+    write_status: WriteStatus,
+    terminate_error: Option<String>,
+    sandbox_type: impl Into<Option<codex_sandboxing::SandboxType>>,
+) -> (UnifiedExecProcess, mpsc::UnboundedReceiver<Cleanup>) {
+    let (started, observed) = remote_start(write_status, terminate_error, sandbox_type);
+    let process = UnifiedExecProcess::from_exec_server_started(
+        started,
+        OutputDrainPolicy::WaitForOutputClosure,
+    )
+    .await
+    .expect("remote process should start");
+    (process, observed)
+}
+
+#[tokio::test]
+async fn dropping_remote_start_during_exit_grace_abandons_it_once() {
+    let (started, mut observed) = remote_start(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    );
+    let mut starting = Box::pin(UnifiedExecProcess::from_exec_server_started(
+        started,
+        OutputDrainPolicy::WaitForOutputClosure,
+    ));
+    assert!(futures::poll!(&mut starting).is_pending());
+    drop(starting);
+
+    assert_eq!(observed.recv().await, Some(Cleanup::AbandonStart));
+    assert_eq!(observed.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_explicitly_abandoned_remote_start_does_not_clean_up_twice() {
+    let (process, mut observed) = remote_process_with_cleanup(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    )
+    .await;
+    process.abandon_start();
+    assert_eq!(observed.try_recv(), Ok(Cleanup::AbandonStart));
+
+    drop(process);
+    assert_eq!(observed.recv().await, None);
 }
 
 #[tokio::test]
@@ -148,20 +223,98 @@ async fn remote_write_closed_stdin_marks_process_exited() {
 #[tokio::test]
 async fn fail_and_terminate_preserves_failure_message() {
     let process = remote_process(
-        WriteStatus::Accepted,
+        WriteStatus::StdinClosed,
         /*terminate_error*/ None,
         codex_sandboxing::SandboxType::None,
     )
     .await;
 
     process.fail_and_terminate("network denied".to_string());
+    assert!(matches!(
+        process.write(b"hello").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process
+        .terminate_confirmed()
+        .await
+        .expect("terminate should succeed");
     process.fail_and_terminate("second failure".to_string());
 
-    assert!(process.has_exited());
     assert_eq!(
-        process.failure_message(),
-        Some("network denied".to_string())
+        (
+            process.has_exited(),
+            process.exit_code(),
+            process.failure_message()
+        ),
+        (true, None, Some("network denied".to_string()))
     );
+}
+
+#[test_case::test_case(WriteStatus::UnknownProcess; "unknown_process")]
+#[test_case::test_case(WriteStatus::StdinClosed; "closed_stdin")]
+#[tokio::test(start_paused = true)]
+async fn remote_lifecycle_updates_preserve_recovered_exit_state(write_status: WriteStatus) {
+    let (wake_tx, _wake_rx) = watch::channel(0);
+    let process = UnifiedExecProcess::from_exec_server_started(
+        StartedExecProcess {
+            process: Arc::new(MockExecProcess {
+                process_id: "test-process".to_string().into(),
+                write_response: WriteResponse {
+                    status: write_status,
+                },
+                read_responses: Mutex::new(VecDeque::from([ReadResponse {
+                    chunks: Vec::new(),
+                    next_seq: 1,
+                    exited: true,
+                    exit_code: Some(7),
+                    closed: true,
+                    failure: None,
+                    sandbox_denied: true,
+                }])),
+                terminate_error: None,
+                wake_tx,
+                cleanup: mpsc::unbounded_channel().0,
+            }),
+            sandbox_type: Some(codex_sandboxing::SandboxType::None),
+        },
+        OutputDrainPolicy::WaitForOutputClosure,
+    )
+    .await
+    .expect("remote process should start");
+
+    // A rejected write first reports exit without a status. The final read then
+    // recovers the executor's actual exit code and sandbox-denial classification.
+    process.output_handles().collection_finished.cancel();
+    assert!(matches!(
+        process.write(b"hello").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process.output_handles().output_closed.cancelled().await;
+
+    assert!(matches!(
+        process.write(b"hello").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process.fail_and_terminate("network denied".to_string());
+    process
+        .terminate_confirmed()
+        .await
+        .expect("terminate should succeed");
+
+    assert_eq!(
+        (
+            process.has_exited(),
+            process.exit_code(),
+            process.failure_message()
+        ),
+        (true, Some(7), Some("network denied".to_string()))
+    );
+    assert!(matches!(
+        process
+            .check_for_sandbox_denial_with_text("unrelated output")
+            .await,
+        Err(UnifiedExecError::SandboxDenied { .. })
+    ));
 }
 
 #[tokio::test]
@@ -198,15 +351,104 @@ async fn remote_terminate_confirmed_updates_state_on_success_only() {
 
 #[tokio::test]
 async fn remote_process_preserves_executor_sandbox_type() {
+    use codex_sandboxing::SandboxType;
+    for sandbox_type in [
+        None,
+        Some(SandboxType::None),
+        Some(SandboxType::LinuxSeccomp),
+    ] {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            sandbox_type,
+        )
+        .await;
+        assert_eq!(process.sandbox_type(), sandbox_type);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn closed_output_is_classified_without_waiting_for_more_output() {
+    use codex_sandboxing::SandboxType;
+    for sandbox_type in [SandboxType::None, SandboxType::LinuxSeccomp] {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            sandbox_type,
+        )
+        .await;
+        let output = process.output_handles();
+        output
+            .output_buffer
+            .lock()
+            .await
+            .push_chunk(ExecOutputStream::Stderr, b"permission denied");
+        process.terminate_confirmed().await.expect("terminate");
+        output.output_closed.cancelled().await;
+
+        let start = tokio::time::Instant::now();
+        let result = process.check_for_sandbox_denial().await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        if sandbox_type == SandboxType::None {
+            result.expect("unsandboxed failure is not a sandbox denial");
+        } else {
+            assert!(matches!(
+                result,
+                Err(UnifiedExecError::SandboxDenied { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_closing_during_denial_check_wakes_without_timeout() {
+    use codex_sandboxing::SandboxType;
+    for sandbox_type in [SandboxType::None, SandboxType::LinuxSeccomp] {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            sandbox_type,
+        )
+        .await;
+        process
+            .output_handles()
+            .output_buffer
+            .lock()
+            .await
+            .push_chunk(ExecOutputStream::Stderr, b"permission denied");
+
+        let check = process.check_for_sandbox_denial();
+        tokio::pin!(check);
+        let start = tokio::time::Instant::now();
+        assert!(futures::poll!(check.as_mut()).is_pending());
+        process.terminate_confirmed().await.expect("terminate");
+
+        let result = check.await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        if sandbox_type == SandboxType::None {
+            result.expect("unsandboxed failure is not a sandbox denial");
+        } else {
+            assert!(matches!(
+                result,
+                Err(UnifiedExecError::SandboxDenied { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_output_preserves_denial_context_timeout() {
     let process = remote_process(
         WriteStatus::Accepted,
         /*terminate_error*/ None,
-        codex_sandboxing::SandboxType::LinuxSeccomp,
+        codex_sandboxing::SandboxType::None,
     )
     .await;
 
-    assert_eq!(
-        process.sandbox_type(),
-        codex_sandboxing::SandboxType::LinuxSeccomp
-    );
+    let start = tokio::time::Instant::now();
+    process
+        .check_for_sandbox_denial()
+        .await
+        .expect("running process is not a sandbox denial");
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(20));
 }

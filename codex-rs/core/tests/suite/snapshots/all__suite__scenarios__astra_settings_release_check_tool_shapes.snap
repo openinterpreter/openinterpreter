@@ -16,15 +16,14 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (3; hash=175a24d9dd32c0c4):
-        - namespace/functions; hash=8c17932a39355f2d
+00:additional_tools/developer (3; hash=70b97075c82326c5):
+        - namespace/functions; hash=261d473e36580e83
           - custom/exec
           - function/wait
-          - function/request_user_input
           - function/request_user_input_async
         - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
           - function/sleep
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=0be1d3f8e1f49dca
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -40,39 +39,25 @@ Settings:
 
     User authorization and preferences persist across turns. Do not request permission again when the user h... any guidelines provided in skills or external files. [hash=911f91c92c72882c]
 
-    <OMITTED 155 LINES; ~4895 TOKENS; hash=fd5ef18a80f62502>
+    <OMITTED 151 LINES; ~4851 TOKENS; hash=959762226fedfd0c>
+    ## Decision Boundary
 
-    - Skill naming: If a plugin contributes skills, those skill entries are prefixed with plugin_name: in the Skills list.
-    - MCP naming: Plugin-provided MCP tools keep standard MCP identifiers such as mcp__server__tool; use tool provenance to tell which plugin they come from.
-    - Trigger rules: If the user explicitly names a plugin, prefer capabilities associated with that plugin for that turn.
-    - Relationship to capabilities: Plugins are not invoked directly. Use their underlying skills, MCP tools, and app tools to help solve the task.
-    - Relevance: Determine what a plugin can help with from explicit user mention or from the plugin-associa..., MCP tools, and apps exposed elsewhere in this turn. [hash=620459a4e7b590f0]
-    - Missing/blocked: If the user requests a plugin that does not have relevant callable capabilities for t..., say so briefly and continue with the best fallback. [hash=746b0469a8f6cb3e]
+    Discover and use relevant tools proactively when they may help carry out the requested task. For example...ng the user for information they may already contain. [hash=3af5c93cbc00b4c7]
+
+    When a plugin is available for a service and its tools are sufficient for completing the task, prefer th...er has an explicit preference, defer to that instead. [hash=936dbd7fe76c210f]
+
+    A user can also tag a plugin using `[@plugin-name](plugin://{{plugin_id}})` or an app using `[$app-name]... app, prefer its relevant capabilities for that turn. [hash=8730f69f41534f8f]
 
 02:message/developer[2]:
     [01] <permissions instructions>
         Filesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`...ll commands are permitted. Network access is enabled. [hash=c134061cebb94a1b]
         Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.
         </permissions instructions>
-    [02] <collaboration_mode># Collaboration Mode: Default
-
-        You are now in Default mode. Any previous instructions for other modes (e.g. Plan mode) are no longer active.
-
-        Your active mode changes only when new developer instructions with a different `<collaboration_mode>...<...by themselves. Known mode names are Default and Plan. [hash=e75f6b12fc52d812]
-
-        ## request_user_input availability
-
-        Use the `request_user_input` tool only when it is listed in the available tools for this turn.
-
-        In Default mode, strongly prefer making reasonable assumptions and executing the user's request rather than stopping to ask questions.
-
-        Use the `request_user_input` tool only for optional questions where the answer would materially improve the quality of the work.
-
-        If `request_user_input` returns no answers, continue with best judgment instead of asking again or treating the turn as blocked.
-
-        Never use the `request_user_input` tool for permission requests or permission-related escalations.
-
-        If explicit user input is required for another reason before progress can safely continue, do not use th... as a textual assistant message.</collaboration_mode> [hash=8213052bde4a62b2]
+    [02] <tools>
+        Deferred tool namespaces:
+        - mcp__rmcp: Use these tools to exercise the rmcp test server.
+        - message_user: Ask the user questions.
+        </tools>
 03:message/developer:
     <multi_agent_role>You are `/root`, the primary agent in a team of agents collaborating to fulfill the user's goals.
 
@@ -90,7 +75,7 @@ Settings:
 
     There are 4 available concurrency slots, meaning that up to 4 agents can be active at once, including you.
 
-    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and d...ne"` or a positive integer string.</multi_agent_role> [hash=c7f52e90688299ce]
+    Full-history forks (`fork_turns` omitted or `"all"`) inherit the parent model and reasoning effort and d... so, set `fork_turns` to `"none"`.</multi_agent_role> [hash=d5928243dc643bcc]
 04:message/developer:
     <multi_agent_mode>Any earlier instruction enabling proactive multi-agent delegation no longer applies. D...elegation, or parallel agent work.</multi_agent_mode> [hash=2b6e037067b4390c]
 05:message/user:
@@ -103,17 +88,18 @@ Settings:
     </environment_context>
 06:message/user:
     Check the Settings release. Read release/diagnostics.log, inspect release/settings.png, confirm the loca...ell me whether another agent is working on this task. [hash=aa221f7aaa101eb2]
+07:configuration_update:reasoning={"effort":"low"}
 -- request 2 (turn) --
-07:function_call/collaboration.list_agents:{}
-08:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running"}]}
+08:function_call/collaboration.list_agents:{}
+09:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running"}]}
 -- request 3 (turn) --
-09:custom_tool_call/exec:const [log, ping] = await Promise.all([
+10:custom_tool_call/exec:const [log, ping] = await Promise.all([
       tools.exec_command({ cmd: "cat release/diagnostics.log", login: false, max_output_tokens: 4000 }),
       tools.mcp__rmcp__echo({ message: "settings-release-check" }),
     ]);
     text(`diagnostics:\\n${log.output}`);
     text(`MCP: ${ping.structuredContent?.echo ?? "missing"}`);
-10:custom_tool_call_output:Script completed
+11:custom_tool_call_output:Script completed
     Wall time <DURATION> seconds
     Output:
      | diagnostics:
@@ -134,13 +120,13 @@ Settings:
     diagnostic 120: rendering settings panel
     UI-42: observed Settings button label: Save | MCP: ECHOING: settings-release-check
 -- request 4 (turn) --
-11:custom_tool_call/exec:image(await tools.view_image({ path: "release/settings.png", detail: "original" }));
-12:custom_tool_call_output:Script completed
+12:custom_tool_call/exec:image(await tools.view_image({ path: "release/settings.png", detail: "original" }));
+13:custom_tool_call_output:Script completed
     Wall time <DURATION> seconds
     Output:
      | <input_image>
 -- request 5 (turn) --
-13:custom_tool_call/exec:text(await tools.apply_patch(`*** Begin Patch
+14:custom_tool_call/exec:text(await tools.apply_patch(`*** Begin Patch
     *** Update File: release/status.md
     @@
     -Status: pending
@@ -149,13 +135,13 @@ Settings:
     +MCP: reachable
     *** End Patch
     `));
-14:custom_tool_call_output:Script completed
+15:custom_tool_call_output:Script completed
     Wall time <DURATION> seconds
     Output:
      | {}
 -- request 6 (turn) --
-15:custom_tool_call/exec:text((await tools.exec_command({ cmd: "cat release/status.md", login: false })).output);
-16:custom_tool_call_output:Script completed
+16:custom_tool_call/exec:text((await tools.exec_command({ cmd: "cat release/status.md", login: false })).output);
+17:custom_tool_call_output:Script completed
     Wall time <DURATION> seconds
     Output:
      | Status: blocked

@@ -6,12 +6,25 @@ import type { ThreadSortKey } from "./ThreadSortKey";
 import type { ThreadSourceKind } from "./ThreadSourceKind";
 
 export type ThreadListParams = {/**
+ * Show local history visible to the current ChatGPT account. Defaults to false.
+ */
+currentAccountOnly?: boolean, /**
  * Opaque pagination cursor returned by a previous call.
  */
 cursor?: string | null, /**
  * Optional page size; defaults to a reasonable server-side value.
  */
 limit?: number | null, /**
+ * Restrict results to up to 100 thread IDs before pagination. Omit or send null
+ * for unrestricted results. An empty list matches nothing. Exclusions still apply.
+ * Repeat the same IDs on each page. The local store uses indexed metadata for this filter.
+ */
+includedThreadIds?: Array<string> | null, /**
+ * Thread IDs to exclude before applying the result limit. Up to 100
+ * entries; invalid IDs or a larger list are rejected, never truncated.
+ * Send the same exclusions on each page. Omitted, null, or empty means no exclusions.
+ */
+excludedThreadIds?: Array<string> | null, /**
  * Optional sort key; defaults to created_at.
  */
 sortKey?: ThreadSortKey | null, /**
@@ -43,20 +56,10 @@ sectionId?: string | null, /**
  * exactly matches one of these paths are returned.
  */
 cwd?: string | Array<string> | null, /**
- * If true, return from the state DB without scanning JSONL rollouts to
- * repair thread metadata. Omitted or false preserves scan-and-repair
- * behavior.
+ * If true, the local store returns indexed metadata without scanning JSONL rollouts
+ * for repairs. Requests with `includedThreadIds` always use indexed metadata.
  */
 useStateDbOnly?: boolean, /**
- * Request an unarchived-only, metadata-only state DB census, including
- * unarchived rows without a preview. This is not an inventory of archived
- * persisted threads. Requires `archived: false` (or omitted) and an
- * unfiltered all-provider/all-source listing.
- */
-includeEmptyPreview?: boolean, /**
- * Explicitly acknowledge that attached threads belong in this census.
- */
-includeAttachedThreads?: boolean, /**
  * Optional substring filter for the extracted thread title.
  */
 searchTerm?: string | null};

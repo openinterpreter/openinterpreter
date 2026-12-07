@@ -193,7 +193,7 @@ async fn skills_list_disabled_bundled_skills_preserves_shared_system_skill_cache
     assert!(
         system_skill_paths
             .iter()
-            .all(|path| path.as_path().is_file()),
+            .all(|path| std::path::Path::new(path.as_str()).is_file()),
         "disabled app-server must not remove the cache shared by other processes"
     );
 
@@ -225,13 +225,21 @@ async fn skills_list_uses_each_cwds_bundled_skills_configuration() -> Result<()>
     let codex_home = TempDir::new()?;
     let disabled_cwd = TempDir::new()?;
     let enabled_cwd = TempDir::new()?;
+    let settings_cwd = TempDir::new()?;
+    let projects = [
+        (disabled_cwd.path(), false, false),
+        (enabled_cwd.path(), true, false),
+        (settings_cwd.path(), true, true),
+    ];
 
-    for (cwd, enabled) in [(disabled_cwd.path(), false), (enabled_cwd.path(), true)] {
+    for (cwd, enabled, settings) in projects {
         std::fs::create_dir_all(cwd.join(".git"))?;
         std::fs::create_dir_all(cwd.join(".codex"))?;
         std::fs::write(
             cwd.join(".codex/config.toml"),
-            format!("[skills.bundled]\nenabled = {enabled}\n"),
+            format!(
+                "[skills.bundled]\nenabled = {enabled}\n[features]\nconfig_tools = {settings}\n"
+            ),
         )?;
         set_project_trust_level(codex_home.path(), cwd, TrustLevel::Trusted)?;
     }
@@ -243,21 +251,15 @@ async fn skills_list_uses_each_cwds_bundled_skills_configuration() -> Result<()>
 
     let request_id = app_server
         .send_skills_list_request(SkillsListParams {
-            cwds: vec![
-                disabled_cwd.path().to_path_buf(),
-                enabled_cwd.path().to_path_buf(),
-            ],
+            cwds: projects.iter().map(|(cwd, ..)| cwd.to_path_buf()).collect(),
             force_reload: true,
         })
         .await?;
     let SkillsListResponse { data } =
         timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
 
-    assert_eq!(data.len(), 2);
-    for (entry, (cwd, enabled)) in data
-        .iter()
-        .zip([(disabled_cwd.path(), false), (enabled_cwd.path(), true)])
-    {
+    assert_eq!(data.len(), projects.len());
+    for (entry, (cwd, enabled, settings)) in data.iter().zip(projects) {
         assert_eq!(entry.cwd, cwd);
         assert_eq!(entry.errors, Vec::new());
         assert_eq!(
@@ -266,6 +268,13 @@ async fn skills_list_uses_each_cwds_bundled_skills_configuration() -> Result<()>
                 .iter()
                 .any(|skill| skill.scope == SkillScope::System),
             enabled
+        );
+        assert_eq!(
+            entry
+                .skills
+                .iter()
+                .any(|skill| skill.name == "match-settings-to-the-task"),
+            settings
         );
     }
 
@@ -628,28 +637,15 @@ async fn skills_list_loads_remote_installed_plugin_skills_from_cache() -> Result
     let _: PluginListResponse =
         timeout(DEFAULT_TIMEOUT, mcp.read_response(plugin_list_request_id)).await??;
 
-    let SkillsListResponse { data } = timeout(DEFAULT_TIMEOUT, async {
-        loop {
-            let skills_list_request_id = mcp
-                .send_skills_list_request(SkillsListParams {
-                    cwds: vec![cwd.path().to_path_buf()],
-                    force_reload: false,
-                })
-                .await?;
-            let response: SkillsListResponse =
-                timeout(DEFAULT_TIMEOUT, mcp.read_response(skills_list_request_id)).await??;
-            if response.data.iter().any(|entry| {
-                entry
-                    .skills
-                    .iter()
-                    .any(|skill| skill.name == "linear:triage-issues")
-            }) {
-                break Ok::<SkillsListResponse, anyhow::Error>(response);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await??;
+    expect_skills_changed_notification(&mut mcp, DEFAULT_TIMEOUT).await?;
+    let skills_list_request_id = mcp
+        .send_skills_list_request(SkillsListParams {
+            cwds: vec![cwd.path().to_path_buf()],
+            force_reload: false,
+        })
+        .await?;
+    let SkillsListResponse { data } =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(skills_list_request_id)).await??;
 
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].errors, Vec::new());
@@ -659,7 +655,7 @@ async fn skills_list_loads_remote_installed_plugin_skills_from_cache() -> Result
         .find(|skill| skill.name == "linear:triage-issues")
         .expect("expected skill from cached remote plugin");
     assert_eq!(
-        std::fs::canonicalize(skill.path.as_path())?,
+        std::fs::canonicalize(skill.path.as_str())?,
         expected_skill_path
     );
     assert_eq!(
@@ -713,7 +709,10 @@ async fn config_reads_complete_alongside_skills_list_request() -> Result<()> {
     assert!(config.layers.is_none());
     assert_eq!(
         requirements,
-        ConfigRequirementsReadResponse { requirements: None }
+        ConfigRequirementsReadResponse {
+            supports_independent_speed_modes: Some(true),
+            requirements: None,
+        }
     );
     assert!(!permission_profiles.data.is_empty());
 
@@ -1000,14 +999,14 @@ enabled = true
                     Ok((
                         skill.path.clone(),
                         skill.description.clone(),
-                        std::fs::read_to_string(&skill.path)?,
+                        std::fs::read_to_string(skill.path.as_str())?,
                     ))
                 })
                 .collect::<std::io::Result<Vec<_>>>()?;
             assert_eq!(
                 skills,
                 vec![(
-                    expected_path.clone(),
+                    expected_path.clone().into(),
                     format!("version {version}"),
                     body.clone()
                 )],
@@ -1372,6 +1371,7 @@ async fn skills_changed_notification_is_emitted_after_skill_change() -> Result<(
 
     let thread_start_request_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
+            use_search_mcp: None,
             model: None,
             model_provider: None,
             allow_provider_model_fallback: false,
@@ -1394,6 +1394,7 @@ async fn skills_changed_notification_is_emitted_after_skill_change() -> Result<(
             thread_source: None,
             project_id: None,
             daybreak_enabled: None,
+            daybreak_program_propagation_enrolled: None,
             dynamic_tools: None,
             environments: None,
             selected_capability_roots: None,

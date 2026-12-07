@@ -30,10 +30,17 @@ fn discovers_package_and_legacy_installs() {
     std::fs::write(&packaged, b"packaged").expect("packaged executable");
     assert_eq!(super::managed_codex_bin(home.path()), packaged);
 
+    // After migration, losing the dedicated selection must not reactivate the old CLI.
+    std::fs::write(state.join("daemon.stderr.log"), b"").unwrap();
+    assert_eq!(
+        super::package_root(home.path()),
+        home.path().join("packages/app-server-daemon")
+    );
+    std::fs::remove_file(state.join("daemon.stderr.log")).unwrap();
     std::fs::remove_dir_all(home.path().join("packages/standalone")).unwrap();
     assert_eq!(
         super::package_root(home.path()),
-        home.path().join("packages/standalone")
+        home.path().join("packages/app-server-daemon")
     );
     std::fs::remove_file(state.join("app-server.stderr.log")).unwrap();
     std::fs::write(state.join("app-server.pid"), b"running daemon").unwrap();
@@ -51,7 +58,7 @@ fn discovers_package_and_legacy_installs() {
     std::fs::write(state.join("daemon.stderr.log"), b"").unwrap();
     assert_eq!(
         super::package_root(home.path()),
-        home.path().join("packages/app-server-daemon")
+        home.path().join("packages/standalone")
     );
 
     #[cfg(unix)]
@@ -114,14 +121,10 @@ fn updater_only_runs_for_stable_installer_owned_releases() {
 #[cfg(unix)]
 #[tokio::test]
 async fn older_managed_binary_does_not_claim_updater_support() {
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::TempDir::new().expect("home");
     let binary = temp.path().join("codex");
-    std::fs::write(&binary, b"#!/bin/sh\nexit 2\n").expect("older binary");
-    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-        .expect("executable binary");
+    codex_utils_cargo_bin::write_executable(&binary, "#!/bin/sh\nexit 2\n").expect("older binary");
     assert!(!super::supports_daemon_update_loop(&binary).await);
-    std::fs::write(&binary, b"#!/bin/sh\nexit 0\n").expect("newer binary");
+    codex_utils_cargo_bin::write_executable(&binary, "#!/bin/sh\nexit 0\n").expect("newer binary");
     assert!(super::supports_daemon_update_loop(&binary).await);
 }

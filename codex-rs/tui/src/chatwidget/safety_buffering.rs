@@ -8,15 +8,9 @@ use codex_app_server_protocol::ModelSafetyBufferingUpdatedNotification;
 const SAFETY_BUFFERING_PROMPT_VIEW_ID: &str = "safety-buffering-prompt";
 const SAFETY_BUFFERING_LEARN_MORE_URL: &str = "https://help.openai.com/en/articles/20001326";
 
-const SAFETY_BUFFERING_HEADER: &str =
-    "Our systems are thinking a bit more about this request before responding.";
-const SAFETY_BUFFERING_MESSAGE_WITH_RETRY: &str = "Hang tight or retry with a faster model for a quicker response, though it may be less capable of handling complex requests.";
-fn safety_buffering_footer() -> String {
-    format!(
-        "No action is required. {} will keep waiting, and this menu will close when the response is ready.",
-        codex_product_info::Product::current().short_display_name()
-    )
-}
+const SAFETY_BUFFERING_HEADER: &str = "Giving this request a little extra thought";
+const SAFETY_BUFFERING_MESSAGE_WITH_RETRY: &str = "If you'd rather not wait, retry with a faster model. It may be less capable of handling complex requests.";
+const SAFETY_BUFFERING_FOOTER: &str = "No action is required. Codex will keep waiting, and this menu will close when the response is ready.";
 
 struct SafetyBufferingHeader(Vec<Line<'static>>);
 
@@ -82,6 +76,12 @@ impl ChatWidget {
             .is_some_and(|active| !active.agent_message_started)
     }
 
+    // A faster-model retry is not consent to turn on Daybreak.
+    pub(crate) fn can_retry_with_model(&self, model: &str) -> bool {
+        !self.catalog_requires_daybreak(model)
+            || (self.daybreak_enabled && self.daybreak_account_eligible())
+    }
+
     pub(crate) fn can_retry_safety_buffered_turn(&self, turn_id: &str) -> bool {
         self.turn_lifecycle.agent_turn_running
             && self
@@ -98,7 +98,12 @@ impl ChatWidget {
         self.input_queue.user_turn_pending_start = true;
     }
 
-    pub(crate) fn commit_safety_buffered_retry_submission(&mut self, display: UserMessageDisplay) {
+    pub(crate) fn commit_safety_buffered_retry_submission(
+        &mut self,
+        display: UserMessageDisplay,
+        client_id: String,
+    ) {
+        self.transcript.cloud_prompt_id = Some(client_id);
         self.on_user_message_display(display);
     }
 
@@ -120,6 +125,7 @@ impl ChatWidget {
         } = notification;
         if matches!(replay_kind, Some(ReplayKind::ResumeInitialMessages))
             || !self.turn_lifecycle.agent_turn_running
+            || self.safety_recourse.is_some()
             || self.turn_lifecycle.last_turn_id.as_deref() != Some(turn_id.as_str())
             || self
                 .safety_buffering
@@ -144,6 +150,7 @@ impl ChatWidget {
             return;
         }
 
+        let faster_model = faster_model.filter(|model| self.can_retry_with_model(model));
         let retry_turn = if self.side_conversation_active() {
             None
         } else {
@@ -235,7 +242,7 @@ impl ChatWidget {
         self.bottom_pane.show_selection_view(SelectionViewParams {
             view_id: Some(SAFETY_BUFFERING_PROMPT_VIEW_ID),
             header: Box::new(SafetyBufferingHeader(header)),
-            footer_note: Some(Line::from(safety_buffering_footer()).dim()),
+            footer_note: Some(Line::from(SAFETY_BUFFERING_FOOTER).dim()),
             footer_hint: Some(Line::default()),
             items,
             ..SelectionViewParams::picker()
@@ -250,7 +257,10 @@ impl ChatWidget {
         turn: AppCommand,
         prompt: UserMessage,
     ) {
-        if self.thread_id != Some(thread_id) || !self.can_retry_safety_buffered_turn(&turn_id) {
+        if self.thread_id != Some(thread_id)
+            || !self.can_retry_safety_buffered_turn(&turn_id)
+            || !self.can_retry_with_model(&model)
+        {
             return;
         }
 
@@ -295,7 +305,7 @@ impl ChatWidget {
                     ..Default::default()
                 },
             ],
-            ..SelectionViewParams::picker()
+            ..SelectionViewParams::confirmation()
         });
     }
 }

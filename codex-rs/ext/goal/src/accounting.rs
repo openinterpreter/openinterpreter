@@ -20,12 +20,16 @@ use tokio::sync::SemaphorePermit;
 pub(crate) struct GoalAccountingState {
     inner: Mutex<GoalAccountingInner>,
     progress_accounting_lock: Semaphore,
+    // Serialize turn-start accounting with stopping a deferred interrupted turn.
+    // Never hold this lock while submitting a turn or awaiting the goal-state permit.
+    turn_start_lock: Semaphore,
     descendant_token_usage: AtomicI64,
 }
 
 #[derive(Debug)]
 struct GoalAccountingInner {
     current_turn_id: Option<String>,
+    interrupted_turn_id: Option<String>,
     turns: HashMap<String, GoalTurnAccounting>,
     wall_clock: GoalWallClockAccounting,
     budget_limit_reported_goal_id: Option<String>,
@@ -41,8 +45,6 @@ struct GoalTurnAccounting {
     current_token_usage: TokenUsage,
     last_accounted_token_usage: TokenUsage,
     active_goal_id: Option<String>,
-    overload_goal_version: Option<(i64, i64)>,
-    tool_attempted: bool,
     account_tokens: bool,
     failed_execution: bool,
     successful_tool: bool,
@@ -94,6 +96,10 @@ impl GoalAccountingState {
     ) {
         let turn_id = turn_id.into();
         let mut inner = self.inner();
+        if let Some(interrupted) = inner.interrupted_turn_id.take() {
+            inner.turns.remove(&interrupted);
+            inner.consecutive_empty_turns = 0;
+        }
         inner.current_turn_id = Some(turn_id.clone());
         inner.turns.insert(
             turn_id,
@@ -108,32 +114,8 @@ impl GoalAccountingState {
         self.inner().current_turn_id.clone()
     }
 
-    /// Never retry a failed Goal turn after a tool might have caused side effects.
-    pub(crate) fn overload_retry_goal(&self, turn_id: &str) -> Option<(String, i64, i64)> {
-        let inner = self.inner();
-        let turn = inner.turns.get(turn_id)?;
-        if turn.tool_attempted {
-            return None;
-        }
-        let goal_id = turn.active_goal_id.clone()?;
-        let (mission, lifecycle) = turn.overload_goal_version?;
-        Some((goal_id, mission, lifecycle))
-    }
-
-    /// Bind a failed turn's retry to the exact Goal version admitted for it.
-    pub(crate) fn mark_overload_goal_version(
-        &self,
-        turn_id: &str,
-        goal_id: &str,
-        mission_revision: i64,
-        lifecycle_revision: i64,
-    ) {
-        let mut inner = self.inner();
-        if let Some(turn) = inner.turns.get_mut(turn_id)
-            && turn.active_goal_id.as_deref() == Some(goal_id)
-        {
-            turn.overload_goal_version = Some((mission_revision, lifecycle_revision));
-        }
+    pub(crate) fn interrupted_turn_id(&self) -> Option<String> {
+        self.inner().interrupted_turn_id.clone()
     }
 
     pub(crate) fn record_tool_outcome(
@@ -147,7 +129,6 @@ impl GoalAccountingState {
         let Some(turn) = inner.turns.get_mut(turn_id) else {
             return;
         };
-        turn.tool_attempted = true;
         turn.has_activity = true;
         if turn.active_goal_id.is_none() {
             return;
@@ -168,12 +149,6 @@ impl GoalAccountingState {
             | ToolCallOutcome::Failed { .. }
             | ToolCallOutcome::Blocked
             | ToolCallOutcome::Aborted => {}
-        }
-    }
-
-    pub(crate) fn record_tool_start(&self, turn_id: &str) {
-        if let Some(turn) = self.inner().turns.get_mut(turn_id) {
-            turn.tool_attempted = true;
         }
     }
 
@@ -202,15 +177,6 @@ impl GoalAccountingState {
         let Some(turn) = inner.turns.get_mut(turn_id) else {
             return;
         };
-        turn.tool_attempted |= matches!(
-            item,
-            TurnItem::FunctionCallOutput(_)
-                | TurnItem::CommandExecution(_)
-                | TurnItem::DynamicToolCall(_)
-                | TurnItem::CollabAgentToolCall(_)
-                | TurnItem::FileChange(_)
-                | TurnItem::McpToolCall(_)
-        );
         match item {
             TurnItem::AgentMessage(message) => {
                 let has_text = message.content.iter().any(|content| match content {
@@ -218,7 +184,7 @@ impl GoalAccountingState {
                 });
                 turn.has_activity |= has_text || message.questions.is_some();
                 turn.empty_final |=
-                    !has_text && !matches!(message.phase, Some(MessagePhase::Commentary));
+                    !has_text && matches!(message.phase, Some(MessagePhase::FinalAnswer) | None);
             }
             TurnItem::Reasoning(reasoning) => {
                 turn.has_activity |= reasoning
@@ -262,10 +228,14 @@ impl GoalAccountingState {
     /// Evaluated under the goal-state permit after automatic admission records its turn ID.
     pub(crate) fn empty_response_goal(&self, turn_id: &str) -> Option<String> {
         let mut inner = self.inner();
+        let interrupted = inner.interrupted_turn_id.as_deref() == Some(turn_id);
+        if interrupted {
+            inner.interrupted_turn_id = None;
+        }
         let automatic = inner.automatic_goal_turn_id.as_deref() == Some(turn_id);
         let turn = inner.turns.get_mut(turn_id)?;
         let goal_id = turn.active_goal_id.clone()?;
-        let empty = automatic && turn.empty_final && !turn.has_activity;
+        let empty = automatic && !turn.has_activity && (turn.empty_final || interrupted);
         turn.empty_final = false;
         if !empty {
             inner.consecutive_empty_turns = 0;
@@ -286,9 +256,20 @@ impl GoalAccountingState {
         self.progress_accounting_lock.acquire().await
     }
 
+    pub(crate) async fn turn_start_permit(
+        &self,
+    ) -> Result<SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        self.turn_start_lock.acquire().await
+    }
+
     pub(crate) fn current_active_goal_id_for_turn(&self, turn_id: &str) -> Option<String> {
         let inner = self.inner();
-        if inner.current_turn_id.as_deref() != Some(turn_id) {
+        if inner
+            .current_turn_id
+            .as_deref()
+            .or(inner.interrupted_turn_id.as_deref())
+            != Some(turn_id)
+        {
             return None;
         }
         let turn = inner.turns.get(turn_id)?;
@@ -337,7 +318,6 @@ impl GoalAccountingState {
         }
         if let Some(turn) = inner.turns.get_mut(turn_id) {
             turn.active_goal_id = Some(goal_id.clone());
-            turn.overload_goal_version = None;
             if inner.current_turn_id.as_deref() == Some(turn_id) {
                 if inner.wall_clock.active_goal_id.as_deref() != Some(goal_id.as_str()) {
                     inner.consecutive_empty_turns = 0;
@@ -366,7 +346,6 @@ impl GoalAccountingState {
             turn.successful_tool = false;
         }
         turn.active_goal_id = Some(goal_id.clone());
-        turn.overload_goal_version = None;
         if goal_changed {
             turn.reset_baseline_to_current();
             inner.automatic_goal_turn_id = None;
@@ -397,7 +376,6 @@ impl GoalAccountingState {
         let turn_id = inner.current_turn_id.clone()?;
         if let Some(turn) = inner.turns.get_mut(turn_id.as_str()) {
             turn.active_goal_id = None;
-            turn.overload_goal_version = None;
         }
         inner.wall_clock.clear_active_goal();
         inner.budget_limit_reported_goal_id = None;
@@ -414,7 +392,6 @@ impl GoalAccountingState {
             && let Some(turn) = inner.turns.get_mut(turn_id.as_str())
         {
             turn.active_goal_id = None;
-            turn.overload_goal_version = None;
         }
         inner.wall_clock.clear_active_goal();
         inner.budget_limit_reported_goal_id = None;
@@ -498,11 +475,26 @@ impl GoalAccountingState {
         }
     }
 
+    pub(crate) fn interrupt_turn(&self, turn_id: &str) {
+        let mut inner = self.inner();
+        if inner.current_turn_id.as_deref() == Some(turn_id) {
+            // Abort can run on the submission loop: defer evaluation until idle so
+            // it never waits for the goal-state permit held by automatic admission.
+            inner.current_turn_id = None;
+            inner.interrupted_turn_id = Some(turn_id.to_string());
+        } else {
+            inner.turns.remove(turn_id);
+        }
+    }
+
     pub(crate) fn finish_turn(&self, turn_id: &str) {
         let mut inner = self.inner();
         inner.turns.remove(turn_id);
         if inner.current_turn_id.as_deref() == Some(turn_id) {
             inner.current_turn_id = None;
+        }
+        if inner.interrupted_turn_id.as_deref() == Some(turn_id) {
+            inner.interrupted_turn_id = None;
         }
     }
 
@@ -550,6 +542,7 @@ impl Default for GoalAccountingState {
         Self {
             inner: Mutex::new(GoalAccountingInner::default()),
             progress_accounting_lock: Semaphore::new(/*permits*/ 1),
+            turn_start_lock: Semaphore::new(/*permits*/ 1),
             descendant_token_usage: AtomicI64::new(0),
         }
     }
@@ -585,6 +578,7 @@ impl Default for GoalAccountingInner {
     fn default() -> Self {
         Self {
             current_turn_id: None,
+            interrupted_turn_id: None,
             turns: HashMap::new(),
             wall_clock: GoalWallClockAccounting::new(),
             budget_limit_reported_goal_id: None,
@@ -614,8 +608,6 @@ impl GoalTurnAccounting {
             last_accounted_token_usage: current_token_usage.clone(),
             current_token_usage,
             active_goal_id: None,
-            overload_goal_version: None,
-            tool_attempted: false,
             account_tokens,
             failed_execution: false,
             successful_tool: false,

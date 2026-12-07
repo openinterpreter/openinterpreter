@@ -3,17 +3,9 @@ use crate::bottom_pane::preview_line_for_title_items;
 use crate::chatwidget::ThreadUsageOutcome;
 use codex_app_server_protocol::ThreadUsage;
 use pretty_assertions::assert_eq;
-use ratatui::text::Line;
-
-fn line_text(line: Line<'static>) -> String {
-    line.spans
-        .into_iter()
-        .map(|span| span.content.into_owned())
-        .collect()
-}
 
 #[tokio::test]
-async fn thread_color_preview_matches_footer_while_auto_naming() {
+async fn thread_color_preview_matches_footer() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     crate::terminal_palette::with_test_default_colors(
         crate::terminal_probe::DefaultColors {
@@ -23,26 +15,26 @@ async fn thread_color_preview_matches_footer_while_auto_naming() {
         || {
             let id = ThreadId::from_u128(/*value*/ 42);
             chat.thread_id = Some(id);
-            chat.local_settings.tui.animations = false;
             chat.thread_name = Some("Named task".into());
             let items = [StatusLineItem::ThreadName, StatusLineItem::ThreadTitle];
             let mut snapshot = Vec::new();
-            for pending in [false, true] {
-                chat.set_thread_title_generation_pending(pending);
-                let preview = chat.status_surface_preview_data();
-                for use_colors in [true, false] {
-                    let line = preview.status_line_for_items(items, use_colors).unwrap();
-                    let footer = crate::bottom_pane::status_line_from_segments(
-                        items
-                            .into_iter()
-                            .map(|item| (item, chat.status_line_value_for_item(item).unwrap())),
-                        use_colors,
-                        Some(id),
-                    )
-                    .unwrap();
-                    assert_eq!(line, footer);
-                    snapshot.push(format!("pending={pending} colors={use_colors}: {line:?}"));
-                }
+            let preview = chat.status_surface_preview_data();
+            for use_colors in [true, false] {
+                let line = preview
+                    .status_line_for_items(items, use_colors)
+                    .unwrap()
+                    .line;
+                let footer = crate::bottom_pane::status_line_from_segments(
+                    items
+                        .into_iter()
+                        .map(|item| (item, chat.status_line_value_for_item(item).unwrap())),
+                    use_colors,
+                    Some(id),
+                    /*pull_request_url*/ None,
+                )
+                .unwrap();
+                assert_eq!(line, footer.line);
+                snapshot.push(format!("colors={use_colors}: {line:?}"));
             }
             insta::assert_snapshot!(snapshot.join("\n"));
         },
@@ -53,7 +45,7 @@ fn status_preview_line_option(chat: &mut ChatWidget, items: &[StatusLineItem]) -
     let preview_data = chat.status_surface_preview_data();
     preview_data
         .status_line_for_items(items.iter().copied(), /*use_theme_colors*/ true)
-        .map(line_text)
+        .map(|line| line.line.to_string())
 }
 
 fn status_preview_line(chat: &mut ChatWidget, items: &[StatusLineItem]) -> String {
@@ -64,7 +56,7 @@ fn title_preview_line(chat: &mut ChatWidget, items: &[TerminalTitleItem]) -> Str
     let preview_data = chat.terminal_title_preview_data();
     let preview =
         preview_line_for_title_items(items, &preview_data).expect("terminal title preview line");
-    line_text(preview)
+    preview.to_string()
 }
 
 fn combined_preview_snapshot(
@@ -100,7 +92,7 @@ fn cache_project_root(chat: &mut ChatWidget, root_name: &str) {
     });
 }
 
-fn cache_rate_limit_snapshot(chat: &mut ChatWidget) {
+pub(super) fn cache_rate_limit_snapshot(chat: &mut ChatWidget) {
     chat.on_rate_limit_snapshot(Some(RateLimitSnapshot {
         limit_id: None,
         limit_name: None,
@@ -162,6 +154,7 @@ async fn status_surface_preview_lines_live_only_snapshot() {
 #[tokio::test]
 async fn status_line_setup_popup_live_only_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.statusline_feature_enabled = true;
     cache_project_root(&mut chat, "preview-live-root");
     chat.status_line_branch = Some("feature/live-preview-branch".to_string());
     chat.thread_name = Some("Live preview thread".to_string());
@@ -173,6 +166,17 @@ async fn status_line_setup_popup_live_only_snapshot() {
 
     assert_chatwidget_snapshot!(
         "status_line_setup_popup_live_only",
+        status_line_popup_snapshot(&mut chat)
+    );
+}
+
+#[tokio::test]
+async fn status_line_setup_popup_cloud_hides_create() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.statusline_feature_enabled = true;
+    chat.thread_params_mode = crate::ThreadParamsMode::Cloud;
+    assert_chatwidget_snapshot!(
+        "status_line_setup_popup_native_cloud",
         status_line_popup_snapshot(&mut chat)
     );
 }
@@ -223,6 +227,8 @@ async fn status_line_setup_popup_hardcoded_only_snapshot() {
         "project-name".to_string(),
         "git-branch".to_string(),
         "thread-title".to_string(),
+        "profile".to_string(),
+        "provider".to_string(),
     ]);
 
     assert_chatwidget_snapshot!(
@@ -308,6 +314,7 @@ async fn status_surface_preview_lines_thread_usage_snapshot() {
         thread_id,
         request_id,
         Ok(ThreadUsageOutcome::Available(ThreadUsage {
+            native_usage_usd_micros: None,
             thread_id: thread_id.to_string(),
             estimated_usage_credits_micros: 5_200_000,
             estimated_usage_usd_micros: Some(210_000),
@@ -355,6 +362,7 @@ async fn status_surface_thread_usage_previews_omit_unavailable_usd_estimates() {
         thread_id,
         request_id,
         Ok(ThreadUsageOutcome::Available(ThreadUsage {
+            native_usage_usd_micros: None,
             thread_id: thread_id.to_string(),
             estimated_usage_credits_micros: 5_200_000,
             estimated_usage_usd_micros: None,
@@ -446,12 +454,16 @@ async fn status_line_setup_popup_rate_limits_snapshot() {
 #[tokio::test]
 async fn status_line_setup_popup_mixed_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.has_chatgpt_account = true;
+    chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
     chat.status_line_branch = Some("feature/mixed-preview".to_string());
     chat.thread_name = Some("Mixed preview thread".to_string());
+    chat.set_daybreak_enabled(/*enabled*/ true);
     chat.local_settings.tui.status_line = Some(vec![
         "project-name".to_string(),
         "git-branch".to_string(),
         "thread-title".to_string(),
+        "daybreak".to_string(),
     ]);
 
     assert_chatwidget_snapshot!(
@@ -498,11 +510,15 @@ async fn terminal_title_setup_popup_hardcoded_only_snapshot() {
 #[tokio::test]
 async fn terminal_title_setup_popup_mixed_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.has_chatgpt_account = true;
+    chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
     chat.thread_name = Some("Mixed preview thread".to_string());
+    chat.set_daybreak_enabled(/*enabled*/ true);
     chat.local_settings.tui.terminal_title = Some(vec![
         "project-name".to_string(),
         "thread-title".to_string(),
         "task-progress".to_string(),
+        "daybreak".to_string(),
     ]);
 
     assert_chatwidget_snapshot!(
@@ -549,6 +565,17 @@ async fn missing_project_root_uses_different_status_and_title_preview_sources() 
 
     assert_eq!(status_preview, "my-project");
     assert_eq!(title_preview, "project");
+
+    chat.remote_connection = crate::status::remote_connection::remote_connection_status_value(
+        &crate::AppServerTarget::Cloud,
+        /*server_version*/ None,
+    );
+    chat.current_cwd = PathUri::try_from(LegacyAppPathString::from_string(r"D:\workspace\remote"))
+        .expect("absolute server path");
+    assert_snapshot!(
+        title_preview_line(&mut chat, &[TerminalTitleItem::Project]),
+        @"remote"
+    );
 }
 
 #[tokio::test]

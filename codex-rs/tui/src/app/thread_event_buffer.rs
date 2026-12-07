@@ -14,10 +14,12 @@ impl ThreadEventStore {
         if let ServerNotification::AgentMessageDelta(delta) = notification.as_ref()
             && delta.delta.len() > MAX_BUFFERED_AGENT_MESSAGE_DELTA_BYTES
         {
+            self.buffer_truncated = true;
             return;
         }
 
         if let ServerNotification::AgentMessageDelta(delta) = notification.as_ref()
+            && self.attachment_prefix != Some(self.buffer.len())
             && let Some(ThreadBufferedEvent::Notification(previous)) = self.buffer.back_mut()
             && let ServerNotification::AgentMessageDelta(previous) = previous.as_mut()
             && previous.thread_id == delta.thread_id
@@ -47,6 +49,17 @@ impl ThreadEventStore {
                 .buffered_agent_message_delta_bytes
                 .saturating_add(delta.delta.len());
         }
+        // Also reconcile notifications buffered while resume was fetching history.
+        if let ThreadBufferedEvent::Notification(notification) = &event
+            && let ServerNotification::ThreadStatusChanged(status) = notification.as_ref()
+            && status.status == codex_app_server_protocol::ThreadStatus::Idle
+            && self.turns.last().is_some_and(|turn| {
+                turn.status == codex_app_server_protocol::TurnStatus::InProgress
+                    && self.active_turn_id() == Some(turn.id.as_str())
+            })
+        {
+            self.clear_active_turn_id();
+        }
         self.buffer.push_back(event);
         self.evict_overflowing_events();
     }
@@ -58,14 +71,23 @@ impl ThreadEventStore {
             let Some(removed) = self.buffer.pop_front() else {
                 break;
             };
+            if let Some(prefix) = &mut self.attachment_prefix {
+                *prefix = prefix.saturating_sub(1);
+            }
             match removed {
                 ThreadBufferedEvent::Notification(notification) => {
+                    self.buffer_truncated = true;
                     if let ServerNotification::AgentMessageDelta(delta) = notification.as_ref() {
                         self.buffered_agent_message_delta_bytes = self
                             .buffered_agent_message_delta_bytes
                             .saturating_sub(delta.delta.len());
+                    } else if let ServerNotification::TurnStarted(started) = *notification
+                        && self.active_turn_id() == Some(&started.turn.id)
+                    {
+                        self.evicted_active_turn = Some(Box::new(started.turn));
                     }
                 }
+                ThreadBufferedEvent::InterruptFailure(_) => self.buffer_truncated = true,
                 ThreadBufferedEvent::Request(request) => self
                     .pending_interactive_replay
                     .note_evicted_server_request(request.as_ref()),

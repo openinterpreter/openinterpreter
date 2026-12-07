@@ -48,9 +48,11 @@ async fn dropping_startup_cleans_up_while_required_mcp_is_stalled() -> anyhow::R
     );
     config.mcp_servers.set(servers)?;
     let thread_id = fixture.thread_manager.reserve_thread_id();
-    let mut options = StartThreadOptions::new(config);
+    let mut options = StartThreadOptions {
+        config,
+        ..fixture.start_thread_options().await
+    };
     options.reserved_thread_id = Some(thread_id);
-    options.environments = Some(fixture.codex.environment_selections().await);
     options
         .thread_extension_init
         .insert(SessionIsolation::Isolated);
@@ -103,10 +105,9 @@ async fn dropping_startup_before_receiving_the_agent_finishes_cleanup() -> anyho
     }
     let server = responses::start_mock_server().await;
     let fixture = test_codex().build_with_auto_env(&server).await?;
-    let mut options = StartThreadOptions::new(fixture.config.clone());
+    let mut options = fixture.start_thread_options().await;
     let thread_id = fixture.thread_manager.reserve_thread_id();
     options.reserved_thread_id = Some(thread_id);
-    options.environments = Some(fixture.codex.environment_selections().await);
     options
         .thread_extension_init
         .insert(SessionIsolation::Isolated);
@@ -149,8 +150,7 @@ async fn owner_cancellation_closes_agent_and_preserves_history_and_parent() -> a
 
     let server = responses::start_mock_server().await;
     let fixture = test_codex().build_with_auto_env(&server).await?;
-    let mut options = StartThreadOptions::new(fixture.config.clone());
-    options.environments = Some(fixture.codex.environment_selections().await);
+    let mut options = fixture.start_thread_options().await;
     options
         .thread_extension_init
         .insert(SessionIsolation::Isolated);
@@ -161,9 +161,8 @@ async fn owner_cancellation_closes_agent_and_preserves_history_and_parent() -> a
         .start_thread_until(options, cancelled.clone().cancelled_owned(), &tasks)
         .await?;
     // A failed startup with the same ID must leave the original agent's writer intact.
-    let mut duplicate = StartThreadOptions::new(fixture.config.clone());
+    let mut duplicate = fixture.start_thread_options().await;
     duplicate.reserved_thread_id = Some(agent.thread_id);
-    duplicate.environments = Some(fixture.codex.environment_selections().await);
     duplicate
         .thread_extension_init
         .insert(SessionIsolation::Isolated);
@@ -219,13 +218,19 @@ async fn owner_cancellation_closes_agent_and_preserves_history_and_parent() -> a
         fixture.thread_store.flush_thread(agent.thread_id).await,
         Err(ThreadStoreError::ThreadNotFound { .. })
     ));
-    let history = agent
-        .thread
-        .load_history(/*include_archived*/ false)
+    let history = fixture
+        .thread_store
+        .load_latest_model_context(codex_thread_store::LoadThreadHistoryParams {
+            thread_id: agent.thread_id,
+            include_archived: false,
+        })
         .await?;
     assert!(history.items.iter().any(|item| matches!(
         item,
-        codex_history::RolloutItem::EventMsg(EventMsg::TurnComplete(_))
+        codex_history::RolloutItem::EventMsg {
+            event: EventMsg::TurnComplete(_),
+            ..
+        }
     )));
 
     let parent_response = responses::mount_sse_once(
@@ -265,8 +270,7 @@ async fn startup_allowlist_controls_advertising_and_execution(
         })
         .build_with_auto_env(&server)
         .await?;
-    let mut options = StartThreadOptions::new(fixture.config.clone());
-    options.environments = Some(fixture.codex.environment_selections().await);
+    let mut options = fixture.start_thread_options().await;
     options
         .thread_extension_init
         .insert(SessionIsolation::Isolated);
@@ -285,6 +289,7 @@ async fn startup_allowlist_controls_advertising_and_execution(
         allowed_tools: Some(vec![ToolName::plain("exec_command")]),
         ..Default::default()
     });
+    assert_eq!(agent.thread.allowed_tools(), Some(tools.as_slice()));
     let response = responses::mount_sse_sequence(
         &server,
         vec![
@@ -378,8 +383,7 @@ async fn startup_tool_policy_controls_additional_permission_parameters(
         })
         .build_with_auto_env(&server)
         .await?;
-    let mut options = StartThreadOptions::new(fixture.config.clone());
-    options.environments = Some(fixture.codex.environment_selections().await);
+    let mut options = fixture.start_thread_options().await;
     options
         .thread_extension_init
         .insert(SessionIsolation::Isolated);
@@ -441,5 +445,28 @@ async fn startup_tool_policy_controls_additional_permission_parameters(
     tasks.close();
     tasks.wait().await;
     fixture.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn feedback_rollout_selection_survives_writer_shutdown() -> anyhow::Result<()> {
+    let server = responses::start_mock_server().await;
+    let fixture = test_codex().build_with_auto_env(&server).await?;
+    let thread_id = fixture.session_configured.thread_id;
+    assert_eq!(fixture.codex.feedback_rollout_path().await?, None);
+    fixture
+        .thread_store
+        .persist_thread(thread_id, codex_thread_store::PersistContext::Standard)
+        .await?;
+    let path = fixture.codex.rollout_path().expect("local rollout");
+    fixture.codex.shutdown_and_wait().await?;
+    let expected = std::fs::read(&path)?;
+    assert_eq!(
+        fixture.codex.feedback_rollout_path().await?,
+        Some(path.clone())
+    );
+    assert_eq!(std::fs::read(&path)?, expected);
+    std::fs::remove_file(&path)?;
+    assert_eq!(fixture.codex.feedback_rollout_path().await?, Some(path));
     Ok(())
 }

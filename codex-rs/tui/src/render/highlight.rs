@@ -290,11 +290,16 @@ pub(crate) fn syntax_theme_revision() -> u64 {
 
 /// Clone the current syntax theme (e.g. to save for cancel-restore).
 pub(crate) fn current_syntax_theme() -> Theme {
+    with_syntax_theme(Theme::clone)
+}
+
+/// Borrow the active theme for one synchronous render operation.
+pub(crate) fn with_syntax_theme<T>(f: impl FnOnce(&Theme) -> T) -> T {
     let active_theme = theme_lock();
-    match active_theme.read() {
-        Ok(theme) => theme.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
-    }
+    let theme = active_theme
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&theme)
 }
 
 /// An explicit diff background, including the ANSI terminal-default marker.
@@ -355,6 +360,11 @@ fn scope_background(
     })
 }
 
+pub(crate) const INLINE_CODE_SCOPES: &[&str] = &[
+    "markup.inline.raw.string.markdown",
+    "markup.raw.inline.markdown",
+];
+
 /// Query the active syntax theme for the first foreground style provided by the
 /// supplied TextMate scopes.
 pub(crate) fn foreground_style_for_scopes(scope_names: &[&str]) -> Option<Style> {
@@ -366,11 +376,18 @@ pub(crate) fn foreground_style_for_scopes_with_theme(
     theme: &Theme,
     scope_names: &[&str],
 ) -> Option<Style> {
-    let highlighter = Highlighter::new(theme);
+    foreground_color_for_scopes(&Highlighter::new(theme), scope_names)
+        .map(|fg| Style::default().fg(fg))
+}
+
+pub(crate) fn foreground_color_for_scopes(
+    highlighter: &Highlighter<'_>,
+    scope_names: &[&str],
+) -> Option<RtColor> {
     scope_names.iter().find_map(|scope_name| {
         let scope = Scope::new(scope_name).ok()?;
         let fg = highlighter.style_mod_for_stack(&[scope]).foreground?;
-        convert_syntect_color(fg).map(|fg| Style::default().fg(fg))
+        convert_syntect_color(fg)
     })
 }
 
@@ -665,6 +682,7 @@ fn highlight_to_line_spans_with_theme(
     code: &str,
     lang: &str,
     theme: &Theme,
+    max_lines: usize,
 ) -> Option<Vec<Vec<Span<'static>>>> {
     // Empty input has nothing to highlight; fall back to the plain text path
     // which correctly produces a single empty Line.
@@ -688,7 +706,7 @@ fn highlight_to_line_spans_with_theme(
     let mut h = HighlightLines::new(syntax, theme);
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
 
-    for line in LinesWithEndings::from(code) {
+    for line in LinesWithEndings::from(code).take(max_lines) {
         let ranges = h.highlight_line(line, syntax_set()).ok()?;
         lines.push(highlighted_line_spans(ranges));
     }
@@ -714,18 +732,6 @@ fn highlighted_line_spans(ranges: Vec<(SyntectStyle, &str)>) -> Vec<Span<'static
     spans
 }
 
-/// Parse `code` using syntect for `lang` and return per-line styled spans.
-/// Each inner Vec represents one source line.  Returns None when the language
-/// is not recognized or the input exceeds safety limits.
-fn highlight_to_line_spans(code: &str, lang: &str) -> Option<Vec<Vec<Span<'static>>>> {
-    let active_theme = theme_lock();
-    let theme_guard = match active_theme.read() {
-        Ok(theme_guard) => theme_guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    highlight_to_line_spans_with_theme(code, lang, &theme_guard)
-}
-
 // -- Public API ---------------------------------------------------------------
 
 /// Highlight code in any supported language, returning styled ratatui `Line`s.
@@ -738,7 +744,7 @@ fn highlight_to_line_spans(code: &str, lang: &str) -> Option<Vec<Vec<Span<'stati
 /// Used by `markdown_render` for fenced code blocks and by `exec_cell` for bash
 /// command highlighting.
 pub(crate) fn highlight_code_to_lines(code: &str, lang: &str) -> Vec<Line<'static>> {
-    if let Some(line_spans) = highlight_to_line_spans(code, lang) {
+    if let Some(line_spans) = highlight_code_to_styled_spans(code, lang) {
         line_spans.into_iter().map(Line::from).collect()
     } else {
         // Fallback: plain text, one Line per source line.
@@ -771,7 +777,16 @@ pub(crate) fn highlight_code_to_styled_spans(
     code: &str,
     lang: &str,
 ) -> Option<Vec<Vec<Span<'static>>>> {
-    highlight_to_line_spans(code, lang)
+    highlight_code_prefix(code, lang, MAX_HIGHLIGHT_LINES)
+}
+
+/// Apply the same guardrails to the entire input, but only parse the requested source lines.
+pub(crate) fn highlight_code_prefix(
+    code: &str,
+    lang: &str,
+    max_lines: usize,
+) -> Option<Vec<Vec<Span<'static>>>> {
+    with_syntax_theme(|theme| highlight_to_line_spans_with_theme(code, lang, theme, max_lines))
 }
 
 #[cfg(test)]
@@ -871,6 +886,7 @@ mod tests {
             "fn main() { let answer = 42; println!(\"hello\"); }\n",
             "rust",
             &theme,
+            MAX_HIGHLIGHT_LINES,
         )
         .expect("expected highlighted spans");
         let mut colors: Vec<String> = lines
@@ -1151,6 +1167,7 @@ mod tests {
                 "fn main() { let answer = 42; println!(\"hello\"); }\n",
                 "rust",
                 &theme,
+                MAX_HIGHLIGHT_LINES,
             )
             .expect("expected highlighted spans");
             let mut has_non_default_fg = false;
@@ -1199,11 +1216,11 @@ mod tests {
     }
 
     #[test]
-    fn highlight_code_to_styled_spans_returns_some_for_known() {
-        let result = highlight_code_to_styled_spans("let x = 1;", "rust");
-        assert!(result.is_some());
-        let spans = result.unwrap_or_default();
-        assert!(!spans.is_empty());
+    fn highlight_code_prefix_preserves_multiline_styles() {
+        let code = "/* comment\r\nstill a comment */\r\nlet x = 1;";
+        let full = highlight_code_to_styled_spans(code, "rust").expect("Rust highlighting");
+        let preview = highlight_code_prefix(code, "rust", /*max_lines*/ 2).expect("Rust preview");
+        assert_eq!(preview, full[..2]);
     }
 
     #[test]
@@ -1244,6 +1261,7 @@ mod tests {
         let many_lines = "let x = 1;\n".repeat(MAX_HIGHLIGHT_LINES + 1);
         let result = highlight_code_to_styled_spans(&many_lines, "rust");
         assert!(result.is_none(), "too many lines should fall back to None");
+        assert!(highlight_code_prefix(&many_lines, "rust", /*max_lines*/ 3).is_none());
     }
 
     #[test]

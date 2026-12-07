@@ -1,5 +1,5 @@
-//! Local daemon maintenance only records an update action after explicit confirmation.
-//! The CLI executes it in the foreground after the TUI restores the terminal.
+//! Local daemon maintenance confirms restarts and updates before acting.
+//! Restarts use normal TUI reconnection; updates run after restoring the terminal.
 
 use super::*;
 use crate::bottom_pane::SelectionItem;
@@ -26,16 +26,39 @@ impl Renderable for DaemonMenuHeader {
 }
 
 impl App {
-    pub(super) fn open_daemon_menu(&mut self) {
+    pub(super) async fn verify_managed_daemon(&mut self) {
+        // A discovered socket alone does not prove it belongs to a managed daemon.
+        // Probe only when the user opens a view that offers restart, never during startup.
+        if !self.reconnect.offline
+            && let Some(connection) = &mut self.chat_widget.remote_connection
+            && connection.is_local_daemon
+            && !connection.is_managed_daemon
+        {
+            connection.is_managed_daemon =
+                codex_app_server_daemon::run(codex_app_server_daemon::LifecycleCommand::Version)
+                    .await
+                    .is_ok_and(|output| output.backend.is_some());
+        }
+    }
+
+    pub(super) fn open_daemon_menu(&mut self, policy_error: Option<&str>) {
         let status = self
             .chat_widget
             .remote_connection
             .as_ref()
             .filter(|_| matches!(self.app_server_target, AppServerTarget::LocalDaemon { .. }))
-            .map(|connection| format!("Running daemon: {}", connection.version))
+            .map(|connection| {
+                format!(
+                    "Running daemon: {}",
+                    connection.version.as_deref().unwrap_or("unknown")
+                )
+            })
             .unwrap_or_else(|| "Not connected to the local background server.".to_string());
         let mut header = vec![Line::from("Daemon".bold()), Line::from(status.dim())];
-        let unavailable = if matches!(self.app_server_target, AppServerTarget::Remote { .. }) {
+        let unavailable = if matches!(
+            self.app_server_target,
+            AppServerTarget::Remote { .. } | AppServerTarget::Cloud
+        ) {
             Some(
                 "Manage this server on its host. Local daemon updates are unavailable for remote connections.",
             )
@@ -44,6 +67,10 @@ impl App {
         } else {
             None
         };
+        let updates_allowed = policy_error.is_none();
+        if let Some(error) = policy_error {
+            header.push(Line::from(error.to_owned().dim()));
+        }
         if let Some(guidance) = unavailable {
             header.push(Line::from(guidance.dim()));
         }
@@ -56,7 +83,7 @@ impl App {
             .package_layout
             .is_some()
         });
-        let items = [
+        let mut items: Vec<SelectionItem> = [
             (
                 DaemonUpdateSource::PublicStable,
                 "Install latest public stable",
@@ -64,13 +91,14 @@ impl App {
             (DaemonUpdateSource::ThisCli, "Use this CLI build"),
         ]
         .into_iter()
+        .filter(|_| updates_allowed)
         .map(|(source, name)| SelectionItem {
             name: name.to_string(),
             is_disabled: unavailable.is_some(),
             disabled_reason: (unavailable.is_none()
                 && source == DaemonUpdateSource::ThisCli
                 && !has_package)
-                .then(|| "This CLI has no local package to copy.".to_string()),
+                .then(|| "This CLI has no local package to copy".to_string()),
             actions: vec![Box::new(move |tx| {
                 tx.send(AppEvent::ConfirmDaemonUpdate(source));
             })],
@@ -78,6 +106,28 @@ impl App {
             ..Default::default()
         })
         .collect();
+        items.push(SelectionItem {
+            name: "Restart background server".to_string(),
+            is_disabled: !self
+                .chat_widget
+                .remote_connection
+                .as_ref()
+                .is_some_and(|connection| connection.is_managed_daemon)
+                || self.reconnect.offline
+                || self.daemon_restart.is_some(),
+            disabled_reason: self
+                .chat_widget
+                .remote_connection
+                .as_ref()
+                .filter(|connection| connection.is_local_daemon && !connection.is_managed_daemon)
+                .map(|_| {
+                    "Codex hasn't verified it manages this server. Restart it where it was started."
+                        .to_string()
+                }),
+            actions: vec![Box::new(|tx| tx.send(AppEvent::ConfirmDaemonRestart))],
+            dismiss_on_select: true,
+            ..Default::default()
+        });
         self.chat_widget.show_selection_view(SelectionViewParams {
             header: Box::new(DaemonMenuHeader(header)),
             items,
@@ -85,11 +135,48 @@ impl App {
         });
     }
 
+    pub(super) fn confirm_daemon_restart(&mut self) {
+        if !self
+            .chat_widget
+            .remote_connection
+            .as_ref()
+            .is_some_and(|connection| connection.is_managed_daemon)
+            || self.daemon_restart.is_some()
+        {
+            return;
+        }
+        self.chat_widget.show_selection_view(SelectionViewParams {
+            header: Box::new(DaemonMenuHeader(vec![
+                Line::from("Restart background server?".bold()),
+                Line::from("Active or queued work in other chats may be interrupted."),
+                Line::from("Codex will reconnect automatically."),
+            ])),
+            items: vec![
+                SelectionItem {
+                    name: "Cancel".to_string(),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+                SelectionItem {
+                    name: "Restart".to_string(),
+                    actions: vec![Box::new(|tx| tx.send(AppEvent::RunDaemonRestart))],
+                    require_explicit_confirmation: true,
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+            ],
+            ..SelectionViewParams::confirmation()
+        });
+    }
+
     pub(super) fn confirm_daemon_update(&mut self, source: DaemonUpdateSource) {
         let Some(executable) = &self.daemon_cli_executable else {
             return;
         };
-        if matches!(self.app_server_target, AppServerTarget::Remote { .. }) {
+        if matches!(
+            self.app_server_target,
+            AppServerTarget::Remote { .. } | AppServerTarget::Cloud
+        ) {
             return;
         }
         let mut explanation = match source {
@@ -122,7 +209,7 @@ impl App {
                     ..Default::default()
                 },
             ],
-            ..SelectionViewParams::picker()
+            ..SelectionViewParams::confirmation()
         });
     }
 }

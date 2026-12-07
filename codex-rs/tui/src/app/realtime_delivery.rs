@@ -17,13 +17,13 @@ fn normalized_replay_text(text: &str) -> String {
 }
 
 fn record_voice_item(
-    item: &ThreadItem,
+    item: &ThreadItemPayload,
     turn_id: &str,
     delegated: &mut HashSet<String>,
     items: &mut HashMap<(String, String, &'static str), String>,
 ) {
     match item {
-        ThreadItem::UserMessage { id, content, .. } => {
+        ThreadItemPayload::UserMessage { id, content, .. } => {
             if let Some(input) = crate::chatwidget::realtime_delegation_input(content) {
                 delegated.insert(turn_id.to_string());
                 let display = crate::chatwidget::realtime_delegation_display_text(input);
@@ -33,7 +33,7 @@ fn record_voice_item(
                 );
             }
         }
-        ThreadItem::AgentMessage {
+        ThreadItemPayload::AgentMessage {
             id,
             text,
             phase: Some(MessagePhase::FinalAnswer) | None,
@@ -55,7 +55,7 @@ pub(super) fn replayed_voice_texts_from_turns(turns: &[Turn]) -> ReplayedVoiceTe
     let mut delegated = HashSet::new();
     let mut items = HashMap::new();
     for turn in turns {
-        for item in &turn.items {
+        for item in turn.item_payloads() {
             record_voice_item(item, &turn.id, &mut delegated, &mut items);
         }
     }
@@ -82,7 +82,7 @@ pub(super) fn replayed_voice_texts(snapshot: &ThreadEventSnapshot) -> ReplayedVo
         .collect::<HashSet<_>>();
     let mut items = HashMap::new();
     for turn in &snapshot.turns {
-        for item in &turn.items {
+        for item in turn.item_payloads() {
             record_voice_item(item, &turn.id, &mut delegated, &mut items);
         }
     }
@@ -92,20 +92,20 @@ pub(super) fn replayed_voice_texts(snapshot: &ThreadEventSnapshot) -> ReplayedVo
         };
         match notification.as_ref() {
             ServerNotification::ItemStarted(n) => {
-                if let ThreadItem::UserMessage { content, .. } = &n.item
+                if let ThreadItemPayload::UserMessage { content, .. } = &n.item.payload
                     && crate::chatwidget::realtime_delegation_input(content).is_some()
                 {
                     delegated.insert(n.turn_id.clone());
                 }
             }
             ServerNotification::ItemCompleted(n) => {
-                record_voice_item(&n.item, &n.turn_id, &mut delegated, &mut items);
+                record_voice_item(&n.item.payload, &n.turn_id, &mut delegated, &mut items);
             }
             ServerNotification::TurnCompleted(n) if n.turn.status == TurnStatus::Completed => {
-                if let Some(item) = n.turn.items.iter().rev().find(|item| {
+                if let Some(item) = n.turn.item_payloads().rev().find(|item| {
                     matches!(
                         item,
-                        ThreadItem::AgentMessage {
+                        ThreadItemPayload::AgentMessage {
                             phase: Some(MessagePhase::FinalAnswer) | None,
                             ..
                         }
@@ -122,23 +122,30 @@ pub(super) fn replayed_voice_texts(snapshot: &ThreadEventSnapshot) -> ReplayedVo
 
 impl App {
     pub(super) fn note_realtime_replay_thread(&mut self, thread_id: ThreadId) {
-        if self.realtime_replay_order.contains(&thread_id) {
+        if self.threads.realtime_replay_order.contains(&thread_id) {
             return;
         }
-        if self.realtime_replay_order.len() >= MAX_INACTIVE_REALTIME_REPLAY_THREADS
-            && let Some(oldest) = self.realtime_replay_order.pop_front()
+        if self.threads.realtime_replay_order.len() >= MAX_INACTIVE_REALTIME_REPLAY_THREADS
+            && let Some(oldest) = self.threads.realtime_replay_order.pop_front()
         {
-            self.pending_realtime_transcript_replay.remove(&oldest);
-            self.pending_realtime_speech_replay.remove(&oldest);
+            self.threads
+                .pending_realtime_transcript_replay
+                .remove(&oldest);
+            self.threads.pending_realtime_speech_replay.remove(&oldest);
         }
-        self.realtime_replay_order.push_back(thread_id);
+        self.threads.realtime_replay_order.push_back(thread_id);
     }
 
     pub(super) fn forget_realtime_replay_thread(&mut self, thread_id: ThreadId) {
-        self.realtime_replay_order
+        self.threads
+            .realtime_replay_order
             .retain(|saved| *saved != thread_id);
-        self.pending_realtime_transcript_replay.remove(&thread_id);
-        self.pending_realtime_speech_replay.remove(&thread_id);
+        self.threads
+            .pending_realtime_transcript_replay
+            .remove(&thread_id);
+        self.threads
+            .pending_realtime_speech_replay
+            .remove(&thread_id);
     }
 
     pub(super) fn retain_inactive_realtime_transcript(
@@ -147,7 +154,10 @@ impl App {
         notification: &ServerNotification,
     ) {
         if let ServerNotification::TurnStarted(started) = notification
-            && let Some(records) = self.pending_realtime_transcript_replay.get_mut(&thread_id)
+            && let Some(records) = self
+                .threads
+                .pending_realtime_transcript_replay
+                .get_mut(&thread_id)
         {
             for record in records {
                 if record.complete && record.before_turn_id.is_none() {
@@ -169,6 +179,7 @@ impl App {
         }
         self.note_realtime_replay_thread(thread_id);
         let records = self
+            .threads
             .pending_realtime_transcript_replay
             .entry(thread_id)
             .or_default();
@@ -253,7 +264,8 @@ impl App {
                 self.note_realtime_replay_thread(thread_id);
                 // Even a session without captions can receive a final queued caption
                 // after this widget has been replaced.
-                self.pending_realtime_transcript_replay
+                self.threads
+                    .pending_realtime_transcript_replay
                     .entry(thread_id)
                     .or_default();
             }
@@ -261,6 +273,7 @@ impl App {
             if !cells.is_empty() {
                 self.note_realtime_replay_thread(thread_id);
                 let pending = self
+                    .threads
                     .pending_realtime_transcript_replay
                     .entry(thread_id)
                     .or_default();
@@ -277,6 +290,7 @@ impl App {
         {
             self.note_realtime_replay_thread(thread_id);
             let pending = self
+                .threads
                 .pending_realtime_speech_replay
                 .entry(thread_id)
                 .or_default();
@@ -294,10 +308,33 @@ impl App {
         let Some(thread_id) = self.chat_widget.thread_id() else {
             return HashMap::new();
         };
-        self.realtime_replay_order
+        if let Some(owner) = self.background_voice.as_ref()
+            && owner.thread_id() == Some(thread_id)
+        {
+            for text in self
+                .thread_views
+                .current_mut()
+                .chat_widget
+                .prepare_background_voice_replay(owner)
+            {
+                let key = ("assistant".to_string(), normalized_replay_text(text));
+                if let Some(count) = replayed_voice_texts.get_mut(&key) {
+                    *count = count.saturating_sub(/*rhs*/ 1);
+                }
+            }
+            self.threads
+                .pending_realtime_transcript_replay
+                .insert(thread_id, owner.realtime_transcript_cells_for_replay());
+        }
+        self.threads
+            .realtime_replay_order
             .retain(|saved| *saved != thread_id);
         let mut retained_assistant_captions = HashMap::<String, usize>::new();
-        if let Some(mut cells) = self.pending_realtime_transcript_replay.remove(&thread_id) {
+        if let Some(mut cells) = self
+            .threads
+            .pending_realtime_transcript_replay
+            .remove(&thread_id)
+        {
             cells.retain(|record| {
                 if !record.complete {
                     return true;
@@ -333,11 +370,15 @@ impl App {
             return;
         };
         self.chat_widget.finish_realtime_transcript_replay();
-        let Some(pending) = self.pending_realtime_speech_replay.remove(&thread_id) else {
+        let Some(pending) = self
+            .threads
+            .pending_realtime_speech_replay
+            .remove(&thread_id)
+        else {
             return;
         };
         for (turn_id, item) in pending {
-            let ThreadItem::AgentMessage { id, text, .. } = &item else {
+            let ThreadItemPayload::AgentMessage { id, text, .. } = &item else {
                 continue;
             };
             // A matching ID with empty text did not render the saved answer.
@@ -374,7 +415,8 @@ pub(super) fn completed_agent_items(
         };
         match notification.as_ref() {
             ServerNotification::ItemCompleted(completed_item) => {
-                if let ThreadItem::AgentMessage { id, text, .. } = &completed_item.item
+                if let ThreadItemPayload::AgentMessage { id, text, .. } =
+                    &completed_item.item.payload
                     && !text.trim().is_empty()
                 {
                     completed.insert((completed_item.turn_id.clone(), id.clone()), text.clone());
@@ -383,8 +425,8 @@ pub(super) fn completed_agent_items(
             ServerNotification::TurnCompleted(completed_turn)
                 if completed_turn.turn.status == TurnStatus::Completed =>
             {
-                for item in &completed_turn.turn.items {
-                    if let ThreadItem::AgentMessage { id, text, .. } = item
+                for item in completed_turn.turn.item_payloads() {
+                    if let ThreadItemPayload::AgentMessage { id, text, .. } = item
                         && !text.trim().is_empty()
                     {
                         completed
@@ -403,8 +445,8 @@ pub(super) fn completed_agent_items_from_turns(
 ) -> HashMap<(String, String), String> {
     let mut completed = HashMap::new();
     for turn in turns {
-        for item in &turn.items {
-            if let ThreadItem::AgentMessage { id, text, .. } = item
+        for item in turn.item_payloads() {
+            if let ThreadItemPayload::AgentMessage { id, text, .. } = item
                 && !text.trim().is_empty()
             {
                 completed.insert((turn.id.clone(), id.clone()), text.clone());

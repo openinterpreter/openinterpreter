@@ -8,6 +8,10 @@ use std::path::PathBuf;
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct SharedCliOptions {
+    /// Captured at the command boundary before dedicated flags expand into overrides.
+    #[arg(skip)]
+    pub override_usage: crate::OverrideUsage,
+
     /// Optional image(s) to attach to the initial prompt.
     #[arg(
         long = "image",
@@ -22,14 +26,6 @@ pub struct SharedCliOptions {
     #[arg(long, short = 'm')]
     pub model: Option<String>,
 
-    /// Use the selected provider's OpenAI-compatible Chat Completions API instead of Responses.
-    #[arg(
-        long = "chat-completions",
-        default_value_t = false,
-        long_help = chat_completions_help()
-    )]
-    pub chat_completions: bool,
-
     /// Use open-source provider.
     #[arg(long = "oss", default_value_t = false)]
     pub oss: bool,
@@ -39,7 +35,7 @@ pub struct SharedCliOptions {
     #[arg(long = "local-provider")]
     pub oss_provider: Option<String>,
 
-    /// Layer a named profile config on top of the base user config.
+    /// Layer $CODEX_HOME/<name>.config.toml on top of the base user config.
     #[arg(long = "profile", short = 'p')]
     pub config_profile_v2: Option<ProfileV2Name>,
 
@@ -84,13 +80,6 @@ pub struct SharedCliOptions {
     pub add_dir: Vec<PathBuf>,
 }
 
-fn chat_completions_help() -> String {
-    let command = codex_product_info::Product::current().command_name();
-    format!(
-        "Use the selected provider's OpenAI-compatible Chat Completions API instead of the Responses API.\n\nExamples:\n  {command} --chat-completions\n  {command} exec --chat-completions \"summarize this repository\""
-    )
-}
-
 impl SharedCliOptions {
     pub fn take_auto_review_config_overrides(&mut self, overrides: &mut CliConfigOverrides) {
         if self.auto_review {
@@ -108,13 +97,14 @@ impl SharedCliOptions {
     }
 
     pub fn inherit_exec_root_options(&mut self, root: &Self) {
+        self.override_usage.clone_from(&root.override_usage);
         let self_selected_sandbox_mode = self.sandbox_mode.is_some()
             || self.auto_review
             || self.dangerously_bypass_approvals_and_sandbox;
         let Self {
+            override_usage: _,
             images,
             model,
-            chat_completions,
             oss,
             oss_provider,
             config_profile_v2,
@@ -127,9 +117,9 @@ impl SharedCliOptions {
             add_dir,
         } = self;
         let Self {
+            override_usage: _,
             images: root_images,
             model: root_model,
-            chat_completions: root_chat_completions,
             oss: root_oss,
             oss_provider: root_oss_provider,
             config_profile_v2: root_config_profile_v2,
@@ -144,9 +134,6 @@ impl SharedCliOptions {
 
         if model.is_none() {
             model.clone_from(root_model);
-        }
-        if *root_chat_completions {
-            *chat_completions = true;
         }
         if *root_oss {
             *oss = true;
@@ -187,9 +174,9 @@ impl SharedCliOptions {
             || subcommand.auto_review
             || subcommand.dangerously_bypass_approvals_and_sandbox;
         let Self {
+            override_usage: _,
             images,
             model,
-            chat_completions,
             oss,
             oss_provider,
             config_profile_v2,
@@ -204,9 +191,6 @@ impl SharedCliOptions {
 
         if let Some(model) = model {
             self.model = Some(model);
-        }
-        if chat_completions {
-            self.chat_completions = true;
         }
         if oss {
             self.oss = true;

@@ -1,0 +1,30 @@
+---
+source: core/tests/suite/scenarios_injected_agent_mail.rs
+expression: "context_snapshot::format_context_snapshot(\"Injected agent messages enter idle history, interrupt active sampling, and remain for the next task once the final answer closes delivery.\",\n&entries, &ContextSnapshotOptions::default().rewrite_known_segments(),)"
+---
+Scenario: Injected agent messages enter idle history, interrupt active sampling, and remain for the next task once the final answer closes delivery.
+
+## Window 1
+-- request 1 (request) --
+00:message/developer:
+    <MODEL_INSTRUCTIONS>
+01:message/developer:
+    <PERMISSIONS_INSTRUCTIONS>
+02:message/developer:
+    <MULTI_AGENT_MODE>
+03:message/user:
+    <ENVIRONMENT_CONTEXT>
+04:agent_message
+05:message/user:
+    Plan the next action.
+-- request 2 (request) --
+06:reasoning:summary=Preparing the plan:encrypted=true
+07:agent_message
+-- request 3 (request) --
+08:message/assistant:
+    The worker update is included.
+09:reasoning:summary=Finishing:encrypted=true
+10:agent_message
+11:agent_message
+12:message/user:
+    Continue with the remaining worker updates.

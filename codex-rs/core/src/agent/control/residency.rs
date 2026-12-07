@@ -1,10 +1,19 @@
+//! Accounts for resident MAv2 children and unloads exact idle runtimes while preserving their state.
+//! A live limit belongs to this tree. Changes and reservations share the same lock.
+
 use super::LocalAgentControl;
+use super::LocalAgentRuntime;
+use super::runtime::AgentTreeMembership;
 use crate::agent::AgentStatus;
+use crate::agent::host::AgentRuntimeServices;
+use crate::agent::registry::EvictedEnvironments;
 use crate::codex_thread::CodexThread;
 use crate::config::Config;
 use crate::thread_manager::ThreadManagerState;
 use codex_protocol::ThreadId;
+use codex_protocol::error::AgentErrorContext;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::CodexErrKind;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::MultiAgentVersion;
@@ -12,7 +21,107 @@ use codex_protocol::protocol::SessionSource;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use tracing::warn;
+
+/// The result of trying to unload one exact MAv2 child runtime.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreadEvictionOutcome {
+    /// Work or another teardown owns the runtime; retry later.
+    Busy,
+    /// This operation stopped and removed the runtime.
+    Evicted,
+    /// The runtime was removed or replaced; leave its replacement alone.
+    NotCurrent,
+}
+
+impl ThreadManagerState {
+    pub(crate) async fn try_evict_v2_thread(
+        self: &Arc<Self>,
+        thread: Arc<CodexThread>,
+        membership: &AgentTreeMembership,
+    ) -> CodexResult<ThreadEvictionOutcome> {
+        let Ok(residency_guard) = Arc::clone(&thread.residency_gate).try_write_owned() else {
+            return Ok(ThreadEvictionOutcome::Busy);
+        };
+        let thread_id = thread.session.thread_id;
+        if !self
+            .get_thread(thread_id)
+            .await
+            .is_ok_and(|registered| Arc::ptr_eq(&registered, &thread))
+        {
+            return Ok(ThreadEvictionOutcome::NotCurrent);
+        }
+        if !is_resident_candidate(&thread) || !is_unloadable(&thread).await {
+            return Ok(ThreadEvictionOutcome::Busy);
+        }
+        let manager = Arc::clone(self);
+        let teardown = membership
+            .clone()
+            .into_teardown_guard("resident_eviction", Some(thread_id));
+        // Once shutdown is submitted, cancellation cannot release delivery or capacity early.
+        tokio::spawn(async move {
+            let _residency_guard = residency_guard;
+            thread.ensure_rollout_materialized().await;
+            if let Err(err) = thread.shutdown_and_wait().await {
+                teardown.record_shutdown_failure("stop_resident", CodexErrKind::from(&err).into());
+                teardown.complete();
+                return Err(err);
+            }
+            // Dispatch has stopped. Put previously received mail ahead of results
+            // published directly to the mailbox while eviction owned the residency guard.
+            let mail = thread
+                .session
+                .input_queue
+                .drain_mailbox()
+                .await
+                .into_iter()
+                .map(|mail| mail.communication)
+                .collect();
+            let runtime = &thread.session.services.local_agent_runtime;
+            let _ = runtime.mailboxes.enqueue(thread_id, /*id*/ None, mail);
+            // Reuse the same effective configuration snapshot as a fork. This includes live
+            // permissions and network restrictions that a profile name cannot reconstruct.
+            let (config, snapshot, ..) = thread.session.fork_config().await;
+            // Preserve configured bindings across eviction without retaining turn-only attachments.
+            // Raw bindings keep the original pending owner configuration alive.
+            let environments = EvictedEnvironments {
+                history_mode: snapshot.history_mode,
+                config: Arc::new(config),
+                has_independent_service_tier: matches!(
+                    &thread.session.agent_runtime,
+                    AgentRuntimeServices::Host(services) if services.service_tier.is_none()
+                ),
+                selections: thread.environment_selections().await,
+                bindings: thread
+                    .session
+                    .services
+                    .turn_environments
+                    .configured_snapshot_now(),
+            };
+            let mut threads = manager.threads.write().await;
+            if threads
+                .get(&thread_id)
+                .is_some_and(|registered| !Arc::ptr_eq(registered, &thread))
+            {
+                teardown.complete();
+                return Ok(ThreadEvictionOutcome::NotCurrent);
+            }
+            runtime
+                .registry
+                .save_evicted_environments(thread_id, environments);
+            let removed = threads.remove(&thread_id).is_some();
+            runtime.residency.remove(thread_id);
+            teardown.complete();
+            Ok(if removed {
+                ThreadEvictionOutcome::Evicted
+            } else {
+                ThreadEvictionOutcome::NotCurrent
+            })
+        })
+        .await?
+    }
+}
 
 #[derive(Default)]
 pub(super) struct V2Residency {
@@ -22,25 +131,47 @@ pub(super) struct V2Residency {
 #[derive(Default)]
 struct V2ResidencyState {
     residents: VecDeque<ThreadId>,
-    pending_slots: usize,
+    // One entry per reservation. Concurrent reloads may target the same worker.
+    pending: Vec<ThreadId>,
+    limit_override: Option<usize>,
 }
 
-pub(super) struct V2ResidencySlot {
+impl V2ResidencyState {
+    fn occupied_slots(&self) -> usize {
+        self.residents.len() + self.pending.len()
+    }
+
+    fn check_limit(&self, limit: usize) -> Result<(), String> {
+        let occupied = self.occupied_slots();
+        if limit < occupied {
+            return Err(format!(
+                "The limit must be at least {occupied} to cover loaded and pending subagents, including idle workers."
+            ));
+        }
+        Ok(())
+    }
+}
+
+pub(in crate::agent) struct V2ResidencySlot {
     residency: Arc<V2Residency>,
-    active: bool,
+    thread_id: ThreadId,
+    committed: bool,
 }
 
 impl V2ResidencySlot {
-    pub(super) fn commit(mut self, thread_id: ThreadId) {
-        self.residency.commit_slot(thread_id);
-        self.active = false;
+    pub(super) fn commit(mut self) {
+        self.committed = true;
     }
 }
 
 impl Drop for V2ResidencySlot {
     fn drop(&mut self) {
-        if self.active {
-            self.residency.release_pending_slot();
+        let mut state = self.residency.state();
+        if let Some(index) = state.pending.iter().position(|id| *id == self.thread_id) {
+            state.pending.swap_remove(index);
+        }
+        if self.committed {
+            touch_resident(&mut state.residents, self.thread_id);
         }
     }
 }
@@ -50,169 +181,187 @@ impl LocalAgentControl {
         &self,
         state: &Arc<ThreadManagerState>,
         config: &Config,
-        protected_thread_id: Option<ThreadId>,
+        membership: &AgentTreeMembership,
+        thread_id: ThreadId,
     ) -> CodexResult<V2ResidencySlot> {
         let capacity = config
             .effective_agent_max_threads(MultiAgentVersion::V2)
             .unwrap_or(usize::MAX);
-        Arc::clone(&self.v2_residency)
-            .reserve_slot(state, capacity, protected_thread_id)
+        Arc::clone(&self.runtime.residency)
+            .reserve_slot(state, capacity, membership, thread_id)
             .await
     }
+}
 
-    pub(super) async fn touch_loaded_v2_residency(
+impl LocalAgentRuntime {
+    pub(crate) fn forget_v2_residency(&self, thread_id: ThreadId) {
+        self.residency.remove(thread_id);
+    }
+
+    pub(crate) fn supports_subagent_limit_update(&self) -> bool {
+        // Only a local controller initializes the execution limit at startup.
+        self.agent_execution_limiter.configured_limit().is_some()
+    }
+
+    pub(crate) fn subagent_limit_override(&self) -> Option<usize> {
+        self.residency.state().limit_override
+    }
+
+    pub(crate) fn subagent_limit(
         &self,
-        state: &Arc<ThreadManagerState>,
-        thread_id: ThreadId,
-    ) {
-        if let Ok(thread) = state.get_thread(thread_id).await
-            && is_resident_candidate(thread.as_ref())
-        {
-            self.v2_residency.touch(thread_id);
+        config: &Config,
+        version: MultiAgentVersion,
+    ) -> Option<usize> {
+        match version {
+            MultiAgentVersion::Disabled | MultiAgentVersion::V1 => {
+                config.effective_agent_max_threads(version)
+            }
+            MultiAgentVersion::V2 | MultiAgentVersion::V3 => self
+                .subagent_limit_override()
+                .or_else(|| config.effective_agent_max_threads(version)),
         }
     }
 
-    pub(super) fn forget_v2_residency(&self, thread_id: ThreadId) {
-        self.v2_residency.remove(thread_id);
+    pub(crate) fn check_subagent_limit(&self, limit: usize) -> Result<(), String> {
+        self.residency.state().check_limit(limit)
+    }
+
+    pub(crate) fn set_subagent_limit(&self, limit: usize) -> Result<(), String> {
+        let mut state = self.residency.state();
+        state.check_limit(limit)?;
+        state.limit_override = Some(limit);
+        Ok(())
+    }
+
+    /// Pins and touches the registered runtime without waiting for unrelated eviction.
+    pub(super) fn touch_v2_recipient(&self, thread: &CodexThread) {
+        if is_resident_candidate(thread) {
+            self.residency.touch(thread.session.thread_id);
+        }
+    }
+
+    pub(crate) async fn pin_v2_residency(
+        &self,
+        thread: &CodexThread,
+    ) -> CodexResult<Option<tokio::sync::OwnedRwLockReadGuard<()>>> {
+        if !is_resident_candidate(thread) {
+            return Ok(None);
+        }
+        let guard = Arc::clone(&thread.residency_gate).read_owned().await;
+        let thread_id = thread.session.thread_id;
+        let manager = self.upgrade()?;
+        let threads = manager.threads.read().await;
+        if !threads
+            .get(&thread_id)
+            .is_some_and(|current| std::ptr::eq(thread, current.as_ref()))
+        {
+            return Err(CodexErr::ThreadNotFound(thread_id));
+        }
+        self.touch_v2_recipient(thread);
+        Ok(Some(guard))
     }
 }
 
 impl V2Residency {
+    fn state(&self) -> MutexGuard<'_, V2ResidencyState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     async fn reserve_slot(
         self: Arc<Self>,
         manager: &Arc<ThreadManagerState>,
-        capacity: usize,
-        protected_thread_id: Option<ThreadId>,
+        configured_capacity: usize,
+        membership: &AgentTreeMembership,
+        thread_id: ThreadId,
     ) -> CodexResult<V2ResidencySlot> {
+        let mut can_evict = true;
         loop {
-            if self.try_reserve_pending_slot(capacity) {
-                return Ok(V2ResidencySlot {
-                    residency: self,
-                    active: true,
-                });
-            }
-            if !self
-                .try_unload_one_resident(manager, protected_thread_id)
-                .await
             {
-                return Err(CodexErr::new(CodexErrorDetails::AgentLimitReached {
-                    max_threads: capacity,
-                }));
+                let mut state = self.state();
+                let max_threads = state.limit_override.unwrap_or(configured_capacity);
+                if state.occupied_slots() < max_threads {
+                    state.pending.push(thread_id);
+                    return Ok(V2ResidencySlot {
+                        residency: Arc::clone(&self),
+                        thread_id,
+                        committed: false,
+                    });
+                }
+                if !can_evict {
+                    return Err(CodexErr::new(CodexErrorDetails::AgentLimitReached {
+                        max_threads,
+                    })
+                    .with_agent_context(AgentErrorContext::ResidencyCapacity));
+                }
             }
+            // Recheck even if no worker could be unloaded. The limit or
+            // occupancy may have changed while we waited.
+            can_evict = self
+                .try_unload_one_resident(manager, membership, thread_id)
+                .await;
         }
-    }
-
-    fn try_reserve_pending_slot(&self, capacity: usize) -> bool {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.residents.len().saturating_add(state.pending_slots) >= capacity {
-            return false;
-        }
-        state.pending_slots += 1;
-        true
     }
 
     async fn try_unload_one_resident(
-        &self,
+        self: &Arc<Self>,
         manager: &Arc<ThreadManagerState>,
-        protected_thread_id: Option<ThreadId>,
+        membership: &AgentTreeMembership,
+        thread_id: ThreadId,
     ) -> bool {
-        let candidates_to_scan = self.resident_count();
-        for _ in 0..candidates_to_scan {
-            let Some(candidate_thread_id) = self.pop_lru_candidate(protected_thread_id) else {
-                return false;
+        // Keep shutting-down workers counted until removal. Each runtime's write guard
+        // excludes delivery and competing evictions without blocking unrelated workers.
+        let candidates = self.state().residents.clone();
+        for candidate_thread_id in candidates {
+            if candidate_thread_id == thread_id {
+                continue;
+            }
+            let candidate_thread = {
+                let threads = manager.threads.read().await;
+                match threads.get(&candidate_thread_id) {
+                    Some(thread) if is_resident_candidate(thread) => Arc::clone(thread),
+                    Some(_) | None => {
+                        // A reload cannot publish between the lookup and stale-entry removal.
+                        self.remove(candidate_thread_id);
+                        return true;
+                    }
+                }
             };
-            let Some(candidate_thread) = manager
-                .get_thread(candidate_thread_id)
+            // Capacity eviction keeps its existing policy of retaining unstarted workers.
+            if matches!(
+                candidate_thread.agent_status().await,
+                AgentStatus::PendingInit
+            ) {
+                continue;
+            }
+            match manager
+                .try_evict_v2_thread(candidate_thread, membership)
                 .await
-                .ok()
-                .filter(|thread| is_resident_candidate(thread))
-            else {
-                continue;
-            };
-            if !is_unloadable(candidate_thread.as_ref()).await {
-                self.touch(candidate_thread_id);
-                continue;
+            {
+                Ok(ThreadEvictionOutcome::Evicted | ThreadEvictionOutcome::NotCurrent) => {
+                    return true;
+                }
+                Ok(ThreadEvictionOutcome::Busy) => {}
+                Err(err) => warn!("v2 resident eviction failed: {err}"),
             }
-            candidate_thread.ensure_rollout_materialized().await;
-            if let Err(err) = candidate_thread.shutdown_and_wait().await {
-                warn!(
-                    "failed to shut down v2 resident thread before unloading {candidate_thread_id}: {err}"
-                );
-                self.touch(candidate_thread_id);
-                continue;
-            }
-            let environments = candidate_thread.environment_selections().await;
-            candidate_thread
-                .session
-                .services
-                .agent_control
-                .state
-                .save_evicted_environments(candidate_thread_id, environments);
-            let _ = manager.remove_thread(&candidate_thread_id).await;
-            return true;
         }
         false
     }
 
-    fn resident_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .residents
-            .len()
-    }
-
-    fn pop_lru_candidate(&self, protected_thread_id: Option<ThreadId>) -> Option<ThreadId> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let candidates_to_scan = state.residents.len();
-        for _ in 0..candidates_to_scan {
-            let candidate_thread_id = state.residents.pop_front()?;
-            if Some(candidate_thread_id) == protected_thread_id {
-                state.residents.push_back(candidate_thread_id);
-                continue;
-            }
-            return Some(candidate_thread_id);
-        }
-        None
-    }
-
     fn touch(&self, thread_id: ThreadId) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        touch_resident(&mut state.residents, thread_id);
+        let mut state = self.state();
+        // A delivery can pin a published worker before its spawn or reload
+        // finishes. Its reservation already counts it and protects it from eviction.
+        if !state.pending.contains(&thread_id) {
+            touch_resident(&mut state.residents, thread_id);
+        }
     }
 
     fn remove(&self, thread_id: ThreadId) {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state()
             .residents
             .retain(|resident_thread_id| *resident_thread_id != thread_id);
-    }
-
-    fn commit_slot(&self, thread_id: ThreadId) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending_slots = state.pending_slots.saturating_sub(1);
-        touch_resident(&mut state.residents, thread_id);
-    }
-
-    fn release_pending_slot(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending_slots = state.pending_slots.saturating_sub(1);
     }
 }
 
@@ -222,7 +371,9 @@ fn touch_resident(residents: &mut VecDeque<ThreadId>, thread_id: ThreadId) {
 }
 
 fn is_resident_candidate(thread: &CodexThread) -> bool {
-    thread.multi_agent_version() == Some(MultiAgentVersion::V2)
+    thread
+        .multi_agent_version()
+        .is_some_and(MultiAgentVersion::uses_v2_runtime)
         && is_v2_resident_session_source(&thread.session_source)
 }
 
@@ -233,9 +384,17 @@ pub(super) fn is_v2_resident_session_source(session_source: &SessionSource) -> b
 async fn is_unloadable(thread: &CodexThread) -> bool {
     matches!(
         thread.agent_status().await,
-        AgentStatus::Completed(_) | AgentStatus::Errored(_) | AgentStatus::Interrupted
-    ) && thread.session.active_turn.lock().await.is_none()
-        && !thread.session.input_queue.has_pending_mailbox_items().await
+        AgentStatus::PendingInit
+            | AgentStatus::Completed(_)
+            | AgentStatus::Errored(_)
+            | AgentStatus::Interrupted
+    ) && !thread.has_active_turn().await
+        && !thread.session.has_outstanding_durable_sleep()
+        && !thread
+            .session
+            .input_queue
+            .has_trigger_turn_mailbox_items()
+            .await
 }
 
 #[cfg(test)]

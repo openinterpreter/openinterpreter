@@ -31,22 +31,18 @@ impl ChatWidget {
             .allows(WindowsSandboxSetupMode::Unelevated);
         let setup_choice_is_required =
             !allow_unelevated || self.elevated_windows_sandbox_setup_required();
-        let product = codex_product_info::Product::current();
-        let product_name = product.short_display_name();
-        let docs_url = product.windows_sandbox_docs_url();
         let mut header = ColumnRenderable::new();
         header.push(*Box::new(
-            Paragraph::new(if allow_unelevated {
+            crate::terminal_hyperlinks::HyperlinkText::new(if allow_unelevated {
                 vec![
-                    line![format!("Set up the {product_name} agent sandbox to protect your files and control network access. Learn more <{docs_url}>")],
+                    line!["Set up the Codex agent sandbox to protect your files and control network access. Learn more <https://developers.openai.com/codex/windows>"],
                 ]
             } else {
                 vec![
-                    line![format!("Your organization requires the default {product_name} agent sandbox to continue. Set it up to protect your files and control network access.")],
-                    line![format!("Learn more <{docs_url}>")],
+                    line!["Your organization requires the default Codex agent sandbox to continue. Set it up to protect your files and control network access."],
+                    line!["Learn more <https://developers.openai.com/codex/windows>"],
                 ]
-            })
-            .wrap(Wrap { trim: false }),
+            }),
         ));
 
         let accept_otel = self.session_telemetry.clone();
@@ -154,27 +150,26 @@ impl ChatWidget {
             .allows(WindowsSandboxSetupMode::Unelevated);
         let setup_choice_is_required =
             !allow_unelevated || self.elevated_windows_sandbox_setup_required();
-        let product = codex_product_info::Product::current();
-        let product_name = product.short_display_name();
-        let docs_url = product.windows_sandbox_docs_url();
         let mut lines = Vec::new();
         lines.push(line![
             "Couldn't set up your sandbox with Administrator permissions".bold()
         ]);
         lines.push(line![""]);
         if allow_unelevated {
-            lines.push(line![format!(
-                "You can still use {product_name} in a non-admin sandbox. It carries greater risk if prompt injected."
-            )]);
+            lines.push(line![
+                "You can still use Codex in a non-admin sandbox. It carries greater risk if prompt injected."
+            ]);
         } else {
-            lines.push(line![format!(
-                "Your organization requires the default sandbox before {product_name} can continue."
-            )]);
+            lines.push(line![
+                "Your organization requires the default sandbox before Codex can continue."
+            ]);
         }
-        lines.push(line![format!("Learn more <{docs_url}>")]);
+        lines.push(line![
+            "Learn more <https://developers.openai.com/codex/windows>"
+        ]);
 
         let mut header = ColumnRenderable::new();
-        header.push(*Box::new(Paragraph::new(lines).wrap(Wrap { trim: false })));
+        header.push(crate::terminal_hyperlinks::HyperlinkText::new(lines));
 
         let elevated_preset = preset.clone();
         let legacy_preset = preset;
@@ -214,7 +209,7 @@ impl ChatWidget {
         };
         if allow_unelevated {
             items.push(SelectionItem {
-                name: format!("Use {product_name} with non-admin sandbox"),
+                name: "Use Codex with non-admin sandbox".to_string(),
                 description: None,
                 actions: vec![Box::new({
                     let otel = self.session_telemetry.clone();
@@ -276,22 +271,24 @@ impl ChatWidget {
     ) {
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     pub(crate) fn maybe_prompt_windows_sandbox_enable(&mut self, show_now: bool) {
         let setup_is_required = !self.windows_sandbox_config.is_enabled()
             || self.elevated_windows_sandbox_setup_required();
         if show_now
             && setup_is_required
-            && let Some(preset) = builtin_approval_presets()
+            && let Some(mut preset) = builtin_approval_presets()
                 .into_iter()
                 .find(|preset| preset.id == "auto")
         {
+            if self.config.active_project.trust_level.is_none()
+                && self.config.config_layer_stack.is_projectless()
+            {
+                preset.approval = self.config.permissions.approval_policy.value();
+            }
             self.open_windows_sandbox_enable_prompt(preset, /*profile_selection*/ None);
         }
     }
-
-    #[cfg(all(not(target_os = "windows"), test))]
-    pub(crate) fn maybe_prompt_windows_sandbox_enable(&mut self, _show_now: bool) {}
 
     #[cfg(any(target_os = "windows", test))]
     pub(crate) fn show_windows_sandbox_setup_status(&mut self) {

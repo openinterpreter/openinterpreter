@@ -58,7 +58,7 @@ pub fn new_approval_decision_cell(
                     vec![
                         actor.subject().into(),
                         "approved".bold(),
-                        " the agent to run ".into(),
+                        " codex to run ".into(),
                         Span::from(snippet).dim(),
                         " this time".bold(),
                     ]
@@ -77,7 +77,7 @@ pub fn new_approval_decision_cell(
                 vec![
                     actor.subject().into(),
                     "approved".bold(),
-                    " the agent network access to ".into(),
+                    " codex network access to ".into(),
                     Span::from(target).dim(),
                     " this time".bold(),
                 ],
@@ -92,7 +92,7 @@ pub fn new_approval_decision_cell(
                 vec![
                     actor.subject().into(),
                     "approved".bold(),
-                    " the agent to always run commands that start with ".into(),
+                    " codex to always run commands that start with ".into(),
                     snippet,
                 ],
             )
@@ -103,7 +103,7 @@ pub fn new_approval_decision_cell(
                     vec![
                         actor.subject().into(),
                         "approved".bold(),
-                        " the agent to run ".into(),
+                        " codex to run ".into(),
                         Span::from(snippet).dim(),
                         " every time this session".bold(),
                     ]
@@ -122,7 +122,7 @@ pub fn new_approval_decision_cell(
                 vec![
                     actor.subject().into(),
                     "approved".bold(),
-                    " the agent network access to ".into(),
+                    " codex network access to ".into(),
                     Span::from(target).dim(),
                     " every time this session".bold(),
                 ],
@@ -141,7 +141,7 @@ pub fn new_approval_decision_cell(
                     vec![
                         actor.subject().into(),
                         "persisted".bold(),
-                        " the agent network access to ".into(),
+                        " Codex network access to ".into(),
                         Span::from(target).dim(),
                     ],
                 ),
@@ -150,7 +150,7 @@ pub fn new_approval_decision_cell(
                     vec![
                         actor.subject().into(),
                         "denied".bold(),
-                        " the agent network access to ".into(),
+                        " codex network access to ".into(),
                         Span::from(target).dim(),
                         " and saved that rule".into(),
                     ],
@@ -165,13 +165,13 @@ pub fn new_approval_decision_cell(
                         ApprovalDecisionActor::User => vec![
                             actor.subject().into(),
                             "did not approve".bold(),
-                            " the agent to run ".into(),
+                            " codex to run ".into(),
                             snippet,
                         ],
                         ApprovalDecisionActor::Guardian => vec![
                             "Request ".into(),
                             "denied".bold(),
-                            " for the agent to run ".into(),
+                            " for codex to run ".into(),
                             snippet,
                         ],
                     }
@@ -194,7 +194,7 @@ pub fn new_approval_decision_cell(
                 vec![
                     actor.subject().into(),
                     "did not approve".bold(),
-                    " the agent network access to ".into(),
+                    " codex network access to ".into(),
                     Span::from(target).dim(),
                 ],
             ),
@@ -205,7 +205,7 @@ pub fn new_approval_decision_cell(
                     vec![
                         "Review ".into(),
                         "timed out".bold(),
-                        " before the agent could run ".into(),
+                        " before codex could run ".into(),
                         Span::from(snippet).dim(),
                     ]
                 } else {
@@ -222,7 +222,7 @@ pub fn new_approval_decision_cell(
                 vec![
                     "Review ".into(),
                     "timed out".bold(),
-                    " before the agent could access ".into(),
+                    " before codex could access ".into(),
                     Span::from(target).dim(),
                 ],
             ),
@@ -250,7 +250,7 @@ pub fn new_approval_decision_cell(
                 vec![
                     actor.subject().into(),
                     "canceled".bold(),
-                    " the request for agent network access to ".into(),
+                    " the request for codex network access to ".into(),
                     Span::from(target).dim(),
                 ],
             ),
@@ -283,7 +283,7 @@ pub fn new_guardian_denied_patch_request(files: Vec<String>) -> Box<dyn HistoryC
     let mut summary = vec![
         "Request ".into(),
         "denied".bold(),
-        " for the agent to apply ".into(),
+        " for codex to apply ".into(),
     ];
     if files.len() == 1 {
         summary.push("a patch touching ".into());
@@ -315,7 +315,7 @@ pub fn new_guardian_timed_out_patch_request(files: Vec<String>) -> Box<dyn Histo
     let mut summary = vec![
         "Review ".into(),
         "timed out".bold(),
-        " before the agent could apply ".into(),
+        " before codex could apply ".into(),
     ];
     if files.len() == 1 {
         summary.push("a patch touching ".into());

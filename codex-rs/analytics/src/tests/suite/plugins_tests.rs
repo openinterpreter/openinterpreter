@@ -286,6 +286,7 @@ fn plugin_used_dedupe_is_keyed_by_turn_and_plugin() {
     let (sender, _receiver) = mpsc::channel(1);
     let queue = AnalyticsEventsQueue {
         sender,
+        product_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         app_used_emitted_keys: Arc::new(Mutex::new(HashSet::new())),
         plugin_used_emitted_keys: Arc::new(Mutex::new(HashSet::new())),
     };
@@ -308,7 +309,7 @@ async fn reducer_ingests_plugin_state_changed_fact() {
         .ingest(
             AnalyticsFact::Custom(CustomAnalyticsFact::PluginStateChanged(
                 PluginStateChangedInput {
-                    plugin: sample_plugin_metadata(),
+                    plugin: sample_plugin_metadata().into(),
                     state: PluginState::Disabled,
                 },
             )),
@@ -404,7 +405,7 @@ async fn reducer_ingests_plugin_install_failed_fact() {
         .ingest(
             AnalyticsFact::Custom(CustomAnalyticsFact::PluginInstallFailed(
                 PluginInstallFailedInput {
-                    plugin: sample_plugin_metadata(),
+                    plugin: sample_plugin_metadata().into(),
                     source: PluginInstallSource::ExternalAgentMigration,
                     error_type: "invalid_plugin".to_string(),
                     sub_error_type: Some("failed_to_copy_plugin_file".to_string()),
@@ -450,7 +451,7 @@ async fn reducer_ingests_plugin_install_failed_fact_without_detail() {
         .ingest(
             AnalyticsFact::Custom(CustomAnalyticsFact::PluginInstallFailed(
                 PluginInstallFailedInput {
-                    plugin,
+                    plugin: plugin.into(),
                     source: PluginInstallSource::Manual,
                     error_type: "remote_catalog_unexpected_status".to_string(),
                     sub_error_type: None,

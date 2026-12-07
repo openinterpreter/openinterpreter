@@ -99,7 +99,7 @@ fn preview_counts_newline_dense_output() {
     assert_eq!(rendered, PREVIEW_LINES);
     assert_eq!(
         preview.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        ["", "", "", "+99997 lines (ctrl+t to view transcript)"],
+        ["", "", "", "+99997 lines (⌃t to view transcript)"],
     );
 }
 
@@ -127,7 +127,7 @@ fn preview_caps_combining_text_across_styled_spans() {
         visible_lines(preview),
         vec![
             expected_line,
-            "+2 lines (ctrl+t to view transcript)".dim().into()
+            "+2 lines (⌃t to view transcript)".dim().into()
         ],
     );
 }
@@ -148,7 +148,7 @@ fn command_preview_matches_streamed_and_completed_output() {
         /*interaction_input*/ None,
         /*animations_enabled*/ false,
     );
-    let output = "first\nsecond\nthird\nfourth\nfifth\n";
+    let output = "first\nsecond\nthird\nupdating\r\x1b[Kfourth\r\nfifth\n";
     cell.append_output("call-preview", output);
     let live = cell.display_lines(/*width*/ 80);
     cell.complete_call(
@@ -176,4 +176,56 @@ fn command_preview_matches_streamed_and_completed_output() {
             .collect::<Vec<_>>()
             .join("\n"),
     ));
+}
+
+#[test]
+fn command_preview_links_every_fragment_of_a_bare_url() {
+    use crate::exec_cell::CommandOutput;
+    use crate::exec_cell::new_active_exec_command;
+    use crate::history_cell::HistoryCell;
+    use codex_app_server_protocol::CommandExecutionSource;
+    use std::time::Duration;
+
+    let mut cell = new_active_exec_command(
+        "call-preview".into(),
+        vec!["bash".into(), "-lc".into(), "echo output".into()],
+        Vec::new(),
+        CommandExecutionSource::UnifiedExecStartup,
+        /*interaction_input*/ None,
+        /*animations_enabled*/ false,
+    );
+    let url = "https://example.test/reports/alpha-bravo-charlie-delta-echo-foxtrot";
+    cell.complete_call(
+        "call-preview",
+        CommandOutput::new(/*exit_code*/ 0, url.into()),
+        Duration::ZERO,
+    );
+    let rows = cell.display_hyperlink_lines(/*width*/ 40);
+    let mut fragments = Vec::new();
+    for row in rows {
+        for link in row.hyperlinks {
+            assert_eq!(link.terminal_destination().as_deref(), Some(url));
+            fragments.push(
+                row.line
+                    .to_string()
+                    .chars()
+                    .skip(link.columns.start)
+                    .take(link.columns.len())
+                    .collect::<String>(),
+            );
+        }
+    }
+    assert!(fragments.len() > 1);
+    assert_eq!(fragments.concat(), url);
+}
+
+#[test]
+fn bounded_preview_does_not_invent_a_destination_for_a_partial_url() {
+    let text = format!("https://example.test/{}", "a".repeat(200));
+    let rows = tool_output_hyperlink_preview(
+        [Line::from(text)],
+        /*width*/ 40,
+        /*total_lines*/ 1,
+    );
+    assert!(rows.iter().all(|row| row.hyperlinks.is_empty()));
 }

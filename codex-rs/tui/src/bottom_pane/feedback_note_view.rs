@@ -1,6 +1,6 @@
 //! Collects a feedback note with audience-specific disclosure and independent log consent.
 //! The editor and submission controls remain visible when the disclosure must scroll.
-//! Unbracketed paste bursts insert newlines; Enter submits after the burst ends.
+//! Ctrl+S saves on local connections. Enter sends when uploads are enabled and the paste burst has ended.
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -20,7 +20,7 @@ use std::time::Instant;
 
 use crate::app_event::AppEvent;
 use crate::app_event::FeedbackCategory;
-use crate::app_event::SecretReportPasscode;
+use crate::app_event::FeedbackDestination;
 use crate::app_event_sender::AppEventSender;
 use crate::key_hint;
 use crate::key_hint::has_ctrl_or_alt;
@@ -33,10 +33,10 @@ use super::CancellationEvent;
 use super::bottom_pane_view::BottomPaneView;
 use super::feedback_view::FeedbackAudience;
 use super::paste_burst::PasteBurst;
-use super::popup_consts::accept_cancel_hint_line;
 use super::textarea::TextArea;
 use super::textarea::TextAreaState;
 
+const SAVE_LOCALLY: key_hint::KeyBinding = key_hint::ctrl(KeyCode::Char('s'));
 const FEEDBACK_POLICY_URL: &str = "https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance";
 const EMPLOYEE_FEEDBACK_FAQ_URL: &str = "https://go/codex-employee-feedback-faq";
 
@@ -52,7 +52,8 @@ pub(crate) struct FeedbackNoteView {
     turn_id: Option<String>,
     app_event_tx: AppEventSender,
     include_logs: bool,
-    feedback_audience: FeedbackAudience,
+    upload_audience: Option<FeedbackAudience>,
+    can_save: bool,
 
     // UI state
     textarea: TextArea,
@@ -61,10 +62,6 @@ pub(crate) struct FeedbackNoteView {
     intro_scroll: Cell<usize>,
     intro_page_height: Cell<usize>,
     complete: bool,
-    requires_passcode: bool,
-    entering_passcode: bool,
-    passcode_input: String,
-    passcode_error: bool,
 }
 
 impl FeedbackNoteView {
@@ -73,117 +70,45 @@ impl FeedbackNoteView {
         turn_id: Option<String>,
         app_event_tx: AppEventSender,
         include_logs: bool,
-        feedback_audience: FeedbackAudience,
-    ) -> Self {
-        // The app-server may run on another host. Only its upload response can
-        // establish whether a report passcode is required; the TUI's local
-        // environment is never an authority for the remote upload endpoint.
-        Self::new_with_passcode_requirement(
-            category,
-            turn_id,
-            app_event_tx,
-            include_logs,
-            feedback_audience,
-            false,
-        )
-    }
-
-    pub(crate) fn passcode_retry(
-        category: FeedbackCategory,
-        turn_id: Option<String>,
-        app_event_tx: AppEventSender,
-        include_logs: bool,
-        feedback_audience: FeedbackAudience,
-        reason: Option<String>,
-    ) -> Self {
-        let mut view = Self::new_with_passcode_requirement(
-            category,
-            turn_id,
-            app_event_tx,
-            include_logs,
-            feedback_audience,
-            true,
-        );
-        if let Some(reason) = reason {
-            view.textarea.insert_str(&reason);
-        }
-        view.entering_passcode = true;
-        view
-    }
-
-    fn new_with_passcode_requirement(
-        category: FeedbackCategory,
-        turn_id: Option<String>,
-        app_event_tx: AppEventSender,
-        include_logs: bool,
-        feedback_audience: FeedbackAudience,
-        requires_passcode: bool,
+        upload_audience: Option<FeedbackAudience>,
+        can_save: bool,
     ) -> Self {
         Self {
             category,
             turn_id,
             app_event_tx,
             include_logs,
-            feedback_audience,
+            upload_audience,
+            can_save,
             textarea: TextArea::new(),
             textarea_state: RefCell::new(TextAreaState::default()),
             paste_burst: PasteBurst::default(),
             intro_scroll: Cell::new(0),
             intro_page_height: Cell::new(1),
             complete: false,
-            requires_passcode,
-            entering_passcode: false,
-            passcode_input: String::new(),
-            passcode_error: false,
         }
     }
 
-    fn submit(&mut self) {
+    fn submit(&mut self, destination: FeedbackDestination) {
         let note = self.textarea.text().trim().to_string();
         let reason = if note.is_empty() { None } else { Some(note) };
         self.app_event_tx.send(AppEvent::SubmitFeedback {
             category: self.category,
             reason,
-            report_passcode: self
-                .requires_passcode
-                .then(|| SecretReportPasscode::new(std::mem::take(&mut self.passcode_input))),
             turn_id: self.turn_id.clone(),
             include_logs: self.include_logs,
+            destination,
         });
         self.complete = true;
     }
 
     fn handle_key_event_at(&mut self, key_event: KeyEvent, now: Instant) {
-        if self.entering_passcode {
-            match key_event.code {
-                KeyCode::Esc => {
-                    self.on_ctrl_c();
-                    self.passcode_input.clear();
-                }
-                KeyCode::Backspace => {
-                    self.passcode_input.pop();
-                    self.passcode_error = false;
-                }
-                KeyCode::Enter if key_event.modifiers == KeyModifiers::NONE => {
-                    if (12..=128).contains(&self.passcode_input.len()) {
-                        self.submit();
-                    } else {
-                        self.passcode_error = true;
-                    }
-                }
-                KeyCode::Char(ch)
-                    if key_event.modifiers == KeyModifiers::NONE
-                        && ch.is_ascii_graphic()
-                        && self.passcode_input.len() < 128 =>
-                {
-                    self.passcode_input.push(ch);
-                    self.passcode_error = false;
-                }
-                _ => {}
-            }
-            return;
-        }
         match key_event {
+            key if SAVE_LOCALLY.is_press(key) => {
+                if self.can_save {
+                    self.submit(FeedbackDestination::LocalZip);
+                }
+            }
             KeyEvent {
                 code: KeyCode::PageUp,
                 ..
@@ -217,14 +142,10 @@ impl FeedbackNoteView {
                 if self.paste_burst.direct_insert_newline_should_insert(now) {
                     self.paste_burst.extend_window(now);
                     self.textarea.insert_str("\n");
-                } else if modifiers == KeyModifiers::NONE {
-                    if self.requires_passcode {
-                        self.entering_passcode = true;
-                    } else {
-                        self.submit();
-                    }
-                } else {
+                } else if modifiers != KeyModifiers::NONE {
                     self.textarea.input(key_event);
+                } else if self.upload_audience.is_some() {
+                    self.submit(FeedbackDestination::OpenAi);
                 }
             }
             KeyEvent {
@@ -272,18 +193,6 @@ impl BottomPaneView for FeedbackNoteView {
     }
 
     fn handle_paste(&mut self, pasted: String) -> bool {
-        if self.entering_passcode {
-            if !pasted.is_empty()
-                && pasted.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-                && self.passcode_input.len() + pasted.len() <= 128
-            {
-                self.passcode_input.push_str(&pasted);
-                self.passcode_error = false;
-            } else {
-                self.passcode_error = true;
-            }
-            return true;
-        }
         if pasted.is_empty() {
             return false;
         }
@@ -295,23 +204,10 @@ impl BottomPaneView for FeedbackNoteView {
 
 impl Renderable for FeedbackNoteView {
     fn desired_height(&self, width: u16) -> u16 {
-        if self.entering_passcode {
-            return 4;
-        }
         self.intro_lines(width, IntroContent::Full).len() as u16 + self.input_height(width) + 2u16
     }
 
     fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
-        if self.entering_passcode {
-            return (area.height > 1 && area.width > 2).then_some((
-                area.x.saturating_add(2).saturating_add(
-                    self.passcode_input
-                        .len()
-                        .min(usize::from(area.width.saturating_sub(3))) as u16,
-                ),
-                area.y.saturating_add(1),
-            ));
-        }
         if area.height < 2 || area.width <= 2 {
             return None;
         }
@@ -332,31 +228,6 @@ impl Renderable for FeedbackNoteView {
 
     fn render(&self, area: Rect, buf: &mut Buffer) {
         if area.height == 0 || area.width == 0 {
-            return;
-        }
-        if self.entering_passcode {
-            let lines = [
-                "Report passcode (separate from your feedback note)".to_string(),
-                format!("  {}", "•".repeat(self.passcode_input.len())),
-                if self.passcode_error {
-                    "Passcode must be 12–128 printable characters."
-                } else {
-                    "The passcode is sent only in the protected request header."
-                }
-                .to_string(),
-                "Enter to submit • Esc to cancel".to_string(),
-            ];
-            for (row, line) in lines.iter().take(usize::from(area.height)).enumerate() {
-                Paragraph::new(line.as_str()).render(
-                    Rect {
-                        x: area.x,
-                        y: area.y.saturating_add(row as u16),
-                        width: area.width,
-                        height: 1,
-                    },
-                    buf,
-                );
-            }
             return;
         }
 
@@ -400,11 +271,13 @@ impl Renderable for FeedbackNoteView {
                 buf,
             );
         }
-        let disclosure_url = match self.feedback_audience {
-            FeedbackAudience::OpenAiEmployee => EMPLOYEE_FEEDBACK_FAQ_URL,
-            FeedbackAudience::External => FEEDBACK_POLICY_URL,
-        };
-        mark_underlined_hyperlink(buf, intro_area, disclosure_url);
+        if let Some(audience) = self.upload_audience {
+            let url = match audience {
+                FeedbackAudience::OpenAiEmployee => EMPLOYEE_FEEDBACK_FAQ_URL,
+                FeedbackAudience::External => FEEDBACK_POLICY_URL,
+            };
+            mark_underlined_hyperlink(buf, intro_area, url);
+        }
 
         // Input line
         if input_area.width >= 2 {
@@ -470,13 +343,28 @@ impl Renderable for FeedbackNoteView {
 
         let hint_y = hint_blank_y.saturating_add(hint_spacing);
         if hint_y < area.y.saturating_add(area.height) {
-            Paragraph::new(accept_cancel_hint_line(
-                Some(key_hint::plain(KeyCode::Enter).into()),
-                "to submit",
-                Some(key_hint::plain(KeyCode::Esc).into()),
-                "to cancel",
-            ))
-            .render(
+            let action_line = |save: &str, send: &str| {
+                let mut actions = Vec::new();
+                if self.can_save {
+                    actions.push((SAVE_LOCALLY.display_label(), save.to_owned()));
+                }
+                if self.upload_audience.is_some() {
+                    actions.push((
+                        key_hint::plain(KeyCode::Enter).display_label(),
+                        send.to_owned(),
+                    ));
+                }
+                actions.push((
+                    key_hint::plain(KeyCode::Esc).display_label(),
+                    "cancel".into(),
+                ));
+                super::footer::footer_hint_items_line(&actions)
+            };
+            let mut hints = action_line("save ZIP", "send to OpenAI");
+            if hints.width() > usize::from(area.width) {
+                hints = action_line("save", "send");
+            }
+            Paragraph::new(hints).render(
                 Rect {
                     x: area.x,
                     y: hint_y,
@@ -518,10 +406,11 @@ impl FeedbackNoteView {
             IntroContent::Full => vec![title.bold().into(), "".into()],
             IntroContent::DisclosureOnly => Vec::new(),
         };
-        match self.feedback_audience {
-            FeedbackAudience::OpenAiEmployee => {
+        match self.upload_audience {
+            None => lines.push("Feedback uploads are disabled.".dim().into()),
+            Some(FeedbackAudience::OpenAiEmployee) => {
                 lines.push(
-                    "Your data may be used to improve our models and products"
+                    "Feedback sent to OpenAI may be used to improve our models and products"
                         .bold()
                         .into(),
                 );
@@ -531,11 +420,19 @@ impl FeedbackNoteView {
                     ". Please avoid sharing tented information under NDA, or privileged, HR-related, or sensitive personal information.".dim(),
                 ]));
             }
-            FeedbackAudience::External => lines.push(Line::from(vec![
-                "Your feedback can be used to improve ChatGPT. ".dim(),
+            Some(FeedbackAudience::External) => lines.push(Line::from(vec![
+                "Feedback sent to OpenAI can be used to improve ChatGPT. ".dim(),
                 "Learn more".fg(crate::style::accent_color()).underlined(),
                 ".".dim(),
             ])),
+        }
+        if self.can_save {
+            let disclosure = if self.upload_audience.is_some() {
+                "You can also save feedback to a ZIP file, which is not sent to OpenAI."
+            } else {
+                "You can save feedback to a ZIP file, which is not sent to OpenAI."
+            };
+            lines.push(disclosure.dim().into());
         }
         word_wrap_lines(
             lines,

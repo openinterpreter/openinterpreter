@@ -4,26 +4,32 @@
 //! cells, commit ticks, and interrupt deferral.
 
 use super::*;
+use crate::app_event::CapturedSideDisplay;
+use crate::app_event::CapturedSideStream;
+use crate::app_event::CapturedSideWork;
 use crate::markdown_render::ListSpacing;
 
-fn latest_summary_line(text: &str) -> Option<String> {
-    text.lines().rev().find_map(|line| {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("<!--") {
-            return None;
-        }
-        let line = line.trim_start_matches('#').trim();
-        let line = if let Some(stripped) = line.strip_prefix("**") {
-            let (bold, trailing) = stripped.split_once("**")?;
-            format!("{bold}{trailing}")
-        } else {
-            line.to_string()
-        };
-        (!line.is_empty()).then_some(line)
-    })
+fn streamed_message_matches_completed(streamed: &str, completed: &str) -> bool {
+    streamed == completed || streamed.strip_suffix('\n') == Some(completed)
 }
 
 impl ChatWidget {
+    /// Finish the visible line and remember the latest one for the next sample.
+    fn refresh_reasoning_heading(&mut self) -> bool {
+        let item_id = self.status_state.reasoning_item_id.as_deref();
+        let part = self.reasoning_summary_parts.len();
+        if let Some(row) = self.bottom_pane.status_widget_mut() {
+            row.extend_reasoning(item_id, part, &self.reasoning_buffer);
+        }
+        if let Some(heading) = StatusHeader::from_summary(item_id, part, &self.reasoning_buffer)
+            && self.reasoning_header.as_ref() != Some(&heading)
+        {
+            self.reasoning_header = Some(heading);
+            return true;
+        }
+        false
+    }
+
     pub(super) fn on_reasoning_item_started(&mut self, id: String) {
         if self.status_state.reasoning_resume_turn_id.take().is_some()
             && self.status_state.reasoning_item_id.as_ref() != Some(&id)
@@ -34,7 +40,6 @@ impl ChatWidget {
             return;
         }
         self.status_state.reasoning_item_id = Some(id);
-        self.status_state.reasoning_recovered_after_refresh = false;
         self.reasoning_buffer.clear();
         self.reasoning_summary_parts.clear();
         self.restore_reasoning_status_header();
@@ -48,8 +53,7 @@ impl ChatWidget {
         {
             return;
         }
-        self.reasoning_header =
-            latest_summary_line(&self.reasoning_buffer).or(self.reasoning_header.take());
+        self.refresh_reasoning_heading();
         if let Some(header) = self.reasoning_header.clone() {
             self.status_state.terminal_title_status_kind = TerminalTitleStatusKind::Thinking;
             self.set_status_header(header);
@@ -80,23 +84,59 @@ impl ChatWidget {
     }
 
     pub(super) fn flush_answer_stream_with_separator(&mut self) {
-        self.flush_answer_stream(/*completed_message*/ None);
+        self.flush_answer_stream(/*completed_message*/ None, /*phase*/ None);
     }
 
-    fn flush_answer_stream(&mut self, completed_message: Option<&str>) {
+    fn flush_answer_stream(
+        &mut self,
+        completed_message: Option<&str>,
+        phase: Option<MessagePhase>,
+    ) {
         let had_stream_controller = self.stream_controller.is_some();
         if let Some(mut controller) = self.stream_controller.take() {
-            let had_live_tail = controller.has_live_tail();
+            let needs_scrollback_reflow = controller.needs_scrollback_reflow();
             self.clear_active_stream_tail();
+            let key = self.transcript.active_streamed_agent_message.take();
+            let (interrupted_item, completed_item_id) = if completed_message.is_some() {
+                (None, key.map(|(_, id)| id))
+            } else {
+                (key, None)
+            };
+            let mut interrupted_source = None;
+            if let Some((turn, item)) = &interrupted_item {
+                self.transcript.last_flushed_agent_message = interrupted_item.clone();
+                if let Some(seen) = &mut self.transcript.replayed_cloud_text {
+                    let source = interrupted_source.insert(controller.source_snapshot());
+                    self.transcript.response_order += 1;
+                    let (partial, _) = seen
+                        .entry(turn.clone())
+                        .or_default()
+                        .entry(item.clone())
+                        .or_insert_with(|| (Some(String::new()), self.transcript.response_order));
+                    if let Some(prefix) = partial {
+                        prefix.push_str(source);
+                    }
+                }
+            }
             let (cell, streamed_source) = controller.finalize();
-            let completed_message_differs = completed_message.is_some_and(|completed| {
+            let completed_display = completed_message.map(|source| {
+                parse_assistant_markdown(source, self.config.cwd.as_path()).visible_markdown
+            });
+            let completed_message_differs = completed_display.as_deref().is_some_and(|completed| {
                 let Some(streamed) = streamed_source.as_deref() else {
                     return true;
                 };
                 // Stream finalization supplies one trailing newline when the last delta omitted it.
-                streamed != completed && streamed.strip_suffix('\n') != Some(completed)
+                !streamed_message_matches_completed(streamed, completed)
             });
-            let scrollback_reflow = if had_live_tail || completed_message_differs {
+            // A live final can correct a fragment after the reconnect marker opens input.
+            let preserve_scrollback = interrupted_item.as_ref().is_some_and(|key| {
+                (self.thread_stream_disconnected && self.transcript.replayed_cloud_text.is_some())
+                    || self.transcript.recovered_cloud_partials.contains(key)
+            });
+            let scrollback_reflow = if preserve_scrollback {
+                crate::app_event::ConsolidationScrollbackReflow::Preserve
+            } else if needs_scrollback_reflow || completed_message_differs {
                 crate::app_event::ConsolidationScrollbackReflow::Required
             } else {
                 crate::app_event::ConsolidationScrollbackReflow::IfResizeReflowRan
@@ -117,11 +157,12 @@ impl ChatWidget {
                 };
             // Consolidate the run of streaming AgentMessageCells into a single AgentMarkdownCell
             // that can re-render from source on resize.
-            let source = completed_message.map(str::to_owned).or_else(|| {
-                streamed_source.map(|source| {
-                    parse_assistant_markdown(&source, self.config.cwd.as_path()).visible_markdown
-                })
+            let copy_source = completed_message.map(str::to_owned).or(streamed_source);
+            let source = copy_source.as_deref().map(|source| {
+                parse_assistant_markdown(source, self.config.cwd.as_path()).visible_markdown
             });
+            // Keep the raw cloud fragment for later joins, without a finalizer-added newline.
+            let copy_source = interrupted_source.or(copy_source);
             if let Some(source) = source {
                 let inline_visualization_context = self.thread_id.and_then(|thread_id| {
                     crate::inline_visualization::InlineVisualizationContext::from_config(
@@ -131,7 +172,12 @@ impl ChatWidget {
                 });
                 self.note_stream_consolidation_queued();
                 self.app_event_tx.send(AppEvent::ConsolidateAgentMessage {
+                    emitted_cells: controller.emitted_cells(),
+                    phase,
+                    interrupted_item,
+                    completed_item_id,
                     source,
+                    copy_source,
                     cwd: self.config.cwd.to_path_buf(),
                     inline_visualization_context,
                     scrollback_reflow,
@@ -146,6 +192,40 @@ impl ChatWidget {
         if had_stream_controller {
             self.request_pending_usage_output_insertion_after_stream_shutdown();
         }
+        if completed_message.is_some() {
+            self.transcript.active_streamed_agent_message = None;
+            self.transcript.last_flushed_agent_message = None;
+        }
+    }
+
+    pub(crate) fn streamed_answers(&self) -> std::collections::HashMap<String, (String, String)> {
+        let mut replies = std::collections::HashMap::new();
+        let transcript = &self.transcript;
+        let Some(seen) = &transcript.replayed_cloud_text else {
+            return replies;
+        };
+        if self.is_user_turn_pending_or_running()
+            && let Some((turn, items)) = self.last_turn_id().and_then(|id| seen.get_key_value(id))
+        {
+            for (id, (text, rank)) in items {
+                if let Some(text) = text.as_ref().filter(|s| *rank >= 0 && !s.is_empty()) {
+                    replies.insert(id.clone(), (turn.clone(), text.clone()));
+                }
+            }
+        }
+        if let Some((turn, id)) = &transcript.active_streamed_agent_message
+            && let Some(controller) = &self.stream_controller
+        {
+            let text = controller.source_snapshot();
+            if !text.is_empty() {
+                replies
+                    .entry(id.clone())
+                    .or_insert_with(|| (turn.clone(), String::new()))
+                    .1
+                    .push_str(&text);
+            }
+        }
+        replies
     }
 
     pub(super) fn stream_controllers_idle(&self) -> bool {
@@ -160,12 +240,12 @@ impl ChatWidget {
                 .unwrap_or(true)
     }
 
-    /// Restore the status indicator only after commentary completion is pending,
+    /// Restore the status indicator only after message completion is pending,
     /// the turn is still running, and all stream queues have drained.
     ///
     /// This gate prevents flicker while normal output is still actively
     /// streaming, but still restores a visible "working" affordance when a
-    /// commentary block ends before the turn itself has completed.
+    /// message ends before the turn itself has completed.
     pub(super) fn maybe_restore_status_indicator_after_stream_idle(&mut self) {
         if !self.status_state.pending_status_indicator_restore
             || !self.bottom_pane.is_task_running()
@@ -184,16 +264,101 @@ impl ChatWidget {
         self.status_state.pending_status_indicator_restore = false;
     }
 
-    pub(super) fn finalize_completed_assistant_message(&mut self, message: Option<&str>) {
-        if self.stream_controller.is_none()
-            && let Some(message) = message
-            && !message.is_empty()
+    /// Capture at handoff, while links and visualization directives still have the outgoing cwd.
+    pub(crate) fn take_side_display(
+        &mut self,
+        width: u16,
+    ) -> (Option<CapturedSideStream>, CapturedSideDisplay) {
+        self.flush_completed_tool_activity();
+        let visualizations = self.thread_id.and_then(|id| {
+            crate::inline_visualization::InlineVisualizationContext::from_config(&self.config, id)
+        });
+        let stream = if let Some(controller) = &self.stream_controller {
+            let source = controller.source_snapshot();
+            let markdown = parse_assistant_markdown(&source, self.config.cwd.as_path());
+            let cell = history_cell::AgentMarkdownCell::from_parsed_message(
+                markdown.visible_markdown,
+                source,
+                &self.config.cwd,
+                visualizations.clone(),
+                &[],
+            );
+            Some(CapturedSideStream::Answer {
+                cell: Arc::new(cell),
+                item: self.transcript.active_streamed_agent_message.clone(),
+            })
+        } else if self.plan_stream_controller.is_some() {
+            Some(CapturedSideStream::Plan(Arc::new(
+                history_cell::new_proposed_plan(
+                    self.transcript.plan_delta_buffer.clone(),
+                    &self.config.cwd,
+                ),
+            )))
+        } else {
+            None
+        };
+        let active = self
+            .transcript
+            .take_active_cell()
+            .filter(|cell| match &stream {
+                Some(CapturedSideStream::Answer { .. }) => {
+                    !cell.as_any().is::<history_cell::StreamingAgentTailCell>()
+                }
+                Some(CapturedSideStream::Plan(_)) => {
+                    !cell.as_any().is::<history_cell::StreamingPlanTailCell>()
+                }
+                None => true,
+            });
+        let display = CapturedSideDisplay {
+            rendered_completion_turn_ids: self.turn_lifecycle.rendered_completion_turn_ids.clone(),
+            generated_images: std::mem::take(&mut self.turn_lifecycle.generated_images),
+            active,
+            last_completed_agent_message: self.transcript.last_completed_agent_message.clone(),
+            auxiliary: self
+                .active_cell_transcript_hyperlink_lines(width)
+                .unwrap_or_default(),
+            draft: {
+                let snapshot = self.bottom_pane.composer_recovery_snapshot();
+                let mut draft = Box::new(crate::bottom_pane::TextArea::new());
+                draft.set_text_with_elements(&snapshot.text, &snapshot.text_elements);
+                draft
+            },
+            status_line: self.status_line_content().cloned(),
+            work: self
+                .last_turn_id()
+                .filter(|_| self.is_agent_turn_running())
+                .map(|turn_id| {
+                    CapturedSideWork::new(
+                        turn_id.to_owned(),
+                        self.new_status_indicator(),
+                        self.bottom_pane.status_elapsed().unwrap_or_default(),
+                    )
+                }),
+            cwd: self.session_cwd().to_path_buf(),
+            visualizations,
+        };
+        (stream, display)
+    }
+
+    pub(super) fn finalize_completed_assistant_message(
+        &mut self,
+        message: &str,
+        phase: Option<MessagePhase>,
+    ) {
+        if !message.trim().is_empty()
+            && self
+                .stream_controller
+                .as_ref()
+                .is_none_or(|stream| !stream.has_text())
         {
-            self.handle_streaming_delta(message.to_string());
+            self.stream_controller = None;
+            let displayed =
+                parse_assistant_markdown(message, self.config.cwd.as_path()).visible_markdown;
+            self.handle_streaming_delta(displayed);
         }
         // Item completion is authoritative. Use it for consolidation so any
         // deltas dropped by a saturated transport cannot truncate the transcript.
-        self.flush_answer_stream(message);
+        self.flush_answer_stream(Some(message), phase);
         self.handle_stream_finished();
         self.request_redraw();
     }
@@ -253,6 +418,7 @@ impl ChatWidget {
             (text.clone(), text)
         };
         if !plan_text.trim().is_empty() {
+            self.transcript.response_order += 1;
             self.transcript
                 .record_agent_markdown(plan_text.clone(), source);
             self.transcript.latest_proposed_plan_markdown = Some(plan_text.clone());
@@ -299,6 +465,26 @@ impl ChatWidget {
         }
     }
 
+    pub(super) fn replace_reasoning_parts(
+        &mut self,
+        mut summary: Vec<String>,
+        content: Vec<String>,
+    ) {
+        if self.config.show_raw_agent_reasoning {
+            summary.extend(content);
+        }
+        // Empty completions follow some streamed items. Preserve their deltas.
+        if summary.iter().all(String::is_empty) {
+            return;
+        }
+        self.reasoning_buffer.clear();
+        self.reasoning_summary_parts.clear();
+        for part in summary {
+            self.on_reasoning_section_break();
+            self.on_agent_reasoning_delta(part);
+        }
+    }
+
     pub(super) fn on_agent_reasoning_delta(&mut self, delta: String) {
         // Accumulate the current reasoning block for history and activity text.
         self.reasoning_buffer.push_str(&delta);
@@ -316,28 +502,28 @@ impl ChatWidget {
             return;
         }
 
-        self.reasoning_header =
-            latest_summary_line(&self.reasoning_buffer).or(self.reasoning_header.take());
-        let Some(header) = self.reasoning_header.as_deref() else {
+        let changed = self.refresh_reasoning_heading();
+        let Some(header) = &self.reasoning_header else {
             // No usable summary has arrived yet.
             return;
         };
 
         let status = &self.status_state.current_status;
-        if self.status_state.terminal_title_status_kind == TerminalTitleStatusKind::Thinking
-            && status.header == header
+        if !changed
+            && self.status_state.terminal_title_status_kind == TerminalTitleStatusKind::Thinking
+            && status.header == header.text
             && status.details.is_none()
             && status.details_max_lines == STATUS_DETAILS_DEFAULT_MAX_LINES
             && self
                 .bottom_pane
                 .status_widget()
-                .is_none_or(|status| status.header() == header)
+                .is_none_or(|status| status.header() == header.text)
         {
             return;
         }
 
         // Update the shimmer header to the extracted reasoning chunk header.
-        let header = header.to_string();
+        let header = header.clone();
         self.status_state.terminal_title_status_kind = TerminalTitleStatusKind::Thinking;
         if !self.set_status_header(header) {
             self.request_redraw();
@@ -350,11 +536,13 @@ impl ChatWidget {
             self.reasoning_summary_parts
                 .push(std::mem::take(&mut self.reasoning_buffer));
         }
+        let item_id = self.status_state.reasoning_item_id.as_deref();
         self.reasoning_header = self
             .reasoning_summary_parts
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|part| latest_summary_line(part))
+            .find_map(|(index, part)| StatusHeader::from_summary(item_id, index, part))
             .or(self.reasoning_header.take());
         if !self.reasoning_summary_parts.is_empty() {
             let reasoning_parts = std::mem::take(&mut self.reasoning_summary_parts);
@@ -377,7 +565,6 @@ impl ChatWidget {
         // Keep the last useful summary through tools and later empty items.
         self.status_state.reasoning_item_id = None;
         self.status_state.reasoning_resume_turn_id = None;
-        self.status_state.reasoning_recovered_after_refresh = false;
         self.reasoning_summary_parts.clear();
         self.request_redraw();
     }
@@ -402,11 +589,43 @@ impl ChatWidget {
         );
     }
 
+    pub(crate) fn cloud_response_order(&self, (turn, id): &(String, String)) -> Option<i64> {
+        self.transcript
+            .replayed_cloud_text
+            .as_ref()?
+            .get(turn)?
+            .get(id)
+            .map(|(_, position)| *position)
+    }
+
+    pub(crate) fn reconcile_corrected_cloud_copy(
+        &mut self,
+        item: &(String, String),
+        previous: Option<&dyn history_cell::HistoryCell>,
+    ) {
+        if self.transcript.last_agent_copy_item.as_ref() != Some(item) {
+            return;
+        }
+        let agent = previous.and_then(|cell| {
+            cell.as_any()
+                .downcast_ref::<history_cell::AgentMarkdownCell>()
+        });
+        let source = previous.and_then(history_cell::HistoryCell::copy_source);
+        self.transcript.last_agent_copy_item = agent.and_then(|cell| cell.interrupted_item.clone());
+        self.transcript.last_agent_markdown = source.map(|source| {
+            let markdown = if agent.is_some() {
+                parse_assistant_markdown(source, self.config.cwd.as_path()).visible_markdown
+            } else {
+                source.to_owned()
+            };
+            crate::markdown_render::followup_labels(&markdown).into_owned()
+        });
+        self.transcript.last_agent_source = source.map(str::to_owned);
+    }
+
     /// Handle completion of an `AgentMessage` turn item.
     ///
-    /// Commentary completion sets a deferred restore flag so the status row
-    /// returns once stream queues are idle. Final-answer completion (or absent
-    /// phase for legacy models) clears the flag to preserve historical behavior.
+    /// An unphased message can finish while the turn still has work to do.
     pub(super) fn on_agent_message_item_completed(
         &mut self,
         item: AgentMessageItem,
@@ -416,7 +635,10 @@ impl ChatWidget {
         if !from_replay && let Some(questions) = &item.questions {
             self.add_async_questions(&item.id, questions);
         }
-        self.transcript.last_completed_agent_message = Some((turn_id.to_string(), item.id.clone()));
+        if self.transcript.has_replayed_cloud_text(turn_id, &item.id) {
+            return;
+        }
+        let key = (turn_id.to_owned(), item.id.clone());
         let mut message = String::new();
         for content in &item.content {
             match content {
@@ -424,32 +646,173 @@ impl ChatWidget {
             }
         }
         let parsed = parse_assistant_markdown(&message, self.config.cwd.as_path());
-        if from_replay && self.stream_controller.is_none() && !parsed.visible_markdown.is_empty() {
-            self.prepare_assistant_message();
-            self.mark_safety_buffering_agent_message_started();
-            self.bottom_pane.hide_status_indicator();
+        let questions = item.questions.as_deref().unwrap_or_default();
+        let cloud = self.transcript.replayed_cloud_text.is_some();
+        let completing = !cloud || !from_replay || self.transcript.recording_finished_cloud_text;
+        self.transcript.response_order += 1;
+        let mut order = self
+            .transcript
+            .recording_historical_order
+            .unwrap_or(self.transcript.response_order);
+        let mut correcting = self.transcript.last_flushed_agent_message.as_ref() == Some(&key);
+        let mut first_observation = false;
+        if (from_replay || completing || !parsed.visible_markdown.is_empty())
+            && let Some(seen) = &mut self.transcript.replayed_cloud_text
+        {
+            let items = seen.entry(turn_id.to_owned()).or_default();
+            let (partial, position) = items.entry(item.id.clone()).or_insert_with(|| {
+                first_observation = true;
+                ((!completing).then(String::new), order)
+            });
+            correcting |= partial.is_some()
+                && (completing
+                    || (from_replay && self.thread_stream_disconnected && !first_observation));
+            if completing {
+                *partial = None;
+            } else if let Some(prefix) = partial
+                && !prefix.starts_with(&message)
+            {
+                prefix.clone_from(&message);
+            }
+            order = *position;
+        }
+        if cloud && from_replay && !completing && parsed.visible_markdown.is_empty() {
+            if first_observation {
+                self.prepare_assistant_message();
+                self.add_to_history(history_cell::PendingAgentMessageCell(key));
+            }
+            return;
+        }
+        let owns_stream = self.transcript.active_streamed_agent_message.as_ref() == Some(&key);
+        let unrelated_stream = cloud
+            && self.stream_controller.is_some()
+            && self.transcript.active_streamed_agent_message.is_some()
+            && !owns_stream;
+        let unrelated_activity = unrelated_stream
+            || (cloud && order < 0 && !owns_stream)
+            || (cloud
+                && correcting
+                && self.is_agent_turn_running()
+                && self.last_turn_id().is_some_and(|active| active != turn_id));
+        let latest_copy_order = self
+            .transcript
+            .last_agent_copy_item
+            .as_ref()
+            .and_then(|key| self.cloud_response_order(key))
+            .or_else(|| {
+                self.transcript
+                    .committed_turn_response
+                    .as_ref()
+                    .map(|(position, _)| *position)
+            })
+            .or(self.transcript.historical_copy_order);
+        let current_copy = (!correcting
+            || (cloud
+                && order < 0
+                && (self.transcript.last_agent_copy_item.is_some()
+                    || self.transcript.last_agent_source.is_none()))
+            || self.transcript.last_agent_copy_item.as_ref() == Some(&key)
+            || (self.transcript.recovery_order.is_some()
+                && (completing
+                    || self
+                        .transcript
+                        .interrupted_cloud_order
+                        .contains_key(&item.id))
+                && !unrelated_stream
+                && latest_copy_order.is_some_and(|latest| order > latest))
+            || (!unrelated_activity
+                && self.transcript.last_flushed_agent_message.as_ref() == Some(&key)))
+            && latest_copy_order.map_or(
+                order >= 0 || self.transcript.last_agent_source.is_none(),
+                |latest| order >= latest,
+            );
+        if !unrelated_activity && current_copy && (completing || !cloud) {
+            self.transcript.last_completed_agent_message = Some(key.clone());
+        }
+        if correcting && owns_stream && !unrelated_activity {
+            // Commit any resumed stream fragment before replacing all fragments with
+            // the authoritative message. Markdown references can span interruptions.
+            self.flush_answer_stream_with_separator();
+        }
+        let recovered_partial = completing && self.transcript.recovered_cloud_partials.remove(&key);
+        if (from_replay || !questions.is_empty() || correcting || unrelated_activity)
+            && (correcting || !owns_stream || self.stream_controller.is_none())
+            && (!parsed.visible_markdown.is_empty() || correcting)
+        {
+            if !unrelated_activity {
+                self.prepare_assistant_message();
+                self.mark_safety_buffering_agent_message_started();
+                self.bottom_pane.hide_status_indicator();
+            }
             let context = self.thread_id.and_then(|thread_id| {
                 crate::inline_visualization::InlineVisualizationContext::from_config(
                     &self.config,
                     thread_id,
                 )
             });
-            self.add_to_history(
-                history_cell::AgentMarkdownCell::new_with_inline_visualizations(
-                    parsed.visible_markdown.clone(),
-                    self.config.cwd.as_path(),
-                    context,
-                ),
-            );
-            self.handle_stream_finished();
+            let mut cell = history_cell::AgentMarkdownCell::from_parsed_message(
+                parsed.visible_markdown.clone(),
+                message.clone(),
+                self.config.cwd.as_path(),
+                context,
+                questions,
+            )
+            .with_phase(item.phase.clone());
+            if parsed.visible_markdown.is_empty() {
+                cell = cell.with_copy_source(/*source*/ None);
+            }
+            if cloud && (from_replay && !completing || order < 0) {
+                cell.interrupted_item = Some(key.clone());
+            }
+            if cloud && completing {
+                cell.completed_item_id = Some(item.id.clone());
+            }
+            if correcting {
+                self.app_event_tx
+                    .send(AppEvent::CorrectFlushedAgentMessage {
+                        preserve_scrollback: self.thread_stream_disconnected || recovered_partial,
+                        item: key.clone(),
+                        cell,
+                    });
+            } else {
+                self.add_to_history(cell);
+            }
+            if !unrelated_activity {
+                self.handle_stream_finished();
+            }
             self.request_redraw();
-        } else {
-            self.finalize_completed_assistant_message(Some(parsed.visible_markdown.as_str()));
+        } else if !unrelated_activity {
+            if cloud {
+                self.transcript.active_streamed_agent_message = Some(key.clone());
+            }
+            self.finalize_completed_assistant_message(&message, item.phase.clone());
         }
-        if !parsed.visible_markdown.is_empty() {
+        if self.transcript.last_flushed_agent_message.as_ref() == Some(&key) {
+            self.transcript.last_flushed_agent_message = None;
+        }
+        let committed_response = self.transcript.committed_turn_response.take();
+        if !parsed.visible_markdown.is_empty() && current_copy {
             self.transcript
                 .record_agent_markdown(parsed.visible_markdown.clone(), message);
+            self.transcript.last_agent_copy_item = Some(key);
         }
+        let newer = committed_response
+            .as_ref()
+            .is_none_or(|(previous, _)| order >= *previous);
+        self.transcript.committed_turn_response = if completing
+            && !parsed.visible_markdown.is_empty()
+            && newer
+            && self
+                .last_turn_id()
+                .is_none_or(|active_turn| active_turn == turn_id)
+        {
+            Some((
+                order,
+                crate::markdown_render::followup_labels(&parsed.visible_markdown).into_owned(),
+            ))
+        } else {
+            committed_response
+        };
         if !from_replay
             && let Some(cwd) = parsed.last_created_branch_cwd()
             && let Some(thread_id) = self.thread_id
@@ -470,13 +833,18 @@ impl ChatWidget {
                 }
             });
         }
+        if unrelated_activity {
+            return;
+        }
         self.status_state.pending_status_indicator_restore = item.questions.is_some()
             || match item.phase {
-                // Models that don't support preambles only output AgentMessageItems on turn completion.
+                None if self.turn_lifecycle.agent_turn_running && !self.statusline_disconnected => {
+                    true
+                }
                 Some(MessagePhase::FinalAnswer) | None => {
                     !self.input_queue.pending_steers.is_empty()
                 }
-                Some(MessagePhase::Commentary) => true,
+                Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) => true,
             };
         self.maybe_restore_status_indicator_after_stream_idle();
     }
@@ -499,11 +867,10 @@ impl ChatWidget {
 
     /// Runs a commit tick for the current stream queue snapshot.
     ///
-    /// `scope` controls whether this call may commit in smooth mode or only when catch-up
-    /// is currently active. While lines are actively streaming we hide the status row to avoid
-    /// duplicate "in progress" affordances. Restoration is gated separately so we only re-show
-    /// the row after commentary completion once stream queues are idle.
-    pub(super) fn run_commit_tick_with_scope(&mut self, scope: CommitTickScope) {
+    /// `scope` selects paced, catch-up, or replay draining. While lines are actively streaming
+    /// we hide the status row to avoid duplicate "in progress" affordances. We only re-show
+    /// the row after message completion once stream queues are idle.
+    pub(crate) fn run_commit_tick_with_scope(&mut self, scope: CommitTickScope) {
         let now = Instant::now();
         let outcome = run_commit_tick(
             &mut self.adaptive_chunking,

@@ -1,0 +1,766 @@
+//! Prepare conversations through their owning backend before replacing the UI.
+
+use super::backend_sessions::BackendSessions;
+use super::backend_sessions::SessionSlot;
+use super::cloud_switch_wait::ClipboardHandoff;
+use super::cloud_switch_wait::finish_failed_cloud_switch;
+use super::cloud_switch_wait::wait_for_cloud_switch;
+use super::resume_preparation::ResumeSource;
+use super::session_lifecycle::PreparedFreshSession;
+use super::session_lifecycle::ThreadAttachPresentation;
+use super::*;
+use crate::startup_draft::StartupDraftPump;
+use codex_app_server_protocol::ThreadStatus;
+use futures::TryFutureExt;
+
+pub(super) enum NewBackendSession {
+    Fresh {
+        name: Option<String>,
+    },
+    CarryDraft,
+    ChangeCloudEnvironment {
+        source: crate::backend_id::ThreadKey,
+        environment: Option<codex_app_server_client::SavedEnvironment>,
+    },
+}
+
+pub(crate) use super::backend_preferences::BackendPreferenceContext;
+
+impl App {
+    pub(super) async fn release_abandoned_startup(&mut self, backends: &mut BackendSessions) {
+        let Some((owner, thread_id)) = self.threads.overview.unused_startup_thread else {
+            return;
+        };
+        if self.primary_thread_id.is_none_or(|id| id == thread_id)
+            || self.agents_overview.pending_pin_change.is_some()
+            || self.threads.overview.removed_threads.contains(&thread_id)
+        {
+            return;
+        }
+        let Some(slot) = backends.slot(owner) else {
+            return;
+        };
+        let overview = &self.agents_overview;
+        let parked = backends.parked_inputs_mut(slot);
+        if self.side_thread_for_parent(thread_id).is_some()
+            || overview
+                .input_states
+                .get(&thread_id)
+                .or_else(|| parked.get(&thread_id))
+                .is_some_and(ThreadInputState::has_unsent_input)
+            || matches!(self.threads.overview.dispatched_requests.get(&thread_id), Some(requests) if !requests.is_empty())
+            || matches!(overview.pins_by_backend.get(&owner), Some(Some(pins)) if pins.contains(&thread_id))
+            || matches!(self.threads.overview.threads.get(&thread_id), Some(Some(row)) if row.name.is_some() || !row.preview.is_empty() || matches!(row.status, ThreadStatus::Active { .. }))
+        {
+            self.threads.overview.unused_startup_thread = None;
+            return;
+        }
+        parked.remove(&thread_id);
+        self.remove_agents_overview_thread(thread_id);
+        self.agents_overview.input_states.remove(&thread_id);
+        let overview = &mut self.threads.overview;
+        if overview.blank_sessions.remove(&thread_id).is_some() {
+            let server = backends.session_at_mut(slot);
+            self.cancel_cloud_inventory_refresh(server).await;
+            let unsubscribe = server.thread_unsubscribe(thread_id);
+            tokio::spawn(async move {
+                if let Err(error) = unsubscribe.await {
+                    tracing::warn!(%error, "failed to unsubscribe empty startup thread {thread_id}");
+                }
+            });
+            self.discard_thread_local_state(thread_id).await;
+        }
+        self.repaint_agents_overview();
+    }
+
+    pub(super) fn remember_attached_host_project(&mut self, app_server: &AppServerSession) {
+        if !app_server.uses_remote_workspace()
+            && !crate::uses_remote_workspace_or_environment(
+                &self.app_server_target,
+                &self.environment_manager,
+            )
+        {
+            self.backend_preference_context.local_cwd =
+                Some(self.chat_widget.config_ref().cwd.to_path_buf());
+        }
+    }
+
+    pub(super) async fn new_thread_host_preference(&self) -> Option<&str> {
+        let defaults = &self.local_settings.tui.default_hosts;
+        if defaults.is_empty() {
+            return None;
+        }
+        let (project, user) = self.backend_preference_context.scope().await?;
+        defaults.get(&project)?.get(&user).map(String::as_str)
+    }
+
+    pub(super) async fn preferred_cloud_environment(
+        &self,
+        settings: &crate::local_settings::LocalSettings,
+        app_server: &AppServerSession,
+    ) -> Option<codex_app_server_client::SavedEnvironment> {
+        self.backend_preference_context
+            .cloud_environment(settings, &app_server.request_handle())
+            .await
+    }
+
+    pub(super) async fn other_new_session_backend(
+        &self,
+        backends: &BackendSessions,
+    ) -> Option<crate::backend_id::BackendId> {
+        backends
+            .preferred_listening_backend(self.new_thread_host_preference().await)
+            .filter(|owner| *owner != backends.displayed_owner())
+    }
+
+    pub(super) fn backend_draft(&self) -> Option<ThreadId> {
+        if self.voice_owner_thread_id().is_some() || !self.chat_widget.can_choose_new_backend() {
+            return None;
+        }
+        let thread_id = self.current_displayed_thread_id()?;
+        let store = self
+            .threads
+            .thread_event_channels
+            .get(&thread_id)?
+            .store
+            .try_lock()
+            .ok()?;
+        (store.session.is_some() && store.latest_turn_id.is_none()).then_some(thread_id)
+    }
+
+    pub(super) async fn start_new_session_on_other_backend(
+        &mut self,
+        tui: &mut tui::Tui,
+        backends: &mut BackendSessions,
+        owner: crate::backend_id::BackendId,
+        session: NewBackendSession,
+    ) -> Result<(), String> {
+        let previous_thread = self.current_displayed_thread_id();
+        let mut fresh_draft = None;
+        let result = Box::pin(self.switch_to_new_backend_session(
+            tui,
+            backends,
+            owner,
+            session,
+            &mut fresh_draft,
+        ))
+        .await;
+        if let Some(draft) = fresh_draft {
+            let opened_new_session = self.current_displayed_thread_id() != previous_thread;
+            draft
+                .handoff_after_navigation(tui, &mut self.chat_widget, opened_new_session)
+                .await;
+        }
+        result
+    }
+
+    async fn switch_to_new_backend_session(
+        &mut self,
+        tui: &mut tui::Tui,
+        backends: &mut BackendSessions,
+        owner: crate::backend_id::BackendId,
+        session: NewBackendSession,
+        fresh_draft: &mut Option<StartupDraftPump>,
+    ) -> Result<(), String> {
+        let slot = backends
+            .listening_slot(owner)
+            .ok_or("That connection is unavailable. Choose another and try again.")?;
+        if self.windows_sandbox_blocks_thread_switch()
+            || self.reject_pending_permission_root_switch()
+        {
+            return Ok(());
+        }
+        if self.voice_owner_thread_id().is_some() {
+            return Err("End the voice call before switching.".into());
+        }
+        let displayed_thread = self.current_displayed_thread_id();
+        let outgoing_slot = backends.displayed;
+        let switching_backend = owner != backends.displayed_owner();
+        let mut settings = if !switching_backend {
+            self.backend_settings()
+        } else {
+            backends
+                .settings
+                .get(&owner)
+                .cloned()
+                .ok_or("Connection settings are unavailable.")?
+        };
+        if settings.target == AppServerTarget::Cloud && self.chat_widget.thread_id().is_some() {
+            self.remember_attached_host_project(backends.session_at(outgoing_slot));
+        }
+        let preference = if matches!(session, NewBackendSession::CarryDraft)
+            && let Some(key) = backends.preference_key(slot)
+        {
+            self.backend_preference_context
+                .scope()
+                .await
+                .map(|(project, user)| (project, user, key.to_owned()))
+        } else {
+            None
+        };
+        let user_config_path = self.local_settings.user_config_path.clone();
+        let responsive_cloud_switch = settings.target == AppServerTarget::Cloud
+            && !matches!(session, NewBackendSession::Fresh { .. });
+        let cloud_draft = match &session {
+            NewBackendSession::ChangeCloudEnvironment { source, .. } => Some(*source),
+            NewBackendSession::CarryDraft | NewBackendSession::Fresh { .. } => None,
+        };
+        let environment_preference = if cloud_draft.is_some() {
+            self.backend_preference_context.scope().await
+        } else {
+            None
+        };
+        let (name, mut draft, saved_environment) = match session {
+            NewBackendSession::Fresh { name } => {
+                *fresh_draft = Some(StartupDraftPump::for_new_session(
+                    tui,
+                    &settings.local_settings,
+                    settings.config.cwd.as_path(),
+                ));
+                (name, None, None)
+            }
+            NewBackendSession::CarryDraft => (
+                self.chat_widget.thread_name(),
+                (!responsive_cloud_switch).then(|| self.chat_widget.composer_draft_snapshot()),
+                displayed_thread
+                    .and_then(|id| self.threads.overview.draft_cloud_environments.get(&id))
+                    .filter(|(backend, _)| {
+                        settings.target != AppServerTarget::Cloud || *backend == owner
+                    })
+                    .cloned(),
+            ),
+            NewBackendSession::ChangeCloudEnvironment { environment, .. } => (
+                self.chat_widget.thread_name(),
+                None,
+                environment.map(|env| (owner, env)),
+            ),
+        };
+        self.cancel_cloud_inventory_refresh(backends.session_at(slot))
+            .await;
+        let destination = backends.session_at_mut(slot);
+        let clipboard_after_bootstrap = if destination.remote_cwd_override().is_some() {
+            // An explicit remote directory can open the trust prompt after bootstrap.
+            ClipboardHandoff::SettleBeforeNextView
+        } else {
+            ClipboardHandoff::ContinueEditing
+        };
+        let context = self.backend_preference_context.clone();
+        let local_settings = self.local_settings.clone();
+        let handle = destination.request_handle();
+        let bootstrap = async {
+            let saved_environment = match saved_environment {
+                Some(environment) => Some(environment),
+                None if settings.target == AppServerTarget::Cloud && cloud_draft.is_none() => {
+                    context
+                        .cloud_environment(&local_settings, &handle)
+                        .await
+                        .map(|env| (owner, env))
+                }
+                None => None,
+            };
+            let bootstrap = destination
+                .bootstrap_for_new_thread(&settings.config)
+                .await
+                .map_err(|error| format!("Failed to prepare the new conversation: {error}"))?;
+            Ok::<_, String>((bootstrap, saved_environment))
+        };
+        let Some((bootstrap, saved_environment)) = if responsive_cloud_switch {
+            let events = tui.event_stream();
+            wait_for_cloud_switch(self, tui, bootstrap, events, clipboard_after_bootstrap).await
+        } else {
+            StartupDraftPump::run_during_navigation(fresh_draft.as_mut(), tui, bootstrap)
+                .await
+                .map(Some)
+        }?
+        else {
+            return Ok(());
+        };
+        let destination_cwd = settings.config.cwd.to_path_buf();
+        if let Err(control) = self
+            .confirm_directory_trust_for_target(
+                tui,
+                destination,
+                &settings.target,
+                &settings.local_settings,
+                &mut settings.config,
+                &destination_cwd,
+                crate::onboarding::DirectoryTrustOptions {
+                    cancel: displayed_thread
+                        .map(|_| crate::onboarding::TrustCancelAction::CurrentTask),
+                    ..Default::default()
+                },
+                fresh_draft.as_mut(),
+            )
+            .await
+        {
+            if responsive_cloud_switch {
+                let events = tui.event_stream();
+                if finish_failed_cloud_switch(self, tui, events)
+                    .await
+                    .is_break()
+                {
+                    return Ok(());
+                }
+            }
+            if matches!(control, AppRunControl::Exit(_)) {
+                self.app_event_tx.send(AppEvent::Exit(ExitMode::Immediate));
+            }
+            return Ok(());
+        }
+        let loaded = if fresh_draft.is_some() {
+            StartupDraftPump::run_during_navigation(
+                fresh_draft.as_mut(),
+                tui,
+                Box::pin(self.load_new_session_config_from(
+                    destination,
+                    &settings,
+                    destination_cwd,
+                    /*cloud_switch*/ None,
+                )),
+            )
+            .await
+        } else {
+            self.load_new_session_config_from(
+                destination,
+                &settings,
+                destination_cwd,
+                responsive_cloud_switch.then_some(&mut *tui),
+            )
+            .await
+        };
+        let Some((config, local_settings, choices)) =
+            loaded.map_err(|error| format!("Failed to read new session defaults: {error}"))?
+        else {
+            return Ok(());
+        };
+        if let Some(draft) = fresh_draft.as_mut() {
+            draft.apply_settings(&local_settings, config.cwd.as_path());
+        }
+        let host_project_cwd = self.backend_preference_context.local_cwd.clone();
+        let cloud_start = match &saved_environment {
+            Some((backend, env)) if *backend == owner => {
+                crate::app_server_session::CloudThreadStart::Saved(env.id.clone())
+            }
+            _ => crate::app_server_session::CloudThreadStart::Project(host_project_cwd.as_deref()),
+        };
+        let start = destination
+            .start_thread_with_environment(
+                crate::session_start::SessionStartConfig {
+                    local_settings: &local_settings,
+                    config: &config,
+                },
+                crate::app_server_session::ThreadStartChoices::Launch(&choices),
+                /*session_start_source*/ None,
+                /*remote_cwd_override*/ None,
+                /*selected_profile*/ None,
+                cloud_start,
+            )
+            .map_err(|error| format!("Failed to start the new conversation: {error}"));
+        let Some(started) = if responsive_cloud_switch {
+            let events = tui.event_stream();
+            wait_for_cloud_switch(
+                self,
+                tui,
+                start,
+                events,
+                ClipboardHandoff::SettleBeforeNextView,
+            )
+            .await
+        } else {
+            StartupDraftPump::run_during_navigation(fresh_draft.as_mut(), tui, start)
+                .await
+                .map(Some)
+        }?
+        else {
+            return Ok(());
+        };
+        if responsive_cloud_switch {
+            draft = Some(self.chat_widget.composer_draft_snapshot());
+        }
+        let _handoff = if switching_backend {
+            let handoff = self.chat_widget.pause_input_for_resume_handoff();
+            match self.prepare_resume_handoff(tui, handoff).await {
+                Ok(handoff) => Some(handoff),
+                Err(error) => {
+                    if responsive_cloud_switch {
+                        let events = tui.event_stream();
+                        if finish_failed_cloud_switch(self, tui, events)
+                            .await
+                            .is_break()
+                        {
+                            return Ok(());
+                        }
+                    }
+                    return Err(format!("Failed to open the new conversation: {error}"));
+                }
+            }
+        } else {
+            None
+        };
+        let destination_thread = started.session.thread_id;
+        let outgoing_has_queue = self.chat_widget.has_queued_follow_up_messages();
+        if switching_backend {
+            self.switch_backend_context(
+                backends,
+                slot,
+                started.session.thread_id,
+                settings,
+                config.cwd.to_path_buf(),
+                bootstrap,
+            )
+            .await;
+        }
+        let destination = backends.session_at_mut(slot);
+        self.adopt_fresh_session(
+            tui,
+            destination,
+            PreparedFreshSession {
+                started,
+                config,
+                local_settings,
+                saved_cloud_environment: saved_environment.clone(),
+            },
+            if switching_backend {
+                ThreadAttachPresentation::FreshAfterClear
+            } else {
+                ThreadAttachPresentation::FreshWithDraft
+            },
+            /*initial_user_message*/ None,
+            name,
+        )
+        .await;
+        if let Some(source) = cloud_draft
+            && source.backend_id == destination.backend_id()
+            && self.current_displayed_thread_id() == Some(destination_thread)
+        {
+            destination.move_staged_cloud_settings(source.thread_id, destination_thread);
+            self.chat_widget.sync_service_tier_commands();
+            self.chat_widget.refresh_status_surfaces();
+        }
+        if switching_backend {
+            backends.switch_displayed(slot, &mut self.agents_overview.input_states);
+        }
+        if !backends.session_at_mut(slot).uses_remote_workspace()
+            && self.current_displayed_thread_id() == Some(destination_thread)
+        {
+            let cwd = self.config.cwd.to_path_buf();
+            self.review_folder_hooks_after_attach(backends.session_at_mut(slot), cwd)
+                .await;
+        }
+        tui.set_notification_settings(
+            self.local_settings.tui.notification_settings.method,
+            self.local_settings.tui.notification_settings.condition,
+        );
+        if let Some(draft) = draft {
+            if responsive_cloud_switch {
+                self.chat_widget.restore_cloud_switch_draft(draft);
+            } else {
+                self.chat_widget.restore_startup_draft(draft);
+            }
+            // Another Cloud client may have started a turn on the source while we
+            // opened this environment. Keep that thread and its local input accessible.
+            if let Some(thread_id) = displayed_thread
+                && cloud_draft.is_none()
+                && !outgoing_has_queue
+                && self.current_displayed_thread_id() == Some(destination_thread)
+                && self
+                    .threads
+                    .overview
+                    .blank_sessions
+                    .contains_key(&thread_id)
+            {
+                let outgoing = backends.session_at_mut(outgoing_slot);
+                self.cancel_cloud_inventory_refresh(outgoing).await;
+                match self.unsubscribe_idle_thread(outgoing, thread_id).await {
+                    Ok(true) => {
+                        self.threads.overview.blank_sessions.remove(&thread_id);
+                        let input_states = if switching_backend {
+                            backends.parked_inputs_mut(outgoing_slot)
+                        } else {
+                            &mut self.agents_overview.input_states
+                        };
+                        input_states.remove(&thread_id);
+                        self.remove_agents_overview_thread(thread_id);
+                        self.discard_thread_local_state(thread_id).await;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "failed to unsubscribe replaced blank thread {thread_id}")
+                    }
+                }
+            }
+        }
+        if self.current_displayed_thread_id() == Some(destination_thread)
+            && let Some((project, user, key)) = preference
+        {
+            let result = ConfigEditsBuilder::for_config_path(user_config_path.as_path())
+                .with_edits([crate::legacy_core::config::edit::ConfigEdit::SetPath {
+                    segments: vec![
+                        "tui".into(),
+                        "default_hosts".into(),
+                        project.clone(),
+                        user.clone(),
+                    ],
+                    value: toml_edit::value(key.clone()),
+                }])
+                .apply()
+                .await;
+            match result {
+                Ok(()) => {
+                    for settings in std::iter::once(&mut self.local_settings).chain(
+                        backends
+                            .settings
+                            .values_mut()
+                            .map(|settings| &mut settings.local_settings),
+                    ) {
+                        settings
+                            .tui
+                            .default_hosts
+                            .entry(project.clone())
+                            .or_default()
+                            .insert(user.clone(), key.clone());
+                    }
+                }
+                Err(error) => self.chat_widget.add_error_message(format!(
+                    "Switched, but could not save the default for this project: {error}"
+                )),
+            }
+        }
+        if self.current_displayed_thread_id() == Some(destination_thread)
+            && let Some((project, user)) = environment_preference
+        {
+            let segments = vec![
+                "tui".into(),
+                "default_cloud_environments".into(),
+                project.clone(),
+                user.clone(),
+            ];
+            let id = saved_environment
+                .as_ref()
+                .map(|(_, environment)| environment.id.clone());
+            let edit = match &id {
+                Some(id) => crate::legacy_core::config::edit::ConfigEdit::SetPath {
+                    segments,
+                    value: toml_edit::value(id.clone()),
+                },
+                None => crate::legacy_core::config::edit::ConfigEdit::ClearPath { segments },
+            };
+            match ConfigEditsBuilder::for_config_path(user_config_path.as_path())
+                .with_edits([edit])
+                .apply()
+                .await
+            {
+                Ok(()) => {
+                    for settings in std::iter::once(&mut self.local_settings).chain(
+                        backends
+                            .settings
+                            .values_mut()
+                            .map(|settings| &mut settings.local_settings),
+                    ) {
+                        let defaults = &mut settings.tui.default_cloud_environments;
+                        if let Some(id) = &id {
+                            defaults
+                                .entry(project.clone())
+                                .or_default()
+                                .insert(user.clone(), id.clone());
+                        } else if let Some(users) = defaults.get_mut(&project) {
+                            users.remove(&user);
+                            if users.is_empty() {
+                                defaults.remove(&project);
+                            }
+                        }
+                    }
+                }
+                Err(error) => self.chat_widget.add_error_message(format!(
+                    "Switched, but could not save the default for this project: {error}"
+                )),
+            }
+        }
+        tui.frame_requester().schedule_frame();
+        Ok(())
+    }
+
+    // Both create and resume call this after the destination thread is ready.
+    async fn switch_backend_context(
+        &mut self,
+        backends: &mut BackendSessions,
+        destination_slot: SessionSlot,
+        thread_id: ThreadId,
+        settings: super::resume_preparation::BackendSettings,
+        cwd: PathBuf,
+        bootstrap: AppServerBootstrap,
+    ) {
+        let outgoing = backends.displayed_owner();
+        self.saved_openings.abandon();
+        self.capture_session_inputs(outgoing).await;
+        for channel in self.threads.thread_event_channels.values_mut() {
+            channel.backend_id.get_or_insert(outgoing);
+        }
+        backends.settings.insert(outgoing, self.backend_settings());
+        let outgoing_session = backends.session_at_mut(backends.displayed);
+        // Switching backends does not replace the outgoing worker's foreground attachment.
+        // Let its restored turn finish normally while its widget's probe is suspended.
+        if let Some(crate::chatwidget::PendingCloudStatus::CheckingIdle(_, probe)) =
+            &self.chat_widget.pending_cloud_status
+            && let Some(source) = self.current_displayed_thread_id()
+            && let AppServerRequestHandle::Cloud(handle) = outgoing_session.request_handle()
+        {
+            probe.abort();
+            let _ = handle.unsubscribe_if_idle(source.to_string()).await;
+        }
+        self.detach_idle_threads_for_navigation(outgoing_session, thread_id)
+            .await;
+        let destination = backends.session_at_mut(destination_slot);
+        self.save_active_thread_state().await;
+        self.clear_active_thread().await;
+        self.threads.overview.search_matches.clear();
+        self.agents_overview.pending_usage = None;
+        self.reset_agents_overview_usage_for_backend_switch();
+        self.agents_overview.usage_disabled = false;
+        self.app_event_tx = self
+            .app_event_tx
+            .new_scope(self.app_event_tx.app_event_tx.clone());
+        self.app_server_backend_id = Some(destination.backend_id());
+        self.app_server_target = settings.target;
+        self.adopt_runtime_overrides(settings.runtime);
+        self.refresh_transcript_document_links();
+        self.reconnect = Default::default();
+        if let Ok(mut state) = self.agents_overview.view_state.lock() {
+            state.connection_notice = None;
+            state.has_more = self.agents_overview.has_more(&self.backend_registry);
+            state.restart_history_search();
+        }
+        self.rate_limit_hard_stop_generation = self.rate_limit_hard_stop_generation.wrapping_add(1);
+        self.rate_limit_refresh_state.invalidate_recovery();
+        self.account_email_request_id = None;
+        self.file_search.on_user_query(String::new());
+        self.bind_backend_workspace(destination, cwd);
+        self.model_catalog = Arc::new(
+            ModelCatalog::new(bootstrap.available_models, bootstrap.catalog_provider)
+                .for_backend(destination.backend_id(), &mut self.provider_writes)
+                .with_collaboration_modes(bootstrap.collaboration_modes),
+        );
+        self.feedback_audience = bootstrap.feedback_audience;
+        self.chat_widget.requires_openai_auth = bootstrap.requires_openai_auth;
+        self.chat_widget.invalidate_security_setup();
+        self.chat_widget.forget_inherited_quota_provider();
+        self.chat_widget.update_account_state(
+            bootstrap.status_account_display,
+            bootstrap.plan_type,
+            bootstrap.has_chatgpt_account,
+            matches!(bootstrap.auth_mode, Some(TelemetryAuthMode::Chatgpt)),
+        );
+    }
+
+    pub(super) async fn cancel_cloud_inventory_refresh(&mut self, session: &AppServerSession) {
+        let owner = session.backend_id();
+        if (self
+            .agents_overview
+            .active_refresh
+            .is_some_and(|(_, backend)| backend == owner)
+            || self
+                .agents_overview
+                .pending_refresh_backends
+                .contains(&owner))
+            && matches!(session.request_handle(), AppServerRequestHandle::Cloud(_))
+            && let Some(task) = self.cancel_agents_overview_refresh(owner)
+        {
+            // The native worker can release a held list once its caller is dropped.
+            let _ = task.await;
+        }
+    }
+
+    pub(super) fn resume_backend_session<'a>(
+        &'a mut self,
+        tui: &'a mut tui::Tui,
+        backends: &'a mut BackendSessions,
+        target: SessionTarget,
+    ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
+        Box::pin(async move {
+            let displayed_session = backends.displayed;
+            let owner = target.backend_id;
+            let outgoing = backends.displayed_owner();
+            if let Some(registered_owner) = self.backend_registry.owner(target.thread_id)
+                && let Err(error) = target.ensure_backend(registered_owner)
+            {
+                self.add_session_picker_error(error.to_string());
+                return Ok(AppRunControl::Continue);
+            }
+            if owner == outgoing {
+                self.cancel_cloud_inventory_refresh(backends.session_at(displayed_session))
+                    .await;
+                return self
+                    .apply_resume_picker_selection(
+                        tui,
+                        backends.session_at_mut(displayed_session),
+                        SessionSelection::Resume(target),
+                    )
+                    .await;
+            }
+            if self.windows_sandbox_blocks_thread_switch()
+                || self.reject_pending_permission_root_switch()
+            {
+                return Ok(AppRunControl::Continue);
+            }
+            if self.voice_owner_thread_id().is_some() {
+                self.add_session_picker_error("End the voice call before switching.".into());
+                return Ok(AppRunControl::Continue);
+            }
+            let Some(settings) = backends.settings.get(&owner).cloned() else {
+                self.add_session_picker_error(
+                    "Connection settings are unavailable. Open the session picker again.".into(),
+                );
+                return Ok(AppRunControl::Continue);
+            };
+            let Some(destination_slot) = backends.listening_slot(owner) else {
+                self.add_session_picker_error(
+                    "The connection for this conversation is unavailable. Open the session picker again.".into(),
+                );
+                return Ok(AppRunControl::Continue);
+            };
+            let destination = backends.session_at_mut(destination_slot);
+            self.cancel_cloud_inventory_refresh(destination).await;
+            let bootstrap = match self
+                .wait_for_opening_task(tui, destination.bootstrap(&settings.config))
+                .await
+            {
+                Ok(bootstrap) => bootstrap,
+                Err(error) => {
+                    let message = format!("Failed to prepare the conversation: {error}");
+                    self.add_session_picker_error(message);
+                    return Ok(AppRunControl::Continue);
+                }
+            };
+            let prepared = match self
+                .prepare_target_session(tui, destination, &target, ResumeSource::Backend(&settings))
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(control) => return Ok(control),
+            };
+            let handoff = self.chat_widget.pause_input_for_resume_handoff();
+            let _handoff = self.prepare_resume_handoff(tui, handoff).await?;
+            self.switch_backend_context(
+                backends,
+                destination_slot,
+                target.thread_id,
+                settings,
+                prepared.config.cwd.to_path_buf(),
+                bootstrap,
+            )
+            .await;
+            backends.switch_displayed(destination_slot, &mut self.agents_overview.input_states);
+            let destination = backends.session_at_mut(destination_slot);
+            let control = self
+                .activate_prepared_session_after_clear(
+                    tui,
+                    destination,
+                    prepared,
+                    super::session_lifecycle::ResumeOrigin::BackendSwitch,
+                )
+                .await?;
+            tui.frame_requester().schedule_frame();
+            Ok(control)
+        })
+    }
+}

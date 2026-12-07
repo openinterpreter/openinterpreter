@@ -6,17 +6,31 @@ use super::*;
 #[test]
 fn attachment_debug_output_redacts_bytes() {
     let request = UploadRequest {
-        file_name: Some("image.png".to_string()),
-        data: b"secret".to_vec(),
+        thread_id: "thread-1".to_string(),
+        ephemeral: false,
+        content: UploadContent::Image {
+            file_name: Some("image.png".to_string()),
+            tags: HashMap::new(),
+            data: b"secret".to_vec(),
+        },
     };
     let result = UploadResult::Inline {
         bytes: b"secret".to_vec(),
     };
+    let tool_audio = UploadContent::ToolAudio {
+        declared_mime_type: "audio/wav".to_string(),
+        data: b"secret".to_vec(),
+    };
 
     assert_eq!(
-        (format!("{request:?}"), format!("{result:?}")),
         (
-            r#"UploadRequest { file_name: Some("image.png"), data: "<redacted>" }"#.to_string(),
+            format!("{request:?}"),
+            format!("{tool_audio:?}"),
+            format!("{result:?}"),
+        ),
+        (
+            r#"UploadRequest { thread_id: "thread-1", ephemeral: false, content: Image { file_name: Some("image.png"), tags: {}, data: "<redacted>" } }"#.to_string(),
+            r#"ToolAudio { declared_mime_type: "audio/wav", data: "<redacted>" }"#.to_string(),
             r#"Inline { bytes: "<redacted>" }"#.to_string(),
         )
     );
@@ -47,8 +61,13 @@ async fn inline_store_preserves_image_bytes() {
     for (file_name, data) in cases {
         let attachment = InlineAttachmentStore
             .upload(UploadRequest {
-                file_name: Some(file_name.to_string()),
-                data: data.to_vec(),
+                thread_id: "thread-1".to_string(),
+                ephemeral: false,
+                content: UploadContent::Image {
+                    file_name: Some(file_name.to_string()),
+                    tags: HashMap::new(),
+                    data: data.to_vec(),
+                },
             })
             .await
             .expect("inline attachment");
@@ -60,12 +79,37 @@ async fn inline_store_preserves_image_bytes() {
     }
 }
 
-/// The inline store reports file references as missing because it never uploads them.
+/// The inline store preserves tool audio bytes without interpreting them.
+#[tokio::test]
+async fn inline_store_preserves_tool_audio_bytes() {
+    let data = b"RIFF\x04\x00\x00\x00WAVE";
+    let attachment = InlineAttachmentStore
+        .upload(UploadRequest {
+            thread_id: "thread-1".to_string(),
+            ephemeral: false,
+            content: UploadContent::ToolAudio {
+                declared_mime_type: "audio/wav".to_string(),
+                data: data.to_vec(),
+            },
+        })
+        .await
+        .expect("inline attachment");
+    let UploadResult::Inline { bytes } = attachment else {
+        panic!("inline store returned a file reference");
+    };
+
+    assert_eq!(bytes, data);
+}
+
+/// The inline store preserves opaque file references even though it cannot resolve them.
 #[tokio::test]
 async fn inline_store_cannot_resolve_file_references() {
+    assert!(InlineAttachmentStore.is_resolvable("file_123").await);
+
     let error = InlineAttachmentStore
         .resolve(ResolveRequest {
             file_id: "file_123",
+            tags: HashMap::new(),
             download_url_ttl: None,
         })
         .await

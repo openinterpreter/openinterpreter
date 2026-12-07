@@ -1,0 +1,146 @@
+---
+source: core/tests/suite/scenarios_agent_eviction_tests.rs
+expression: "format!(\"{history}\\n\\nResumed worker mailbox:\\n{mailbox}\")"
+---
+Scenario: A parent with no configured environment delegates an API migration, queues a note while the worker is idle, and follows up after idle eviction. The worker temporarily attaches a workspace, then resumes with no environment, its earlier answer, and the unread note. Complete model streams are grouped as parent, then worker.
+
+## Window 1
+-- request 1 (turn) --
+00:additional_tools/developer (2; hash=4d04c69e1cd1dd11):
+        - namespace/functions; hash=f0a225819133ae09
+          - custom/exec
+          - function/wait
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+          - function/wait_agent
+01:message/developer:
+    <MODEL_INSTRUCTIONS>
+02:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
+    <ENVIRONMENT_CONTEXT>
+06:message/user:
+    Run spawn_agent for the API migration.
+-- request 2 (turn) --
+07:function_call/collaboration.spawn_agent:{"fork_turns":"none","message":"Check who owns the API migration.","task_name":"worker"}
+08:function_call_output:{"task_name":"/root/worker"}
+-- request 3 (turn) --
+09:message/user:
+    Run send_message for the API migration.
+-- request 4 (turn) --
+10:function_call/collaboration.send_message:{"message":"Use the new API for the migration.","target":"worker"}
+11:function_call_output:
+12:agent_message
+-- request 5 (turn) --
+13:message/user:
+    Run followup_task for the API migration.
+-- request 6 (turn) --
+14:function_call/collaboration.followup_task:{"message":"Continue the migration with the queued note.","target":"worker"}
+15:function_call_output:
+
+## Window 2 (after request 6: input diverged at item 03)
+-- request 7 (turn) --
+00:additional_tools/developer (2; hash=4d04c69e1cd1dd11):
+        - namespace/functions; hash=f0a225819133ae09
+          - custom/exec
+          - function/wait
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+          - function/wait_agent
+01:message/developer:
+    <MODEL_INSTRUCTIONS>
+02:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - message_user: Ask the user questions.
+        </tools>
+03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
+    <MULTI_AGENT_MODE>
+05:message/user:
+    <ENVIRONMENT_CONTEXT>
+06:agent_message
+-- request 8 (turn) --
+07:function_call/client_echo:{"message":"Mira owns the API migration."}
+08:function_call_output:Mira owns the API migration.
+09:message/user:
+    <ENVIRONMENT_CONTEXT>
+-- request 9 (turn) --
+10:message/assistant:
+    Mira owns the API migration.
+11:message/user:
+    <ENVIRONMENT_CONTEXT>
+12:agent_message
+13:agent_message
+-- request 10 (turn) --
+14:function_call/client_echo:{"message":"I will continue with Mira using the new API."}
+15:function_call_output:I will continue with Mira using the new API.
+16:message/user:
+    <ENVIRONMENT_CONTEXT>
+
+Resumed worker mailbox:
+[
+  {
+    "author": "/root",
+    "content": [
+      {
+        "text": "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n",
+        "type": "input_text"
+      },
+      {
+        "encrypted_content": "Check who owns the API migration.",
+        "type": "encrypted_content"
+      }
+    ],
+    "recipient": "/root/worker",
+    "type": "agent_message"
+  },
+  {
+    "author": "/root",
+    "content": [
+      {
+        "text": "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n",
+        "type": "input_text"
+      },
+      {
+        "encrypted_content": "Use the new API for the migration.",
+        "type": "encrypted_content"
+      }
+    ],
+    "recipient": "/root/worker",
+    "type": "agent_message"
+  },
+  {
+    "author": "/root",
+    "content": [
+      {
+        "text": "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n",
+        "type": "input_text"
+      },
+      {
+        "encrypted_content": "Continue the migration with the queued note.",
+        "type": "encrypted_content"
+      }
+    ],
+    "recipient": "/root/worker",
+    "type": "agent_message"
+  }
+]

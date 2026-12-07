@@ -1,3 +1,4 @@
+use super::auth::request_client;
 use super::pairing_unavailable_error;
 use super::protocol::RemoteControlPairingStatusRequest;
 use super::protocol::RemoteControlPairingStatusResponse as BackendRemoteControlPairingStatusResponse;
@@ -6,11 +7,10 @@ use super::protocol::StartRemoteControlPairingRequest;
 use super::protocol::StartRemoteControlPairingResponse;
 use super::server_api::RemoteControlServerRequestError;
 use super::server_api::retry_after_with_jitter;
-use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use codex_app_server_protocol::RemoteControlPairingStartResponse;
 use codex_app_server_protocol::RemoteControlPairingStatusResponse;
-use codex_login::default_client::create_client_without_request_logging;
+use codex_http_client::HttpClientFactory;
 use codex_state::RemoteControlEnrollmentRecord;
 use codex_state::StateRuntime;
 use std::io;
@@ -23,10 +23,6 @@ use tracing::warn;
 const REMOTE_CONTROL_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const REMOTE_CONTROL_RESPONSE_BODY_MAX_BYTES: usize = 4096;
 const REMOTE_CONTROL_SERVER_TOKEN_REFRESH_SKEW_SECS: i64 = 5 * 60;
-
-const REQUEST_ID_HEADER: &str = "x-request-id";
-const OAI_REQUEST_ID_HEADER: &str = "x-oai-request-id";
-const CF_RAY_HEADER: &str = "cf-ray";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RemoteControlEnrollment {
@@ -50,6 +46,7 @@ pub(super) enum RemoteControlServerTokenRefreshRequirement {
 impl RemoteControlEnrollment {
     pub(super) async fn start_pairing(
         &self,
+        http_client_factory: &HttpClientFactory,
         request: StartRemoteControlPairingRequest,
     ) -> io::Result<RemoteControlPairingStartResponse> {
         if self.server_token_refresh_requirement()
@@ -62,23 +59,25 @@ impl RemoteControlEnrollment {
             .as_deref()
             .ok_or_else(pairing_unavailable_error)?;
 
-        let response = create_client_without_request_logging()
+        let response = request_client(http_client_factory, &self.remote_control_target.pair_url)
+            .await?
             .post(&self.remote_control_target.pair_url)
             .timeout(REMOTE_CONTROL_PAIRING_TIMEOUT)
             .bearer_auth(remote_control_token)
             .json(&request)
             .send()
             .await
-            .map_err(|err| {
-                io::Error::other(format!(
-                    "failed to start remote control pairing at `{}`: {err}",
-                    self.remote_control_target.pair_url
-                ))
-            })?;
-        let headers = response.headers().clone();
+            .map_err(super::auth::request_error)?;
+        let headers = response.codex_headers().copy_request_id_headers();
+        let ids = headers.request_id_summary();
         let status = response.status();
-        let retry_at = retry_after_with_jitter(&headers, OffsetDateTime::now_utc());
+        let retry_at = retry_after_with_jitter(response.headers(), OffsetDateTime::now_utc());
         let body = response.bytes().await.map_err(|err| {
+            if matches!(err, codex_http_client::HttpError::Policy(_))
+                && !(retry_at.is_some() && matches!(status.as_u16(), 429 | 503))
+            {
+                return super::auth::request_error(err);
+            }
             pairing_response_error(
                 format!(
                     "failed to read remote control pairing response from `{}`: {err}",
@@ -98,9 +97,8 @@ impl RemoteControlEnrollment {
             };
             return Err(pairing_response_error(
                 format!(
-                    "remote control pairing failed at `{}`: HTTP {status}, {}, body: {body_preview}",
+                    "remote control pairing failed at `{}`: HTTP {status}, request IDs: {ids}, body: {body_preview}",
                     self.remote_control_target.pair_url,
-                    format_headers(&headers)
                 ),
                 status,
                 retry_at,
@@ -111,9 +109,8 @@ impl RemoteControlEnrollment {
         let pairing = serde_json::from_slice::<StartRemoteControlPairingResponse>(&body).map_err(
             |err| {
                 io::Error::other(format!(
-                    "failed to parse remote control pairing response from `{}`: HTTP {status}, {}, body: {body_preview}, decode error: {err}",
+                    "failed to parse remote control pairing response from `{}`: HTTP {status}, request IDs: {ids}, body: {body_preview}, decode error: {err}",
                     self.remote_control_target.pair_url,
-                    format_headers(&headers)
                 ))
             },
         )?;
@@ -135,9 +132,8 @@ impl RemoteControlEnrollment {
                 io::Error::new(
                     ErrorKind::InvalidData,
                     format!(
-                        "failed to parse remote control pairing response from `{}`: HTTP {status}, {}, body: {body_preview}, expires_at parse error: {err}",
+                        "failed to parse remote control pairing response from `{}`: HTTP {status}, request IDs: {ids}, body: {body_preview}, expires_at parse error: {err}",
                         self.remote_control_target.pair_url,
-                        format_headers(&headers)
                     ),
                 )
             })?
@@ -153,6 +149,7 @@ impl RemoteControlEnrollment {
 
     pub(super) async fn pairing_status(
         &self,
+        http_client_factory: &HttpClientFactory,
         request: RemoteControlPairingStatusRequest,
     ) -> io::Result<RemoteControlPairingStatusResponse> {
         if self.server_token_refresh_requirement()
@@ -165,23 +162,28 @@ impl RemoteControlEnrollment {
             .as_deref()
             .ok_or_else(pairing_unavailable_error)?;
 
-        let response = create_client_without_request_logging()
-            .post(&self.remote_control_target.pair_status_url)
-            .timeout(REMOTE_CONTROL_PAIRING_TIMEOUT)
-            .bearer_auth(remote_control_token)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|err| {
-                io::Error::other(format!(
-                    "failed to check remote control pairing status at `{}`: {err}",
-                    self.remote_control_target.pair_status_url
-                ))
-            })?;
-        let headers = response.headers().clone();
+        let response = request_client(
+            http_client_factory,
+            &self.remote_control_target.pair_status_url,
+        )
+        .await?
+        .post(&self.remote_control_target.pair_status_url)
+        .timeout(REMOTE_CONTROL_PAIRING_TIMEOUT)
+        .bearer_auth(remote_control_token)
+        .json(&request)
+        .send()
+        .await
+        .map_err(super::auth::request_error)?;
+        let headers = response.codex_headers().copy_request_id_headers();
+        let ids = headers.request_id_summary();
         let status = response.status();
-        let retry_at = retry_after_with_jitter(&headers, OffsetDateTime::now_utc());
+        let retry_at = retry_after_with_jitter(response.headers(), OffsetDateTime::now_utc());
         let body = response.bytes().await.map_err(|err| {
+            if matches!(err, codex_http_client::HttpError::Policy(_))
+                && !(retry_at.is_some() && matches!(status.as_u16(), 429 | 503))
+            {
+                return super::auth::request_error(err);
+            }
             pairing_response_error(
                 format!(
                     "failed to read remote control pairing status response from `{}`: {err}",
@@ -201,9 +203,8 @@ impl RemoteControlEnrollment {
             };
             return Err(pairing_response_error(
                 format!(
-                    "remote control pairing status failed at `{}`: HTTP {status}, {}, body: {body_preview}",
+                    "remote control pairing status failed at `{}`: HTTP {status}, request IDs: {ids}, body: {body_preview}",
                     self.remote_control_target.pair_status_url,
-                    format_headers(&headers)
                 ),
                 status,
                 retry_at,
@@ -214,9 +215,8 @@ impl RemoteControlEnrollment {
         let response = serde_json::from_slice::<BackendRemoteControlPairingStatusResponse>(&body)
             .map_err(|err| {
                 io::Error::other(format!(
-                    "failed to parse remote control pairing status response from `{}`: HTTP {status}, {}, body: {body_preview}, decode error: {err}",
+                    "failed to parse remote control pairing status response from `{}`: HTTP {status}, request IDs: {ids}, body: {body_preview}, decode error: {err}",
                     self.remote_control_target.pair_status_url,
-                    format_headers(&headers)
                 ))
             })?;
         Ok(RemoteControlPairingStatusResponse {
@@ -450,19 +450,6 @@ fn redact_remote_control_response_body(body: &str) -> String {
         }
     }
     body_json.to_string()
-}
-
-pub(crate) fn format_headers(headers: &HeaderMap) -> String {
-    let request_id_str = headers
-        .get(REQUEST_ID_HEADER)
-        .or_else(|| headers.get(OAI_REQUEST_ID_HEADER))
-        .map(|value| value.to_str().unwrap_or("<invalid utf-8>").to_owned())
-        .unwrap_or_else(|| "<none>".to_owned());
-    let cf_ray_str = headers
-        .get(CF_RAY_HEADER)
-        .map(|value| value.to_str().unwrap_or("<invalid utf-8>").to_owned())
-        .unwrap_or_else(|| "<none>".to_owned());
-    format!("request-id: {request_id_str}, cf-ray: {cf_ray_str}")
 }
 
 #[cfg(test)]
@@ -710,7 +697,11 @@ mod tests {
         let err = enroll_remote_control_server(
             &remote_control_target,
             &RemoteControlConnectionAuth {
-                auth_provider: codex_model_provider::unauthenticated_auth_provider(),
+                http_client_factory: codex_http_client::HttpClientFactory::new(
+                    codex_http_client::OutboundProxyPolicy::ReqwestDefault,
+                ),
+                auth: codex_login::CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+                runtime_auth: None,
                 account_id: "account_id".to_string(),
             },
             "11111111-1111-4111-8111-111111111111",
@@ -723,7 +714,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "failed to parse remote control server enrollment response from `{enroll_url}`: HTTP 200 OK, request-id: <none>, cf-ray: <none>, body: {expected_body}, decode error: missing field `remote_control_token` at line 1 column {}",
+                "failed to parse remote control server enrollment response from `{enroll_url}`: HTTP 200 OK, request IDs: none, body: {expected_body}, decode error: missing field `remote_control_token` at line 1 column {}",
                 expected_body.len()
             )
         );

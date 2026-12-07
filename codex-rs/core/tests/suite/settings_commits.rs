@@ -8,6 +8,7 @@ use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_history::RolloutItem;
 use codex_history::RolloutLine;
+use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadHistoryMode;
@@ -21,7 +22,7 @@ use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::submit_thread_settings;
 use core_test_support::test_codex::TestCodex;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
@@ -35,7 +36,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 const INITIAL_MODEL: &str = "gpt-5.4";
-const COMMITTED_MODEL: &str = "gpt-5.2";
+pub(super) const COMMITTED_MODEL: &str = "gpt-5.2";
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn assert_checkpoints(test: &TestCodex, expected: &[ThreadSettingsSnapshot]) -> Result<()> {
@@ -47,9 +48,10 @@ fn assert_checkpoints(test: &TestCodex, expected: &[ThreadSettingsSnapshot]) -> 
     let snapshots: Vec<_> = rollout
         .into_iter()
         .filter_map(|line| match line.item {
-            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(applied))
-                if applied.thread_id == Some(test.session_configured.thread_id) =>
-            {
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(applied),
+                ..
+            } if applied.thread_id == Some(test.session_configured.thread_id) => {
                 Some(applied.thread_settings)
             }
             _ => None,
@@ -62,7 +64,7 @@ fn assert_checkpoints(test: &TestCodex, expected: &[ThreadSettingsSnapshot]) -> 
 #[test_case(ThreadHistoryMode::Legacy; "legacy")]
 #[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn initial_plugin_ids_use_turn_context_without_extra_settings_checkpoints(
+async fn initial_settings_include_plugin_ids_without_duplicate_checkpoints(
     history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -86,7 +88,7 @@ async fn initial_plugin_ids_use_turn_context_without_extra_settings_checkpoints(
         .codex
         .start_turn_if_idle(TurnInputRequest::user_input(Vec::new()))
         .await?;
-    let StartIfIdleSubmission::Started { turn_id } = submission else {
+    let StartIfIdleSubmission::Started { turn_id, .. } = submission else {
         panic!("expected an accepted first turn, got {submission:?}");
     };
     wait_for_event(
@@ -95,7 +97,8 @@ async fn initial_plugin_ids_use_turn_context_without_extra_settings_checkpoints(
     )
     .await;
     test.codex.flush_rollout().await?;
-    assert_checkpoints(&test, &[])?;
+    let mut expected = vec![test.codex.thread_settings_snapshot().await];
+    assert_checkpoints(&test, &expected)?;
     let rollout_path = test.codex.rollout_path().expect("rollout path");
     let (items, _, parse_errors) =
         codex_rollout::RolloutRecorder::load_rollout_items(&rollout_path).await?;
@@ -124,8 +127,9 @@ async fn initial_plugin_ids_use_turn_context_without_extra_settings_checkpoints(
         },
     )
     .await?;
-    let expected = vec![test.codex.thread_settings_snapshot().await];
-    assert!(expected[0].disabled_plugin_ids.is_empty());
+    let cleared = test.codex.thread_settings_snapshot().await;
+    assert!(cleared.disabled_plugin_ids.is_empty());
+    expected.push(cleared);
     test.codex.flush_rollout().await?;
     assert_checkpoints(&test, &expected)?;
     let response =
@@ -138,8 +142,8 @@ async fn initial_plugin_ids_use_turn_context_without_extra_settings_checkpoints(
     Ok(())
 }
 
-struct PauseAfterCommit {
-    gate: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
+pub(super) struct PauseAfterCommit {
+    pub(super) gate: Mutex<Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>>,
 }
 
 impl ConfigContributor<Config> for PauseAfterCommit {
@@ -203,6 +207,7 @@ async fn settings_notifications_keep_their_commit_across_postcommit_work(
     initial.disabled_plugin_ids = None;
     let thread_settings = ThreadSettingsOverrides {
         model: Some(COMMITTED_MODEL.to_string()),
+        approval_policy: Some(AskForApproval::Never),
         disabled_plugin_ids: Some(vec!["slack@openai".to_string()]),
         ..Default::default()
     };
@@ -220,13 +225,18 @@ async fn settings_notifications_keep_their_commit_across_postcommit_work(
                             .with_thread_settings(thread_settings),
                         )
                         .await?;
-                    let TurnInputSubmission::Started { turn_id } = result else {
+                    let TurnInputSubmission::Started { turn_id, .. } = result else {
                         panic!("expected a new turn, got {result:?}");
                     };
                     Ok(turn_id)
                 }
                 SettingsOperation::Standalone => {
-                    codex.submit(Op::ThreadSettings { thread_settings }).await
+                    codex
+                        .submit(Op::ThreadSettings {
+                            thread_settings,
+                            reply: None,
+                        })
+                        .await
                 }
             }
         }
@@ -284,6 +294,28 @@ async fn settings_notifications_keep_their_commit_across_postcommit_work(
         expected_request_model
     );
     assert_eq!(test.codex.thread_settings_snapshot().await, restored);
+    test.codex.flush_rollout().await?;
+    let rollout_path = test.codex.rollout_path().expect("rollout path");
+    let (items, _, parse_errors) =
+        codex_rollout::RolloutRecorder::load_rollout_items(&rollout_path).await?;
+    assert_eq!(parse_errors, 0);
+    let latest_settings = items.iter().rev().find_map(|item| match item {
+        RolloutItem::TurnContext(context) => {
+            Some((context.model.as_str(), context.approval_policy))
+        }
+        RolloutItem::EventMsg {
+            event: EventMsg::ThreadSettingsApplied(applied),
+            ..
+        } => Some((
+            applied.thread_settings.model.as_str(),
+            applied.thread_settings.approval_policy,
+        )),
+        _ => None,
+    });
+    assert_eq!(
+        latest_settings,
+        Some((restored.model.as_str(), restored.approval_policy))
+    );
     Ok(())
 }
 
@@ -329,7 +361,7 @@ async fn compaction_checkpoints_settings_changed_during_its_model_request() -> R
     submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
-            environments: Some(local_selections(updated_cwd_path.clone())),
+            environments: Some(local_requests(updated_cwd_path.clone())),
             model: Some(COMMITTED_MODEL.to_string()),
             disabled_plugin_ids: Some(vec!["slack@openai".to_string()]),
             ..Default::default()
@@ -357,9 +389,10 @@ async fn compaction_checkpoints_settings_changed_during_its_model_request() -> R
         .iter()
         .skip_while(|line| !matches!(line.item, RolloutItem::Compacted(_)))
         .find_map(|line| match &line.item {
-            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(applied)) => {
-                Some((applied.thread_id, &applied.thread_settings))
-            }
+            RolloutItem::EventMsg {
+                event: EventMsg::ThreadSettingsApplied(applied),
+                ..
+            } => Some((applied.thread_id, &applied.thread_settings)),
             _ => None,
         });
     assert_eq!(

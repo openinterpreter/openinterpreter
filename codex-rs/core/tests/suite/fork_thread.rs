@@ -8,6 +8,7 @@ use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
 use codex_history::RolloutItem;
 use codex_protocol::ThreadId;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::EventMsg;
@@ -16,6 +17,10 @@ use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_protocol::user_input::UserInput;
+use codex_thread_store::InMemoryThreadStore;
+use codex_thread_store::InheritedHistoryVisibility;
+use codex_thread_store::PreparedFork;
+use codex_thread_store::ThreadStoreCreatePreparation;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::sse;
@@ -23,11 +28,150 @@ use core_test_support::skip_if_no_network;
 use core_test_support::submit_thread_settings;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use pretty_assertions::assert_eq;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_fork_passes_inherited_history_visibility_to_store() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+    let prepared = PreparedFork::with_source_revalidation(
+        test.session_configured.thread_id,
+        /*history_base*/ None,
+        Arc::new(Vec::new()),
+    );
+
+    let result = test
+        .thread_manager
+        .fork_prepared_thread(
+            test.start_thread_options().await,
+            prepared,
+            InheritedHistoryVisibility::ModelContextOnly,
+        )
+        .await;
+
+    match result {
+        Err(error) => assert!(matches!(
+            error.details(),
+            CodexErrorDetails::UnsupportedOperation(message)
+                if message == "model_context_only_inherited_history is not supported yet"
+        )),
+        Ok(_) => anyhow::bail!("expected local thread store to reject hidden inherited history"),
+    }
+    Ok(())
+}
+
+/// A supplied creation preparation must select the prepared store path instead of silently
+/// repeating ordinary thread creation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prepared_fork_uses_prepared_store_creation() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let test = test_codex().build_with_auto_env(&server).await?;
+    let prepared = PreparedFork::with_source_revalidation(
+        test.session_configured.thread_id,
+        /*history_base*/ None,
+        Arc::new(Vec::new()),
+    );
+    let mut options = test.start_thread_options().await;
+    options.create_preparation = Some(ThreadStoreCreatePreparation::new(()));
+
+    let Err(error) = test
+        .thread_manager
+        .fork_prepared_thread(options, prepared, InheritedHistoryVisibility::Full)
+        .await
+    else {
+        anyhow::bail!("prepared fork unexpectedly used ordinary thread creation");
+    };
+    assert!(
+        matches!(
+            error.details(),
+            CodexErrorDetails::UnsupportedOperation(message)
+                if message == "create_thread_with_preparation is not supported yet"
+        ),
+        "unexpected prepared fork error: {error}"
+    );
+    Ok(())
+}
+
+/// A prepared fork must pass its resolved boundary turn to the thread-store backend creating the
+/// child, so remote stores do not have to rediscover it.
+#[tokio::test]
+async fn prepared_fork_passes_boundary_turn_to_store() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let store = Arc::new(InMemoryThreadStore::default());
+    let test = test_codex()
+        .with_thread_store(store.clone())
+        .build_with_auto_env(&server)
+        .await?;
+    let expected_turn_id = "turn-at-fork-boundary".to_string();
+    let mut prepared = PreparedFork::with_source_revalidation(
+        test.session_configured.thread_id,
+        /*history_base*/ None,
+        Arc::new(Vec::new()),
+    );
+    prepared.last_inherited_turn_id = Some(expected_turn_id.clone());
+
+    let child = test
+        .thread_manager
+        .fork_prepared_thread(
+            test.start_thread_options().await,
+            prepared,
+            InheritedHistoryVisibility::Full,
+        )
+        .await?;
+    let create_params = store
+        .created_thread_params(child.thread_id)
+        .await
+        .expect("child creation parameters");
+
+    assert_eq!(create_params.last_inherited_turn_id, Some(expected_turn_id));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ephemeral_start_and_fork_skip_stored_title_lookup() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = MockServer::start().await;
+    let store = Arc::new(InMemoryThreadStore::default());
+    let mut test = test_codex()
+        .with_thread_store(store.clone())
+        .build_with_auto_env(&server)
+        .await?;
+    test.config.ephemeral = true;
+    let reads_before = store.calls().await.read_thread;
+
+    test.thread_manager
+        .start_thread(test.start_thread_options().await)
+        .await?;
+    assert_eq!(store.calls().await.read_thread, reads_before);
+
+    test.thread_manager
+        .fork_thread_from_history(
+            ForkSnapshot::Interrupted,
+            test.start_thread_options().await,
+            InitialHistory::Resumed(ResumedHistory {
+                history_revision: None,
+                conversation_id: test.session_configured.thread_id,
+                history: Arc::new(Vec::new()),
+                rollout_path: None,
+            }),
+        )
+        .await?;
+
+    assert_eq!(store.calls().await.read_thread, reads_before);
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_thread_twice_drops_to_first_message() {
@@ -101,7 +245,7 @@ async fn fork_thread_twice_drops_to_first_message() {
         thread: codex_fork1,
         ..
     } = thread_manager
-        .fork_thread(
+        .fork_legacy_thread(
             ForkSnapshot::TruncateBeforeNthUserMessage(1),
             codex_core::StartThreadOptions::new(config_for_fork.clone()),
             base_path.clone(),
@@ -128,7 +272,7 @@ async fn fork_thread_twice_drops_to_first_message() {
         thread: codex_fork2,
         ..
     } = thread_manager
-        .fork_thread(
+        .fork_legacy_thread(
             ForkSnapshot::TruncateBeforeNthUserMessage(0),
             codex_core::StartThreadOptions::new(config_for_fork.clone()),
             fork1_path.clone(),
@@ -186,6 +330,7 @@ async fn fork_thread_restores_history_selection_and_preserves_explicit_clear() -
     )
     .await?;
     let history = InitialHistory::Resumed(ResumedHistory {
+        history_revision: None,
         conversation_id: test.session_configured.thread_id,
         history: Arc::new(vec![thread_settings_applied_item(
             test.session_configured.thread_id,
@@ -290,7 +435,7 @@ async fn assert_copied_fork_persists_inherited_history(history_mode: ThreadHisto
     let source_meta = codex_rollout::read_session_meta_line(source_path.as_path())
         .await
         .expect("read source session metadata");
-    let mut supplied_history = vec![RolloutItem::SessionMeta(source_meta)];
+    let mut supplied_history = vec![RolloutItem::SessionMeta(Box::new(source_meta))];
     supplied_history.extend(source_items.iter().cloned());
     let NewThread {
         thread: forked_thread,
@@ -300,6 +445,7 @@ async fn assert_copied_fork_persists_inherited_history(history_mode: ThreadHisto
             ForkSnapshot::Interrupted,
             codex_core::StartThreadOptions::new(test.config.clone()),
             InitialHistory::Resumed(ResumedHistory {
+                history_revision: None,
                 conversation_id: test.session_configured.thread_id,
                 history: Arc::new(supplied_history),
                 rollout_path: None,

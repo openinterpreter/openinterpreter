@@ -11,7 +11,7 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
 
-fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+pub(super) fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
     buffer
         .content()
         .chunks(usize::from(buffer.area.width))
@@ -38,6 +38,81 @@ async fn press_key(
         TuiEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)),
     )
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interleaved_notices_preserve_the_answer_in_transcript_and_reflow() -> Result<()> {
+    let mut screens = Vec::new();
+    for trailing_error in [false, true] {
+        let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        app.transcript_cells = vec![
+            Arc::new(AgentMarkdownCell::new(
+                "Earlier answer".into(),
+                &app.config.cwd,
+            )),
+            Arc::new(AgentMessageCell::new(
+                vec!["Introduction".into()],
+                /*is_first_line*/ true,
+            )),
+            // Visible in Ctrl+T but hidden in native scrollback.
+            Arc::new(history_cell::new_warning_event("Diagnostic".into())),
+        ];
+        let error = Arc::new(history_cell::new_error_event(
+            "Failed to paste image: no image on clipboard".into(),
+        ));
+        let tail = Arc::new(AgentMessageCell::new(
+            vec!["Conclusion".into()],
+            /*is_first_line*/ false,
+        ));
+        let last: [Arc<dyn HistoryCell>; 2] = if trailing_error {
+            [tail, error]
+        } else {
+            [error, tail]
+        };
+        app.transcript_cells.extend(last);
+        app.open_transcript_overlay(&mut tui);
+        app.handle_consolidate_agent_message(
+            &mut tui,
+            AgentMarkdownCell::new("Introduction\n\nConclusion".into(), &app.config.cwd),
+            /*emitted_cells*/ 2,
+            ConsolidationScrollbackReflow::IfResizeReflowRan,
+            /*deferred_history_cell*/ None,
+        )?;
+
+        // Only a visible notice between fragments warrants clearing native scrollback.
+        assert_eq!(app.transcript_reflow.has_pending_reflow(), !trailing_error);
+        for width in [80, 60, 80] {
+            let rendered = app.render_transcript_lines_for_reflow(width);
+            let lines = rendered
+                .lines
+                .iter()
+                .map(rendered_line_text)
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                lines,
+                [
+                    "• Earlier answer",
+                    "• Introduction",
+                    "  Conclusion",
+                    "■ Failed to paste image: no image on clipboard",
+                ]
+            );
+        }
+        let area = Rect::new(
+            /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 16,
+        );
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let Some(Overlay::Transcript(overlay)) = &mut app.overlay else {
+            panic!("viewer closed")
+        };
+        overlay.render(area, &mut buffer);
+        screens.push(buffer_text(&buffer));
+    }
+    assert_eq!(screens[0], screens[1]);
+    insta::assert_snapshot!(screens[0]);
     Ok(())
 }
 
@@ -224,12 +299,11 @@ async fn transcript_flag_off_preserves_viewer_and_backtracking() -> Result<()> {
     let keymap_config = toml::from_str("[composer]\nsubmit = [\"ctrl-x enter\"]")?;
     app.keymap =
         crate::keymap::RuntimeKeymap::from_config(&keymap_config).expect("valid composer chord");
-    app.chat_widget
-        .apply_keymap_update(keymap_config, &app.keymap);
+    app.update_chat_keymap(keymap_config);
     let mut app_server = start_config_write_test_app_server(&app).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
-    app.chat_widget.handle_thread_session(session);
+    app.configure_test_session(session);
     app.transcript_cells = ["first", "second"]
         .map(|message| {
             Arc::new(UserHistoryCell {
@@ -237,7 +311,7 @@ async fn transcript_flag_off_preserves_viewer_and_backtracking() -> Result<()> {
                 text_elements: Vec::new(),
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
-                spoken: false,
+                presentation: Default::default(),
             }) as Arc<dyn HistoryCell>
         })
         .to_vec();
@@ -307,7 +381,7 @@ async fn transcript_flag_off_preserves_viewer_and_backtracking() -> Result<()> {
     Ok(())
 }
 
-async fn assert_transcript_close_repaints_inline_draft(mut app: App) -> Result<()> {
+async fn assert_transcript_close_repaints_inline_draft(mut app: Box<App>) -> Result<()> {
     let mut app_server = start_config_write_test_app_server(&app).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.chat_widget.insert_str("EDGE-DRAFT-MUST-SURVIVE");
@@ -338,13 +412,7 @@ async fn assert_transcript_close_repaints_inline_draft(mut app: App) -> Result<(
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
         .await?;
     assert!(!app.transcript_reflow.has_pending_reflow());
-    assert_eq!(
-        app.last_rendered_history_tail
-            .as_ref()
-            .expect("inline history reflowed")
-            .lines,
-        deferred_history
-    );
+    assert!(app.deferred_history_lines.is_empty());
 
     insta::assert_snapshot!(
         "transcript_close_restores_inline_draft",

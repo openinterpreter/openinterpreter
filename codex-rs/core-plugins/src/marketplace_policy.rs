@@ -21,10 +21,12 @@ use codex_config::RequirementSource;
 use codex_config::types::MarketplaceConfig;
 use codex_config::types::MarketplaceSourceType;
 use codex_config::types::PluginConfig;
+use codex_config::types::PluginsConfigToml;
 use codex_plugin::PluginId;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path::paths_match_after_normalization;
 use regex::Regex;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -211,47 +213,78 @@ pub(crate) fn policy_filtered_plugin_config(
     config_layer_stack: &ConfigLayerStack,
     codex_home: &Path,
 ) -> Option<toml::Value> {
-    let mut effective_config = config_layer_stack.effective_config();
-    if effective_config.get("plugins").is_none() && effective_config.get("marketplaces").is_none() {
+    let mut config = config_layer_stack.effective_config();
+    if config.get("plugins").is_none() && config.get("marketplaces").is_none() {
         return None;
     }
-    let policy = MarketplacePolicy::from_requirements(config_layer_stack.requirements());
-    let allowed_marketplace_names =
-        allowed_configured_marketplace_names_with_policy(&effective_config, &policy, codex_home);
-    let configured_marketplace_names = effective_config
-        .get("marketplaces")
-        .and_then(toml::Value::as_table)
-        .map(|marketplaces| marketplaces.keys().cloned().collect::<HashSet<_>>())
-        .unwrap_or_default();
-
-    if let Some(marketplaces) = effective_config
+    let filter =
+        PluginMarketplaceFilter::new(&config, config_layer_stack.requirements(), codex_home);
+    if let Some(marketplaces) = config
         .get_mut("marketplaces")
         .and_then(toml::Value::as_table_mut)
     {
-        marketplaces
-            .retain(|marketplace_name, _| allowed_marketplace_names.contains(marketplace_name));
+        marketplaces.retain(|name, _| filter.allowed_marketplaces.contains(name));
     }
-    if let Some(plugins) = effective_config
-        .get_mut("plugins")
-        .and_then(toml::Value::as_table_mut)
-    {
-        plugins.retain(|plugin_key, _| {
-            let Ok(plugin_id) = PluginId::parse(plugin_key) else {
-                return !policy.is_restricted();
-            };
-            let marketplace_name = &plugin_id.marketplace_name;
-            if configured_marketplace_names.contains(marketplace_name) {
-                return allowed_marketplace_names.contains(marketplace_name);
-            }
-            if is_openai_curated_marketplace_name(marketplace_name) {
-                return policy
-                    .validate_git_source(OPENAI_PLUGINS_GIT_URL, /*ref_name*/ None)
-                    .is_ok();
-            }
-            !policy.is_restricted()
-        });
+    filter.retain_plugins(&mut config);
+    Some(config)
+}
+
+/// Keep the original marketplace names so a blocked source cannot look unconfigured.
+pub(crate) struct PluginMarketplaceFilter {
+    policy: MarketplacePolicy,
+    allowed_marketplaces: HashSet<String>,
+    configured_marketplaces: HashSet<String>,
+}
+
+impl PluginMarketplaceFilter {
+    pub(crate) fn new(
+        config: &toml::Value,
+        requirements: &ConfigRequirements,
+        codex_home: &Path,
+    ) -> Self {
+        let policy = MarketplacePolicy::from_requirements(requirements);
+        let allowed_marketplaces =
+            allowed_configured_marketplace_names_with_policy(config, &policy, codex_home);
+        let configured_marketplaces = config
+            .get("marketplaces")
+            .and_then(toml::Value::as_table)
+            .map(|marketplaces| marketplaces.keys().cloned().collect())
+            .unwrap_or_default();
+        Self {
+            policy,
+            allowed_marketplaces,
+            configured_marketplaces,
+        }
     }
-    Some(effective_config)
+
+    pub(crate) fn retain_plugins(&self, config: &mut toml::Value) {
+        if let Some(plugins) = config
+            .get_mut("plugins")
+            .and_then(toml::Value::as_table_mut)
+        {
+            plugins.retain(|plugin_id, _| self.allows_marketplace_for(plugin_id));
+        }
+    }
+
+    pub(crate) fn allows_marketplace_for(&self, plugin_id: &str) -> bool {
+        if plugin_id == "_default" {
+            return true;
+        }
+        let Ok(plugin_id) = PluginId::parse(plugin_id) else {
+            return !self.policy.is_restricted();
+        };
+        let marketplace_name = &plugin_id.marketplace_name;
+        if self.configured_marketplaces.contains(marketplace_name) {
+            return self.allowed_marketplaces.contains(marketplace_name);
+        }
+        if is_openai_curated_marketplace_name(marketplace_name) {
+            return self
+                .policy
+                .validate_git_source(OPENAI_PLUGINS_GIT_URL, /*ref_name*/ None)
+                .is_ok();
+        }
+        !self.policy.is_restricted()
+    }
 }
 
 pub fn allowed_configured_marketplace_names(
@@ -290,22 +323,27 @@ fn allowed_configured_marketplace_names_with_policy(
         .collect()
 }
 
-pub(crate) fn configured_plugins_from_stack(
+pub fn configured_plugins_from_stack(
     config_layer_stack: &ConfigLayerStack,
     codex_home: &Path,
 ) -> HashMap<String, PluginConfig> {
-    let Some(effective_config) = policy_filtered_plugin_config(config_layer_stack, codex_home)
-    else {
+    let Some(config) = policy_filtered_plugin_config(config_layer_stack, codex_home) else {
         return HashMap::new();
     };
-    let Some(plugins_value) = effective_config.get("plugins") else {
-        return HashMap::new();
+    parse_configured_plugins(config).unwrap_or_default()
+}
+
+pub(crate) fn parse_configured_plugins(
+    mut config: toml::Value,
+) -> Option<HashMap<String, PluginConfig>> {
+    let Some(plugins) = config.as_table_mut()?.remove("plugins") else {
+        return Some(HashMap::new());
     };
-    match plugins_value.clone().try_into() {
-        Ok(plugins) => plugins,
+    match PluginsConfigToml::deserialize(plugins) {
+        Ok(plugins) => Some(plugins.plugins),
         Err(err) => {
             tracing::warn!("invalid plugins config: {err}");
-            HashMap::new()
+            None
         }
     }
 }
@@ -529,13 +567,19 @@ fn is_expected_managed_path(path: &Path, expected: &Path) -> bool {
     #[cfg(windows)]
     {
         let path = path.to_string_lossy();
-        let expected = expected.to_string_lossy();
         let path = codex_utils_absolute_path::normalize_windows_device_path(&path)
-            .unwrap_or_else(|| path.into_owned());
-        let expected = codex_utils_absolute_path::normalize_windows_device_path(&expected)
-            .unwrap_or_else(|| expected.into_owned());
-        path.replace('/', "\\")
-            .eq_ignore_ascii_case(&expected.replace('/', "\\"))
+            .unwrap_or_else(|| path.into_owned())
+            .replace('/', "\\");
+        // Resolve only the owned root; arbitrary aliases must not borrow managed provenance.
+        let canonical_expected = expected.canonicalize().ok();
+        std::iter::once(expected)
+            .chain(canonical_expected.as_deref())
+            .any(|expected| {
+                let expected = expected.to_string_lossy();
+                let expected = codex_utils_absolute_path::normalize_windows_device_path(&expected)
+                    .unwrap_or_else(|| expected.into_owned());
+                path.eq_ignore_ascii_case(&expected.replace('/', "\\"))
+            })
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -572,12 +616,81 @@ fn primary_runtime_cache_dir() -> Option<PathBuf> {
 }
 
 fn git_hostname(url: &str) -> Option<String> {
-    if let Ok(url) = Url::parse(url) {
-        return url.host_str().map(str::to_ascii_lowercase);
+    // Url treats backslashes as HTTP(S) path separators, but Git/libcurl does not.
+    // A backslash anywhere in userinfo can therefore hide the host after the final @.
+    if let Some(authority_and_path) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    {
+        let authority = authority_and_path
+            .trim_start_matches('/')
+            .split(['/', '?', '#'])
+            .next()?;
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && userinfo.contains('\\')
+        {
+            return None;
+        }
     }
-    let (_, host_and_path) = url.split_once('@')?;
-    let (hostname, _) = host_and_path.split_once(':')?;
-    (!hostname.is_empty()).then(|| hostname.to_ascii_lowercase())
+    // Git looks for the first @[ and a closing ] even past the repository separator.
+    let has_bracketed_host = |path: &str| {
+        path.split_once("@[")
+            .is_some_and(|(_, rest)| rest.contains(']'))
+    };
+    let ssh_name_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    if let Some(remote) = url.strip_prefix("git@") {
+        let (hostname, path) = remote.split_once(':')?;
+        if hostname.is_empty()
+            || hostname.starts_with('-')
+            || !hostname.bytes().all(ssh_name_byte)
+            || has_bracketed_host(path)
+        {
+            return None;
+        }
+        return Some(hostname.to_ascii_lowercase());
+    }
+
+    let parsed = Url::parse(url).ok()?;
+    if let Some(remote) = url.strip_prefix("ssh://") {
+        // Git decodes escapes before splitting at / and treats ? as part of the authority.
+        // OpenSSH splits at the last @, so earlier literal or encoded @s belong to the username.
+        let (authority, path) = remote.split_once('/')?;
+        let (user, host_port) = authority.rsplit_once('@').unwrap_or(("", authority));
+        for (i, b) in user.bytes().enumerate() {
+            let b = if b == b'%' {
+                u8::from_str_radix(user.get(i + 1..i + 3)?, 16).ok()?
+            } else {
+                b
+            };
+            if (i == 0 && b == b'-')
+                || !(ssh_name_byte(b) || matches!(b, b'+' | b'~' | b'\\' | b'@'))
+            {
+                return None;
+            }
+        }
+        // Let Url validate ports and normalize bracketed IPv6 addresses.
+        if host_port.starts_with('-')
+            || !host_port
+                .bytes()
+                .all(|b| ssh_name_byte(b) || matches!(b, b':' | b'[' | b']'))
+        {
+            return None;
+        }
+        // Only user@[IPv6] consumes the first @[ before the path. A bare
+        // [IPv6] host can still be displaced by a bracketed host in the path.
+        if !authority.contains("@[") {
+            let decoded = path.contains('%').then(|| {
+                path.to_ascii_lowercase()
+                    .replace("%40", "@")
+                    .replace("%5b", "[")
+                    .replace("%5d", "]")
+            });
+            if has_bracketed_host(decoded.as_deref().unwrap_or(path)) {
+                return None;
+            }
+        }
+    }
+    parsed.host_str().map(str::to_ascii_lowercase)
 }
 
 #[cfg(test)]

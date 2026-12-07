@@ -9,14 +9,14 @@ workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
+codex-attachment-store = { workspace = true }
 codex-code-mode = { workspace = true }
-codex-connectors = { workspace = true }
 codex-features = { workspace = true }
 codex-file-system = { workspace = true }
 codex-extension-items = { workspace = true }
 codex-protocol = { workspace = true }
-codex-utils-absolute-path = { workspace = true }
 codex-utils-output-truncation = { workspace = true }
+codex-utils-path-uri = { workspace = true }
 codex-utils-string = { workspace = true }
 jsonptr = { workspace = true }
 rmcp = { workspace = true, default-features = false, features = [
@@ -26,14 +26,20 @@ rmcp = { workspace = true, default-features = false, features = [
     "server",
 ] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["raw_value"] }
+# Keep large JSON numbers intact in tool arguments and results.
+serde_json = { workspace = true, features = ["arbitrary_precision", "raw_value"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }
 
 [dev-dependencies]
 codex-utils-cargo-bin = { workspace = true }
+divan = { workspace = true }
 pretty_assertions = { workspace = true }
 
 [lib]
 doctest = false
+
+[[bench]]
+name = "tool_catalog"
+harness = false

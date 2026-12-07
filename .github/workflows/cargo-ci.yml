@@ -1,151 +1,149 @@
 name: cargo-ci
 
-# Workspace fmt + build gate, with a non-blocking test run (see job below).
 on:
   pull_request:
   push:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: cargo-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  linux-voice-inputs:
+    name: Linux native voice test inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: ./third_party/voice/cargo-ci/produce
+        with:
+          target: x86_64-unknown-linux-gnu
+
   fmt-build-test:
     name: fmt + build + test
+    needs: linux-voice-inputs
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     defaults:
       run:
         working-directory: codex-rs
     env:
-      # Compiler cache. sccache caches per-crate compilations -- including the
-      # workspace crates that Swatinem/rust-cache deliberately does NOT cache --
-      # in the GitHub Actions cache, so unchanged crates restore instead of
-      # recompiling. RUSTC_WRAPPER overrides the repo's .cargo/config wrapper.
       RUSTC_WRAPPER: sccache
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+      CODEX_CI_TARGET: x86_64-unknown-linux-gnu
+      # Deterministic upstream fixture, not a service credential.
+      CODEX_BUNDLED_STATSIG_CLIENT_KEY: client-launch-fixture
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_CACHE_SIZE: 10G
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      # The workspace+tests target dir plus restored caches overflows the free
-      # space on hosted runners (run 27234501588 died mid-build with "No space
-      # left on device"). Drop preinstalled toolchains this job never uses
-      # (~30 GB: Android SDK, .NET, CodeQL).
-      - name: Free runner disk space
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Prepare space and native build dependencies
         run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL \
-            /usr/local/.ghcup /usr/share/swift /usr/local/share/boost \
-            /usr/local/lib/node_modules /usr/local/julia* /opt/microsoft
-          df -h /
-      - name: Install Linux build dependencies
-        run: |
-          for sources_file in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-            if [ -f "$sources_file" ] && grep -qF 'http://azure.archive.ubuntu.com/ubuntu' "$sources_file"; then
-              sudo sed -i 's|http://azure.archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|g' "$sources_file"
-            fi
-          done
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift /usr/local/julia*
           sudo apt-get update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends pkg-config libcap-dev
-      - uses: dtolnay/rust-toolchain@a0b273b48ed29de4470960879e8381ff45632f26 # 1.93.0
-        with:
-          components: rustfmt
-      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
-      - uses: taiki-e/install-action@60ae4ce63c7aeb6e96d7f572c1ec7fafbb17ca80 # v2
-        with:
-          tool: nextest
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libcap-dev libasound2-dev bubblewrap
+      - uses: ./.github/actions/setup-ci
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: codex-rs
-          # Stable key so the cache survives job/workflow renames (the default
-          # add-job-id-key bakes the job name into the key and busts on rename).
           shared-key: codex-rs
-      # rusty_v8 does not publish the sandbox-enabled archive at its default
-      # upstream URL. Use the same checksum-verified Codex artifact as release
-      # builds so the blocking workspace build exercises the shipped runtime.
-      - name: Configure rusty_v8 artifact overrides and verify checksums
-        uses: ./.github/actions/setup-rusty-v8
+      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
+        with:
+          tool: nextest
+          version: 0.9.103
+      - uses: ./third_party/voice/cargo-ci/setup
         with:
           target: x86_64-unknown-linux-gnu
-      # rust-cache can restore v8's Cargo fingerprint without preserving the
-      # large native archive in its build-script output directory. Force only
-      # that package to rerun its build script so it unpacks the verified
-      # RUSTY_V8_ARCHIVE downloaded above into this runner's target directory.
-      - name: Invalidate cached rusty_v8 build output
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Refresh cached V8 build output from the verified archive
         run: |
-          if [ -d target ]; then
-            find target -type d \
-              \( -path '*/build/v8-*' -o -path '*/.fingerprint/v8-*' \) \
-              -prune -exec rm -rf {} +
-          fi
-      - name: cargo fmt --check
+          find "${CARGO_TARGET_DIR:?}" -type d \( -path '*/build/v8-*' -o -path '*/.fingerprint/v8-*' \) -prune -exec rm -rf {} +
+      - name: Check Rust formatting
         run: cargo fmt -- --config imports_granularity=Item --check
-      # Hard gate: build the whole workspace including all test code (catches
-      # cargo-only breakage and test-compile errors). Uses the ci-test profile so
-      # the test step below reuses these exact artifacts (target/ci-test) and only
-      # runs the tests -- no recompile. codex-linux-sandbox is excluded: its
-      # integration tests use compile-time env!("CARGO_BIN_EXE_*"), which cargo
-      # does not wire for that crate (it is covered by the Bazel build).
-      - name: cargo build (workspace + tests)
-        run: cargo build --workspace --tests --exclude codex-linux-sandbox --exclude codex-voice-host --exclude codex-guardian-v2 --profile ci-test --locked
-      - name: sccache stats (cache hit/miss proof)
-        run: sccache --show-stats
-      - name: Enable unprivileged user namespaces
+      - name: Build workspace, Linux helper, and all test targets
+        run: cargo build --workspace --all-targets --target "$CODEX_CI_TARGET" --profile ci-test --locked
+      - name: Check the generated config schema
         run: |
-          # Required for bubblewrap-based sandbox tests on Linux CI runners.
-          sudo sysctl -w kernel.unprivileged_userns_clone=1
-          if sudo sysctl -a 2>/dev/null | grep -q '^kernel.apparmor_restrict_unprivileged_userns'; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-      # ─────────────────────────────────────────────────────────────────────────
-      # NON-BLOCKING test run (continue-on-error). The build step above is the
-      # hard gate; this step RUNS the suite but must not fail CI yet. Reuses the
-      # ci-test target dir from the build, so it only executes -- no recompile.
-      #
-      # A full `cargo nextest run` currently has 38 pre-existing failures (of
-      # ~8342). They were never gated before: this fork runs no Rust test CI, and
-      # the Bazel CI is not active on PRs here. They are NOT caused by this
-      # workflow. To be fixed in a follow-up PR; categorized best-effort below.
-      #
-      # oix / fork-introduced (~32):
-      #   codex-server-cli (22): anthropic_tui_flow (5), exec_wire_paths (3),
-      #     wire_paths (3), frame_parity (2), onboarding_branding (5),
-      #     onboarding_model_selection (1), onboarding_provider_paths (1),
-      #     skills_command (1), thin_client_dependency (1).
-      #     Cause: oix "interpreter"/Open Interpreter rebrand + provider onboarding.
-      #     These spawn the interpreter binary / wiremock proxy / local daemon and
-      #     assert branding + manifest strings; they need the harness/binary env (or
-      #     hold stale expectations) under plain cargo. e.g. thin_client_dependency
-      #     asserts an outdated codex-tui dependency line in server-cli/Cargo.toml.
-      #   codex-app-server-launcher (5): ensure_app_server_url_* / stop / status --
-      #     daemon spawn+exit lifecycle (wait_for_process_exit timeouts). oix crate;
-      #     env/timing-sensitive on generic runners.
-      #   codex-core harness::claude_code (4): billing_header_version_* (2),
-      #     spawned_subagent_request_uses_claude_child_agent_profile,
-      #     tools::handlers::claude_code bash_returns_empty_output_marker.
-      #     Cause: oix native-harness Claude emulation; brittle exact version/prompt
-      #     assertions (e.g. expects billing version "2.1.143.190").
-      #   codex-tui onboarding::auth provider_model_selection_... (1): oix provider
-      #     onboarding saving-state timing.
-      #
-      # upstream / codex (~6), some possibly perturbed by oix model/harness data:
-      #   codex-app-server safety_check_downgrade (2): model-reroute notification
-      #     via wiremock (upstream #19055).
-      #   codex-tui chatwidget::plan_mode (3): plan-mode reasoning-scope popup
-      #     assertions (upstream plan mode).
-      #   codex-tui popups_and_settings::model_selection_popup_snapshot (1): insta
-      #     snapshot -- likely snapshot-root/runfiles env or model-list drift.
-      # ─────────────────────────────────────────────────────────────────────────
-      # DISABLED: the full nextest run self-terminates the unsandboxed runner --
-      # some codex-core process tests (unified_exec / terminate_all_processes /
-      # multi_agents) SIGTERM the job around test 3017/8342 (~5322 "not run due to
-      # signal" -> "operation was canceled"), on top of the ~38 failures above.
-      # Bazel runs these sandboxed. Re-enable by uncommenting (reuses the build's
-      # ci-test target dir, so it only runs -- no recompile).
-      # - name: cargo nextest (non-blocking; see comment above)
-      #   continue-on-error: true
-      #   run: cargo nextest run --workspace --exclude codex-linux-sandbox --cargo-profile ci-test --no-fail-fast
-      #   env:
-      #     RUST_MIN_STACK: "8388608" # 8 MiB
+          cargo run --locked --profile ci-test --target "$CODEX_CI_TARGET" \
+            -p codex-config-schema --bin codex-write-config-schema
+          git diff --exit-code -- core/config.schema.json
+      - name: Run the carried provider and compatibility tests
+        id: workspace-tests
+        env:
+          RUST_BACKTRACE: "1"
+          RUST_LIB_BACKTRACE: "0"
+          RUST_MIN_STACK: "8388608"
+        run: |
+          set -euo pipefail
+          rm -f -- "${CARGO_TARGET_DIR:-target}/nextest/default/junit.xml"
+          helper="$CARGO_TARGET_DIR/$CODEX_CI_TARGET/ci-test/codex-linux-sandbox"
+          test -x "$helper"
+          test -d "${CODEX_TEST_VOICE_RUNTIME:?}"
+          env "CARGO_BIN_EXE_codex-linux-sandbox=$helper" "CARGO_BIN_EXE_codex_linux_sandbox=$helper" \
+            cargo nextest run --locked --target "$CODEX_CI_TARGET" \
+              --cargo-profile ci-test --no-fail-fast --no-tests=fail \
+              -p codex-chat-wire-compat -p codex-api -p codex-model-provider-info \
+              -p codex-model-provider -p codex-models-manager -p codex-product-info \
+              -p codex-utils-home-dir -p codex-core \
+              -E 'not package(=codex-core) | (package(=codex-core) & (test(=client::tests::messages_provider_dispatches_native_messages_without_responses_headers) | test(=client::tests::chat_provider_dispatches_chat_http_without_responses_headers) | test(=config::runtime_settings_tests::load_config_accepts_host_chat_provider_and_exec_yield_cap)))'
+      - name: Annotate failed Nextest cases
+        if: failure() && steps.workspace-tests.outcome == 'failure'
+        run: |
+          python3 - "${CARGO_TARGET_DIR:-target}/nextest/default/junit.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+
+          def command_text(text):
+              text = text.replace("%", "%25")
+              return text.replace("\r", "%0D").replace("\n", "%0A")
+
+          try:
+              report = ET.parse(sys.argv[1]).getroot()
+          except (OSError, ET.ParseError):
+              sys.exit("Nextest JUnit report missing, unreadable or invalid; outcomes unknown.")
+          if report.tag not in ("testsuites", "testsuite"):
+              sys.exit("Unrecognized Nextest JUnit report; outcomes unknown.")
+
+          passed = failed = timed_out = skipped = unknown = shown = unnamed = 0
+          for case in report.iter("testcase"):
+              results = [child for child in case if child.tag in ("failure", "error")]
+              if results:
+                  if any(result.get("type", "").lower() in ("timeout", "test timeout")
+                         for result in results):
+                      timed_out += 1
+                  else:
+                      failed += 1
+                  binary, name = case.get("classname"), case.get("name")
+                  if not binary or not name:
+                      unnamed += 1
+                  elif shown < 80:
+                      print(f"::error title=nextest::{command_text(f'{binary} {name}')}")
+                      shown += 1
+              elif case.find("skipped") is not None:
+                  skipped += 1
+              elif all(child.tag in ("system-out", "system-err", "flakyFailure", "flakyError")
+                       for child in case):
+                  passed += 1
+              else:
+                  unknown += 1
+
+          print(f"::notice::Nextest JUnit totals: passed={passed} failed={failed} "
+                f"timed_out={timed_out} skipped={skipped} unknown={unknown} "
+                f"annotations={shown}/{failed + timed_out} unnamed={unnamed}")
+          if unknown or unnamed or not (failed or timed_out):
+              sys.exit("Nextest failed, but JUnit does not fully identify the failures.")
+          PY

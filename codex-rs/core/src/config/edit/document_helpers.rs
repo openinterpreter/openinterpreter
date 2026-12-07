@@ -5,6 +5,7 @@ use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerEnvVar;
 use codex_config::types::McpServerToolConfig;
 use codex_config::types::McpServerTransportConfig;
+use codex_config::types::McpStartupReadiness;
 use codex_config::types::ToolSuggestDisabledTool;
 use codex_config::types::ToolSuggestDiscoverableType;
 use toml_edit::Array as TomlArray;
@@ -46,7 +47,7 @@ pub(super) fn ensure_table_for_read(item: &mut TomlItem) -> Option<&mut TomlTabl
     }
 }
 
-fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Result<TomlTable> {
+pub(super) fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Result<TomlTable> {
     let mut entry = TomlTable::new();
     entry.set_implicit(false);
 
@@ -80,6 +81,7 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Result<TomlTa
             http_headers,
             env_http_headers,
             http_headers_helper,
+            http_headers_helper_env_vars,
         } => {
             entry["url"] = value(url.clone());
             if let Some(env_var) = bearer_token_env_var {
@@ -95,8 +97,11 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Result<TomlTa
             {
                 entry["env_http_headers"] = table_from_pairs(headers.iter());
             }
-            if let Some(command) = http_headers_helper {
-                entry["http_headers_helper"] = value(command.clone());
+            if let Some(helper) = http_headers_helper {
+                entry["http_headers_helper"] = value(helper.command.clone());
+            }
+            if let Some(names) = http_headers_helper_env_vars {
+                entry["http_headers_helper_env_vars"] = array_from_iter(names.iter().cloned());
             }
         }
     }
@@ -115,8 +120,15 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Result<TomlTa
     if config.required {
         entry["required"] = value(true);
     }
+    match config.startup_readiness {
+        McpStartupReadiness::Connection => {}
+        McpStartupReadiness::Catalog => entry["startup_readiness"] = value("catalog"),
+    }
     if config.supports_parallel_tool_calls {
         entry["supports_parallel_tool_calls"] = value(true);
+    }
+    if let Some(budget) = config.tool_input_schema_max_bytes {
+        entry["tool_input_schema_max_bytes"] = value(i64::try_from(budget.get())?);
     }
     if let Some(omit_tools_from) = &config.omit_tools_from {
         entry["omit_tools_from"] = array_from_iter(omit_tools_from.iter().map(ToString::to_string));
@@ -157,6 +169,12 @@ fn serialize_mcp_server_table(config: &McpServerConfig) -> anyhow::Result<TomlTa
             && !client_id.is_empty()
         {
             oauth_table["client_id"] = value(client_id.clone());
+        }
+        if let Some(client_secret) = &oauth.client_secret {
+            oauth_table["client_secret"] = value(client_secret.as_str());
+        }
+        if let Some(method) = oauth.token_endpoint_auth_method {
+            oauth_table["token_endpoint_auth_method"] = value(method.as_str());
         }
         if let Some(callback_url) = &oauth.callback_url {
             oauth_table["callback_url"] = value(callback_url.clone());
@@ -209,15 +227,23 @@ fn serialize_mcp_server_tool(config: &McpServerToolConfig) -> anyhow::Result<Tom
     Ok(TomlItem::Table(entry))
 }
 
-pub(super) fn serialize_mcp_server(config: &McpServerConfig) -> anyhow::Result<TomlItem> {
-    Ok(TomlItem::Table(serialize_mcp_server_table(config)?))
+pub(super) fn set_mcp_server_entry(
+    table: &mut dyn toml_edit::TableLike,
+    name: &str,
+    entry: TomlTable,
+) {
+    if let Some(existing) = table.get_mut(name) {
+        if let Some(inline) = existing.as_inline_table_mut() {
+            merge_inline_table(inline, entry.into_inline_table());
+        } else {
+            *existing = TomlItem::Table(entry);
+        }
+    } else {
+        table.insert(name, TomlItem::Table(entry));
+    }
 }
 
-pub(super) fn serialize_mcp_server_inline(config: &McpServerConfig) -> anyhow::Result<InlineTable> {
-    Ok(serialize_mcp_server_table(config)?.into_inline_table())
-}
-
-pub(super) fn merge_inline_table(existing: &mut InlineTable, replacement: InlineTable) {
+fn merge_inline_table(existing: &mut InlineTable, replacement: InlineTable) {
     existing.retain(|key, _| replacement.get(key).is_some());
 
     for (key, value) in replacement.iter() {

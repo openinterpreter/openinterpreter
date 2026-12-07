@@ -11,6 +11,7 @@ use codex_config::types::McpServerTransportConfig;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::load_global_mcp_servers;
 use codex_login::CODEX_API_KEY_ENV_VAR;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use predicates::prelude::PredicateBooleanExt;
 use predicates::str::contains;
 use pretty_assertions::assert_eq;
@@ -421,10 +422,62 @@ async fn list_and_get_render_expected_output() -> Result<()> {
 }
 
 #[test]
+fn get_reports_removal_scope_for_profile_servers() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let profile_path = AbsolutePathBuf::from_absolute_path(codex_home.path().canonicalize()?)?
+        .join("work.config.toml");
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "[mcp_servers.shadowed]\ncommand = \"basecmd\"\n\n[mcp_servers.inherited]\ncommand = \"basecmd\"\n",
+    )?;
+    std::fs::write(
+        profile_path.as_path(),
+        "[mcp_servers.shadowed]\ncommand = \"profilecmd\"\n\n[mcp_servers.profile_only]\ncommand = \"profilecmd\"\n",
+    )?;
+
+    for name in ["shadowed", "profile_only"] {
+        let output = codex_command(codex_home.path())?
+            .current_dir(codex_home.path())
+            .args(["-p", "work", "mcp", "get", name])
+            .assert()
+            .success();
+        let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+        let stdout = stdout.replace(
+            profile_path.as_path().to_string_lossy().as_ref(),
+            "<profile file>",
+        );
+        let (_, details) = stdout.split_once('\n').expect("expected server details");
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(details, @r"
+              enabled: true
+              transport: stdio
+              command: profilecmd
+              args: -
+              cwd: -
+              env: -
+              profile settings: <profile file>
+              removal scope: `codex mcp remove` only edits the global config.
+            ");
+        }
+    }
+
+    codex_command(codex_home.path())?
+        .current_dir(codex_home.path())
+        .args(["-p", "work", "mcp", "get", "inherited"])
+        .assert()
+        .success()
+        .stdout(contains("remove: codex mcp remove inherited"));
+
+    Ok(())
+}
+
+#[test]
 fn list_and_get_redact_http_headers_helper() -> Result<()> {
     let codex_home = TempDir::new()?;
     let marker = codex_home.path().join("helper-ran");
     let helper = toml::Value::String(format!("echo invoked > \"{}\"", marker.display()));
+    let path = codex_home.path().join("private-helper.exe");
+    let granted_helper = toml::Value::String(path.to_str().unwrap().to_owned());
     std::fs::write(
         codex_home.path().join("config.toml"),
         format!(
@@ -434,18 +487,33 @@ fn list_and_get_redact_http_headers_helper() -> Result<()> {
              [mcp_servers.authenticated]\n\
              url = \"https://example.com/mcp\"\n\
              http_headers = {{ Authorization = \"Bearer static\" }}\n\
-             http_headers_helper = {helper}\n"
+             http_headers_helper = {granted_helper}\n\
+             http_headers_helper_env_vars = [\"MCP_TEST_PROXY\"]\n"
         ),
     )?;
 
     let list_output = codex_command(codex_home.path())?
+        .env("MCP_TEST_PROXY", "private-value")
         .args(["mcp", "list", "--json"])
         .output()?;
     assert!(list_output.status.success());
     let stdout = String::from_utf8(list_output.stdout)?;
-    assert!(stdout.contains("http_headers_helper"));
+    assert!(!stdout.contains("private-helper"));
+    assert!(!stdout.contains("private-value"));
     assert!(stdout.contains("<redacted>"));
     let entries: Vec<JsonValue> = serde_json::from_str(&stdout)?;
+    let assert_grant = |entry: &JsonValue| {
+        assert_eq!(
+            entry["transport"]["http_headers_helper_env_vars"],
+            serde_json::json!(["MCP_TEST_PROXY"])
+        );
+    };
+    assert_grant(
+        entries
+            .iter()
+            .find(|e| e["name"] == "authenticated")
+            .unwrap(),
+    );
     let auth_statuses = entries
         .into_iter()
         .map(|entry| {
@@ -468,15 +536,23 @@ fn list_and_get_redact_http_headers_helper() -> Result<()> {
     assert!(!marker.exists());
 
     for args in [
-        &["mcp", "get", "docs", "--json"][..],
-        &["mcp", "get", "docs"][..],
+        &["mcp", "get", "authenticated", "--json"][..],
+        &["mcp", "get", "authenticated"][..],
     ] {
-        let output = codex_command(codex_home.path())?.args(args).output()?;
+        let output = codex_command(codex_home.path())?
+            .env("MCP_TEST_PROXY", "private-value")
+            .args(args)
+            .output()?;
         assert!(output.status.success());
         let stdout = String::from_utf8(output.stdout)?;
-        assert!(stdout.contains("http_headers_helper"));
+        assert!(!stdout.contains("private-helper"));
+        assert!(!stdout.contains("private-value"));
         assert!(stdout.contains("<redacted>"));
-        assert!(!stdout.contains("helper-ran"));
+        if args.contains(&"--json") {
+            assert_grant(&serde_json::from_str(&stdout)?);
+        } else {
+            assert!(stdout.contains("http_headers_helper_env_vars: MCP_TEST_PROXY"));
+        }
         assert!(!marker.exists());
     }
 

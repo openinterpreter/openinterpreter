@@ -1,9 +1,12 @@
+use codex_core::McpRefreshReason;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit;
 use codex_app_server_protocol::MergeStrategy;
+use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::SkillsChangedNotification;
 use codex_core::ThreadManager;
 use codex_core_plugins::EffectivePluginsChange;
 use codex_core_plugins::remote::RemotePluginMaterialization;
@@ -14,6 +17,7 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::config_manager::ConfigManager;
+use crate::outgoing_message::OutgoingMessageSender;
 use crate::request_processors::ConfigRequestProcessor;
 use crate::request_serialization::RequestSerializationAccess;
 use crate::request_serialization::RequestSerializationQueueKey;
@@ -23,6 +27,7 @@ use crate::request_serialization::RequestSerializationQueues;
 pub(crate) fn effective_plugins_changed_callback(
     auth_manager: Arc<AuthManager>,
     thread_manager: Arc<ThreadManager>,
+    outgoing: Arc<OutgoingMessageSender>,
     config_manager: ConfigManager,
     config_processor: ConfigRequestProcessor,
     request_serialization_queues: RequestSerializationQueues,
@@ -31,9 +36,25 @@ pub(crate) fn effective_plugins_changed_callback(
         thread_manager.plugins_manager().clear_cache();
         thread_manager.skills_service().clear_cache();
 
-        let refresh_thread_manager = Arc::clone(&thread_manager);
+        // Plugin roots aren't watched, and installed metadata alone can make cached skills visible.
+        let outgoing = Arc::clone(&outgoing);
         tokio::spawn(async move {
-            refresh_thread_manager.invalidate_mcp_runtimes().await;
+            outgoing
+                .send_server_notification(ServerNotification::SkillsChanged(
+                    SkillsChangedNotification {},
+                ))
+                .await;
+        });
+
+        let refresh_thread_manager = Arc::clone(&thread_manager);
+        let reason = change.metadata_change_id.map_or(
+            McpRefreshReason::EffectivePluginsChanged,
+            McpRefreshReason::InstalledPluginMetadata,
+        );
+        tokio::spawn(async move {
+            refresh_thread_manager
+                .invalidate_mcp_runtimes_for(reason)
+                .await;
             refresh_thread_manager.refresh_hook_runtimes().await;
         });
 
@@ -119,14 +140,17 @@ pub(crate) async fn trust_materialized_plugin_hooks(
         .plugins_manager()
         .plugins_for_config(&config.plugins_config_input())
         .await;
-    let hooks = codex_hooks::list_hooks(codex_hooks::HooksConfig {
+    let hooks_config = codex_hooks::HooksConfig {
         feature_enabled: true,
         bypass_hook_trust: config.bypass_hook_trust,
         config_layer_stack: Some(config.config_layer_stack),
         plugin_hook_sources: plugin_outcome.effective_plugin_hook_sources(),
         plugin_hook_load_warnings: plugin_outcome.effective_plugin_hook_warnings(),
         ..Default::default()
-    });
+    };
+    let hooks = tokio::task::spawn_blocking(move || codex_hooks::list_hooks(hooks_config))
+        .await
+        .map_err(|err| format!("hook discovery task failed: {err}"))?;
     if !hooks.warnings.is_empty() {
         warn!(
             warnings = ?hooks.warnings,

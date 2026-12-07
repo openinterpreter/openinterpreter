@@ -5,8 +5,8 @@ use super::wrapping::visible_prefix;
 use crate::terminal_hyperlinks::HyperlinkLine;
 use crate::terminal_hyperlinks::TerminalHyperlink;
 use crate::terminal_hyperlinks::mark_buffer_hyperlinks;
+use crate::terminal_hyperlinks::source_text_width;
 use crate::terminal_hyperlinks::web_links_in_text;
-use crate::width::display_width;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -33,7 +33,7 @@ impl HyperlinkCache {
         let source_columns = lines
             .iter()
             .map(|line| {
-                source_column += display_width(&display_text[previous_start..line.start]);
+                source_column += source_text_width(&display_text[previous_start..line.start]);
                 previous_start = line.start;
                 source_column
             })
@@ -43,6 +43,38 @@ impl HyperlinkCache {
             hyperlinks,
             source_columns,
         }
+    }
+
+    /// Detect edits touching a linked token, including its leading or trailing punctuation.
+    pub(super) fn touches_link(
+        &self,
+        text: &str,
+        row: usize,
+        row_start: usize,
+        cursor: usize,
+    ) -> bool {
+        if self.hyperlinks.is_empty() {
+            return false;
+        }
+
+        let prefix = text_for_display(&text[row_start..cursor]);
+        let column = self.source_columns[row] + source_text_width(&prefix);
+        let before = text[..cursor]
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or("");
+        let after = text[cursor..]
+            .split(char::is_whitespace)
+            .next()
+            .unwrap_or("");
+        let start = column.saturating_sub(source_text_width(before));
+        let end = column + source_text_width(after);
+        let first = self
+            .hyperlinks
+            .partition_point(|link| link.columns.end <= start);
+        self.hyperlinks
+            .get(first)
+            .is_some_and(|link| link.columns.start < end)
     }
 
     /// Attach complete destinations after styling without revisiting offscreen draft text.
@@ -66,7 +98,7 @@ impl HyperlinkCache {
                 area.width,
             );
             let visible = text_for_display(raw_visible);
-            let line_end = source_column + display_width(visible.as_ref());
+            let line_end = source_column + source_text_width(visible.as_ref());
             let first_hyperlink = self
                 .hyperlinks
                 .partition_point(|hyperlink| hyperlink.columns.end <= source_column);

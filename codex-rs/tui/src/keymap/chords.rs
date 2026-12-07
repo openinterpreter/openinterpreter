@@ -3,7 +3,9 @@
 //! Single-event bindings remain in the ordinary runtime keymaps. A completed
 //! chord becomes an internal function-key token appended to the target action,
 //! so existing handlers remain the only action dispatch table.
-//! Pending chords expire after one second or when their active context changes.
+//! Ordinary chords expire after one second. Shared leader prefixes stay pending until
+//! completion or cancellation; both kinds cancel when their active context changes.
+//! Symbolic leader expansion is capped before quadratic conflict validation.
 
 use super::MAIN_RESERVED_BINDINGS;
 use super::RuntimeKeymap;
@@ -26,10 +28,14 @@ use crossterm::event::KeyModifiers;
 use std::time::Duration;
 use tokio::time::Instant;
 
+pub(crate) const CHORD_REVEAL_DELAY: Duration = Duration::from_millis(/*millis*/ 350);
 pub(crate) const KEY_CHORD_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 1);
 
 const FIRST_DISPATCH_FUNCTION_KEY: u8 = codex_config::types::MAX_FUNCTION_KEY + 1;
 const LAST_DISPATCH_FUNCTION_KEY: u8 = u8::MAX;
+const MAX_LEADER_CHORD_BINDINGS: usize = 1024;
+
+pub(super) mod leader_defaults;
 const LIST_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
     ("cancel", ctrl(KeyCode::Char('c'))),
     ("resume_picker.toggle_transcript", ctrl(KeyCode::Char('t'))),
@@ -39,15 +45,46 @@ const LIST_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
 
 /// Compact set of keymap contexts that share one active input path.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct KeymapContextSet(u32);
+pub(crate) struct KeymapContextSet(u64);
 
-const ACTIVITY_FOCUS: u32 = 1 << 13;
-const TRANSCRIPT_CLOSE: u32 = 1 << 15;
-const WARNINGS_FOCUS: u32 = 1 << 16;
+const ACTIVITY_FOCUS: u64 = 1 << 13;
+const TRANSCRIPT_CLOSE: u64 = 1 << 15;
+const WARNINGS_FOCUS: u64 = 1 << 16;
+const VOICE_TOGGLE: u64 = 1 << 17;
+const RAW_KEY_CAPTURE: u64 = 1 << 18;
+const VOICE_TOGGLE_BLOCKED: u64 = 1 << 19;
+const TRANSCRIPT_ACTIONS: u64 = 1 << 20;
+const BACKEND_CYCLING: u64 = 1 << 21;
+const SIDE_PANE: u64 = 1 << 22;
+const MAIN_COMPOSER_FOCUS: u64 = 1 << 23;
+const PANE_DIRECTION: u64 = 1 << 24;
+const OPEN_PANE: u64 = 1 << 25;
+const FOCUSED_SIDE_PANE: u64 = 1 << 26;
+const SIDEBAR_CHOOSER: u64 = 1 << 27;
+const SIDEBAR_RESIZE: u64 = 1 << 28;
+const FOCUSED_SIDEBAR: u64 = 1 << 29;
+const TRANSCRIPT_SELECT: u64 = 1 << 30;
+const COMPOSER_EDIT_ONLY: u64 = 1 << 31;
+const CLOUD_ENVIRONMENT_SELECTION: u64 = 1 << 32;
+const COMPOSER_SUBMIT: u64 = 1 << 33;
+const CHAT_SCROLL: u64 = 1 << 34;
 
-const TRANSCRIPT_BROWSING: u32 = 1 << 14;
+const TRANSCRIPT_BROWSING: u64 = 1 << 14;
 
 impl KeymapContextSet {
+    /// Retain submission without enabling other composer shortcuts in a popup.
+    pub(crate) const fn with_composer_submit(self) -> Self {
+        Self(self.0 | COMPOSER_SUBMIT)
+    }
+
+    pub(crate) const fn composer_edit_only() -> Self {
+        Self(COMPOSER_EDIT_ONLY)
+    }
+
+    pub(crate) const fn without_composer_edits(self) -> Self {
+        Self(self.0 | COMPOSER_EDIT_ONLY)
+    }
+
     pub(crate) const fn new(context: KeymapContext) -> Self {
         Self(context_bit(context))
     }
@@ -58,9 +95,26 @@ impl KeymapContextSet {
         Self(context_bit(KeymapContext::List) | context_bit(KeymapContext::Global) | ACTIVITY_FOCUS)
     }
 
+    /// Offer backend cycling only while the new conversation control is visible.
+    pub(crate) const fn with_backend_cycling(self) -> Self {
+        Self(self.0 | BACKEND_CYCLING)
+    }
+
+    pub(crate) const fn with_cloud_environment_selection(self) -> Self {
+        Self(self.0 | CLOUD_ENVIRONMENT_SELECTION)
+    }
+
     /// Add only the detail-close action to an owned composer path.
     pub(crate) const fn with_transcript_close(self) -> Self {
         Self(self.0 | context_bit(KeymapContext::Pager) | TRANSCRIPT_CLOSE)
+    }
+
+    pub(crate) const fn with_chat_scroll(self) -> Self {
+        Self(self.0 | CHAT_SCROLL)
+    }
+
+    pub(crate) const fn allows_chat_scroll(self) -> bool {
+        self.0 & CHAT_SCROLL != 0
     }
 
     /// Native browsing keeps pager actions and the configured detail toggle active.
@@ -73,6 +127,20 @@ impl KeymapContextSet {
         )
     }
 
+    /// Transcript overlays admit pager bindings plus the explicit selection and Find actions.
+    pub(crate) const fn transcript() -> Self {
+        Self(
+            context_bit(KeymapContext::Pager)
+                | context_bit(KeymapContext::Global)
+                | TRANSCRIPT_ACTIONS,
+        )
+    }
+
+    /// Enable Markdown marking while the transcript owns the selection caret.
+    pub(crate) const fn with_transcript_select(self) -> Self {
+        Self(self.0 | TRANSCRIPT_SELECT)
+    }
+
     /// Warning pages admit navigation plus their own toggle and copy.
     pub(crate) const fn warnings() -> Self {
         Self(context_bit(KeymapContext::List) | context_bit(KeymapContext::Global) | WARNINGS_FOCUS)
@@ -82,18 +150,168 @@ impl KeymapContextSet {
         self.0 & WARNINGS_FOCUS != 0
     }
 
+    pub(crate) const fn raw_key_capture() -> Self {
+        Self(RAW_KEY_CAPTURE)
+    }
+
+    pub(super) fn captures_raw_keys(self) -> bool {
+        self.0 & RAW_KEY_CAPTURE != 0
+    }
+
+    /// Only function-key voice bindings extend beyond chat; other surfaces own editing keys.
+    /// Existing surface bindings and chord prefixes still win.
+    pub(crate) fn with_voice_toggle(self, keymap: &RuntimeKeymap) -> Self {
+        let voice = KeymapActionId {
+            context: KeymapContext::Chat,
+            action: "toggle_voice",
+        };
+        let mut prefixes = keymap
+            .chat
+            .toggle_voice
+            .iter()
+            .map(|key| (*key, None))
+            .chain(
+                keymap
+                    .chords
+                    .bindings
+                    .iter()
+                    .filter(|binding| binding.action == voice)
+                    .map(|binding| (binding.chord.prefix, Some(binding.chord.completion))),
+            );
+        // Only the native chat path combines Chat and Global; dialogs can include Chat alone.
+        let native_chat =
+            self.contains(KeymapContext::Chat) && self.contains(KeymapContext::Global);
+        let conflicts = prefixes.any(|(prefix, completion)| {
+            (!native_chat && !matches!(prefix.parts().0, KeyCode::F(_)))
+                || runtime_action_bindings(keymap).any(|binding| {
+                    binding.id != voice
+                        && self.contains_action(binding.id)
+                        && binding.bindings.iter().any(|key| {
+                            normalize_chord_binding(*key) == normalize_chord_binding(prefix)
+                        })
+                })
+                || keymap.chords.bindings.iter().any(|binding| {
+                    binding.action != voice
+                        && self.contains_action(binding.action)
+                        && binding.chord.prefix == normalize_chord_binding(prefix)
+                        && completion.is_none_or(|key| key == binding.chord.completion)
+                })
+        });
+        if self.captures_raw_keys() || conflicts {
+            Self(self.0 | VOICE_TOGGLE_BLOCKED)
+        } else {
+            Self(self.0 | VOICE_TOGGLE)
+        }
+    }
+
+    pub(crate) const fn with_pane_directions(self) -> Self {
+        Self(self.0 | PANE_DIRECTION)
+    }
+
+    pub(crate) const fn with_main_composer_focus(self) -> Self {
+        Self(self.0 | MAIN_COMPOSER_FOCUS)
+    }
+
+    pub(crate) const fn with_open_pane(self) -> Self {
+        Self(self.0 | OPEN_PANE)
+    }
+
+    pub(crate) const fn with_sidebar_resize(self) -> Self {
+        Self(self.0 | SIDEBAR_RESIZE)
+    }
+
+    pub(crate) const fn with_focused_side_pane(self) -> Self {
+        Self(self.0 | FOCUSED_SIDE_PANE)
+    }
+
+    pub(crate) const fn with_focused_sidebar(self) -> Self {
+        Self(self.0 | FOCUSED_SIDEBAR)
+    }
+
+    pub(crate) const fn focused_sidebar_chooser() -> Self {
+        Self(SIDE_PANE | PANE_DIRECTION | MAIN_COMPOSER_FOCUS)
+            .with_focused_sidebar()
+            .with(KeymapContext::List)
+    }
+
+    pub(crate) const fn with_sidebar_chooser(self) -> Self {
+        Self(self.0 | SIDEBAR_CHOOSER)
+    }
+
+    pub(crate) const fn with_side_pane(self) -> Self {
+        Self(self.0 | SIDE_PANE)
+    }
+
     /// Whether this input path can dispatch the action, including focus-specific exclusions.
     pub(crate) fn contains_action(self, action: KeymapActionId) -> bool {
+        if self.0 & COMPOSER_SUBMIT != 0
+            && action.context == KeymapContext::Composer
+            && action.action == "submit"
+        {
+            return true;
+        }
+        if self.0 & COMPOSER_EDIT_ONLY != 0 && action.context == KeymapContext::Composer {
+            let edit = matches!(action.action, "undo" | "redo");
+            return edit != self.contains(KeymapContext::Composer);
+        }
+        if action.context == KeymapContext::Composer && matches!(action.action, "undo" | "redo") {
+            return self.contains(KeymapContext::Composer) && self.contains(KeymapContext::Editor);
+        }
+        if action.context == KeymapContext::Pager && action.action == "mark_markdown" {
+            return self.0 & TRANSCRIPT_SELECT != 0;
+        }
+        if action.context == KeymapContext::Global {
+            match action.action {
+                "open_agents" if self.0 & MAIN_COMPOSER_FOCUS != 0 => return true,
+                "change_host" => return self.0 & BACKEND_CYCLING != 0,
+                "choose_cloud_environment" => return self.0 & CLOUD_ENVIRONMENT_SELECTION != 0,
+                _ => {}
+            }
+        }
+        if action.is_side_pane() {
+            let required = match action.action {
+                "focus_pane_left" | "focus_pane_right" => PANE_DIRECTION,
+                "move_divider_left" | "move_divider_right" => FOCUSED_SIDE_PANE,
+                "toggle_pane_zoom" => OPEN_PANE,
+                "sidebar_up" | "sidebar_down" => FOCUSED_SIDEBAR,
+                "equalize_pane_widths"
+                | "minimize_pane_width"
+                | "maximize_pane_width"
+                | "resize_panes" => SIDEBAR_RESIZE,
+                "focus_main_composer" => MAIN_COMPOSER_FOCUS,
+                "focus_sidebar_content" | "focus_sidebar_tabs" => SIDE_PANE | SIDEBAR_CHOOSER,
+                _ => SIDE_PANE,
+            };
+            return self.0 & required != 0;
+        }
+        if action.is_chat_scroll() {
+            return self.allows_chat_scroll();
+        }
+        if action.is_main_chat_only() {
+            return self.contains(KeymapContext::Chat)
+                && self.contains(KeymapContext::Global)
+                && !self.contains(KeymapContext::List);
+        }
+        if action.context == KeymapContext::Chat && action.action == "toggle_voice" {
+            return self.0 & VOICE_TOGGLE_BLOCKED == 0
+                && (self.0 & VOICE_TOGGLE != 0 || self.contains(KeymapContext::Chat));
+        }
         self.contains(action.context)
             && (self.0 & ACTIVITY_FOCUS == 0
                 || action.context != KeymapContext::Global
-                || matches!(action.action, "focus_activity" | "find_transcript"))
+                || matches!(
+                    action.action,
+                    "focus_activity" | "find_transcript" | "select_transcript"
+                ))
             && (self.0 & TRANSCRIPT_CLOSE == 0
                 || action.context != KeymapContext::Pager
                 || action.action == "close_transcript")
             && (self.0 & TRANSCRIPT_BROWSING == 0
                 || action.context != KeymapContext::Global
-                || action.action == "open_transcript")
+                || matches!(action.action, "open_transcript" | "select_transcript"))
+            && (self.0 & TRANSCRIPT_ACTIONS == 0
+                || action.context != KeymapContext::Global
+                || matches!(action.action, "find_transcript" | "select_transcript"))
             && (!self.is_warnings()
                 || action.context != KeymapContext::List
                 || action.action != "accept")
@@ -111,7 +329,7 @@ impl KeymapContextSet {
     }
 }
 
-const fn context_bit(context: KeymapContext) -> u32 {
+const fn context_bit(context: KeymapContext) -> u64 {
     1 << match context {
         KeymapContext::Global => 0,
         KeymapContext::Chat => 1,
@@ -139,12 +357,46 @@ pub(crate) struct KeyChord {
 pub(crate) struct RuntimeChordBinding {
     pub(crate) action: KeymapActionId,
     pub(crate) chord: KeyChord,
-    spec: String,
+    pub(crate) spec: String,
+}
+
+impl RuntimeChordBinding {
+    fn is_leader(&self) -> bool {
+        self.spec.starts_with("leader ")
+    }
+
+    /// Transcript selection remains active beside pager actions on native transcript surfaces.
+    fn overlaps(&self, action: KeymapActionId) -> bool {
+        let transcript = KeymapContextSet::transcript().with_transcript_select();
+        let selection_action = |action: KeymapActionId| {
+            matches!(
+                (action.context, action.action),
+                (KeymapContext::Global, "select_transcript")
+                    | (KeymapContext::Pager, "mark_markdown")
+            )
+        };
+        self.action.overlaps(action)
+            || (selection_action(self.action) || selection_action(action))
+                && transcript.contains_action(self.action)
+                && transcript.contains_action(action)
+            || self.is_leader()
+                && [
+                    KeymapContextSet::browsing(),
+                    KeymapContextSet::new(KeymapContext::Global)
+                        .with(KeymapContext::Chat)
+                        .with_transcript_close(),
+                ]
+                .iter()
+                .any(|contexts| {
+                    contexts.contains_action(self.action) && contexts.contains_action(action)
+                })
+    }
 }
 
 /// Chord bindings plus configured alternatives in declaration order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RuntimeChordKeymap {
+    pub(crate) leader: Vec<KeyBinding>,
     pub(crate) bindings: Vec<RuntimeChordBinding>,
     configured_specs: Vec<(KeymapActionId, Vec<String>)>,
 }
@@ -152,6 +404,7 @@ pub(crate) struct RuntimeChordKeymap {
 impl RuntimeChordKeymap {
     pub(super) fn from_config(keymap: &TuiKeymap) -> Result<Self, String> {
         let mut keymap_chords = Self::default();
+        let mut leader_bindings = Vec::new();
         for action in keymap_action_ids() {
             let Some(configured) = effective_configured_binding(keymap, action) else {
                 continue;
@@ -162,7 +415,22 @@ impl RuntimeChordKeymap {
                 if configured_specs.iter().any(|configured| configured == raw) {
                     continue;
                 }
-                if let Some((prefix, completion)) = raw.split_once(' ') {
+                if let Some(completion) = raw.strip_prefix("leader ") {
+                    let invalid_binding = || {
+                        format!(
+                            "Invalid `{}` = `{raw}`. Use `leader` followed by one key, such as \
+`leader c`.",
+                            action.config_path()
+                        )
+                    };
+                    leader_bindings.push((
+                        action,
+                        normalize_chord_binding(
+                            parse_keybinding(completion).ok_or_else(invalid_binding)?,
+                        ),
+                        raw.to_string(),
+                    ));
+                } else if let Some((prefix, completion)) = raw.split_once(' ') {
                     let invalid_binding = || {
                         format!(
                             "Invalid `{}` = `{raw}`. Use a single key such as `ctrl-a` \
@@ -225,6 +493,34 @@ or a two-stroke chord such as `ctrl-x ctrl-t`.",
                 spec: "g g".to_string(),
             });
         }
+        super::leader::resolve(keymap, &mut keymap_chords)?;
+        let explicit_count = leader_bindings
+            .len()
+            .saturating_mul(keymap_chords.leader.len());
+        if explicit_count > MAX_LEADER_CHORD_BINDINGS {
+            return Err(format!(
+                "Too many leader shortcut combinations (maximum {MAX_LEADER_CHORD_BINDINGS}). \
+Reduce `tui.keymap.global.leader` alternatives or `leader ...` bindings."
+            ));
+        }
+        for (action, completion, spec) in leader_bindings {
+            for &prefix in &keymap_chords.leader {
+                let chord = KeyChord { prefix, completion };
+                if let Some(existing) = keymap_chords
+                    .bindings
+                    .iter_mut()
+                    .find(|existing| existing.action == action && existing.chord == chord)
+                {
+                    existing.spec.clone_from(&spec);
+                } else {
+                    keymap_chords.bindings.push(RuntimeChordBinding {
+                        action,
+                        chord,
+                        spec: spec.clone(),
+                    });
+                }
+            }
+        }
         Ok(keymap_chords)
     }
 
@@ -246,6 +542,11 @@ or a two-stroke chord such as `ctrl-x ctrl-t`.",
                     !(contexts.0 & TRANSCRIPT_CLOSE != 0
                         && binding.action.context == KeymapContext::Pager
                         && binding.action.action == "close_transcript"),
+                    !(contexts.0 & TRANSCRIPT_ACTIONS != 0
+                        && binding.action.context == KeymapContext::Pager),
+                    contexts.0 & MAIN_COMPOSER_FOCUS != 0
+                        && contexts.contains(KeymapContext::Agents)
+                        && binding.action.context != KeymapContext::Agents,
                     contexts.is_warnings() && binding.action.context != KeymapContext::List,
                     contexts.is_warnings() && binding.action.context == KeymapContext::Global,
                 )
@@ -260,24 +561,35 @@ or a two-stroke chord such as `ctrl-x ctrl-t`.",
             })
     }
 
-    /// Return the user's first configured shortcut without exposing dispatch tokens.
+    /// Return the user's first active configured shortcut without exposing dispatch tokens.
     pub(crate) fn primary_hint(
         &self,
         action: KeymapActionId,
         bindings: &[KeyBinding],
     ) -> Option<crate::key_hint::ShortcutHint> {
-        if let Some(spec) = self
-            .configured_specs(action)
-            .and_then(|specs| specs.first())
-        {
-            return if let Some((prefix, completion)) = spec.split_once(' ') {
-                Some(crate::key_hint::ShortcutHint::Chord {
-                    prefix: parse_keybinding(prefix)?,
-                    completion: parse_keybinding(completion)?,
-                })
-            } else {
-                parse_keybinding(spec).map(crate::key_hint::ShortcutHint::Single)
-            };
+        if let Some(hint) = self.configured_specs(action).and_then(|specs| {
+            specs.iter().find_map(|spec| {
+                if let Some((prefix, completion)) = spec.split_once(' ') {
+                    Some(crate::key_hint::ShortcutHint::Chord {
+                        prefix: if prefix == "leader" {
+                            *self.leader.first()?
+                        } else {
+                            parse_keybinding(prefix)?
+                        },
+                        completion: parse_keybinding(completion)?,
+                    })
+                } else {
+                    parse_keybinding(spec)
+                        .filter(|configured| {
+                            bindings.iter().any(|binding| {
+                                binding.normalized_parts() == configured.normalized_parts()
+                            })
+                        })
+                        .map(crate::key_hint::ShortcutHint::Single)
+                }
+            })
+        }) {
+            return Some(hint);
         }
 
         super::primary_binding(bindings)
@@ -305,13 +617,70 @@ pub(crate) enum KeyChordMatch {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PendingChord {
-    started_at: Instant,
-    prefix: KeyBinding,
+pub(crate) struct PendingChord {
+    pub(crate) started_at: Instant,
+    persistent: bool,
+    pub(crate) prefix: KeyBinding,
     contexts: KeymapContextSet,
 }
 
-/// Tracks one pending two-stroke chord without buffering ordinary input.
+impl PendingChord {
+    pub(crate) fn actions(self, keymap: &RuntimeChordKeymap) -> Vec<(KeymapActionId, Vec<String>)> {
+        let mut actions = Vec::<(KeymapActionId, Vec<String>)>::new();
+        for binding in self.completions(keymap) {
+            let action = binding.action;
+            let key = binding.chord.completion.display_label();
+            if let Some((_, keys)) = actions.iter_mut().find(|(id, _)| *id == action) {
+                keys.push(key);
+            } else {
+                actions.push((action, vec![key]));
+            }
+        }
+        actions
+    }
+
+    pub(crate) fn guide(
+        self,
+        keymap: &RuntimeChordKeymap,
+        is_available: impl Fn(KeymapActionId) -> bool,
+    ) -> Option<crate::bottom_pane::ShortcutHud> {
+        use crate::bottom_pane::ShortcutHud;
+        use ratatui::style::Stylize;
+        let rows: Vec<_> = self
+            .actions(keymap)
+            .into_iter()
+            .filter(|(action, _)| is_available(*action))
+            .map(|(action, keys)| {
+                ShortcutHud::item(
+                    keys.join(" / "),
+                    crate::keymap_setup::action_label(action.action).into(),
+                )
+            })
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        Some(ShortcutHud::new(
+            self.prefix.display_label(),
+            rows,
+            vec!["Esc cancel".dim().into()],
+        ))
+    }
+
+    pub(crate) fn completions(
+        self,
+        keymap: &RuntimeChordKeymap,
+    ) -> impl Iterator<Item = &RuntimeChordBinding> {
+        keymap.bindings.iter().filter(move |binding| {
+            let (code, modifiers) = binding.chord.completion.parts();
+            keymap
+                .binding_for_completion(self.prefix, KeyEvent::new(code, modifiers), self.contexts)
+                .is_some_and(|active| std::ptr::eq(active, *binding))
+        })
+    }
+}
+
+/// Tracks one pending chord or leader menu without buffering ordinary input.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct KeyChordMatcher {
     pending: Option<PendingChord>,
@@ -322,63 +691,39 @@ impl KeyChordMatcher {
         self.pending.is_some()
     }
 
-    /// Derive one presentation for the pending chord from the matcher that owns it.
-    pub(crate) fn pending_hint_items(
+    /// Workspace leaders support pane-specific labels and wheel passthrough.
+    pub(crate) fn workspace_leader(&self) -> Option<PendingChord> {
+        self.pending
+            .filter(|p| p.persistent && p.contexts.0 & PANE_DIRECTION != 0)
+    }
+
+    pub(crate) fn visible_pending(
+        &self,
+        frames: &crate::tui::FrameRequester,
+    ) -> Option<PendingChord> {
+        let pending = self.pending?;
+        let elapsed = pending.started_at.elapsed();
+        if elapsed < CHORD_REVEAL_DELAY {
+            frames.schedule_frame_in(CHORD_REVEAL_DELAY - elapsed);
+            return None;
+        }
+        if !pending.persistent {
+            let remaining = KEY_CHORD_TIMEOUT.checked_sub(elapsed)?;
+            if remaining.is_zero() {
+                return None;
+            }
+            frames.schedule_frame_in(remaining);
+        }
+        Some(pending)
+    }
+
+    pub(crate) fn guide(
         &self,
         keymap: &RuntimeChordKeymap,
-        width: u16,
-    ) -> Option<Vec<(String, String)>> {
-        let pending = self.pending?;
-        let mut items = vec![(pending.prefix.display_label(), "then".to_string())];
-        for binding in keymap
-            .bindings
-            .iter()
-            .filter(|binding| {
-                let (code, modifiers) = binding.chord.completion.parts();
-                keymap
-                    .binding_for_completion(
-                        pending.prefix,
-                        KeyEvent::new(code, modifiers),
-                        pending.contexts,
-                    )
-                    .is_some_and(|active| std::ptr::eq(active, *binding))
-            })
-            .take(/*n*/ 6)
-        {
-            let label = match binding.action.action {
-                "focus_activity" => "activity",
-                "find_transcript" => "find",
-                "open_warnings" => "warnings",
-                action => action,
-            };
-            items.push((
-                binding.chord.completion.display_label(),
-                label.replace('_', " "),
-            ));
-        }
-        items.push(("esc".to_string(), "cancel".to_string()));
-        if crate::bottom_pane::footer_hint_items_line(&items).width() > usize::from(width) {
-            let compact: Vec<_> = items[1..]
-                .iter()
-                .map(|(key, action)| {
-                    let action = match action.as_str() {
-                        "activity" => "inspect",
-                        action => action,
-                    };
-                    (key.clone(), action.to_string())
-                })
-                .collect();
-            let mut fitting = Vec::new();
-            for item in compact {
-                fitting.push(item);
-                if crate::bottom_pane::footer_hint_items_line(&fitting).width() > usize::from(width)
-                {
-                    fitting.pop();
-                }
-            }
-            return Some(fitting);
-        }
-        Some(items)
+        frames: &crate::tui::FrameRequester,
+    ) -> Option<crate::bottom_pane::ShortcutHud> {
+        let pending = self.visible_pending(frames)?;
+        pending.guide(keymap, |_| true)
     }
 
     pub(crate) fn cancel(&mut self) -> bool {
@@ -387,7 +732,8 @@ impl KeyChordMatcher {
 
     pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> bool {
         if self.pending.is_some_and(|pending| {
-            pending.contexts != contexts || pending.started_at.elapsed() >= KEY_CHORD_TIMEOUT
+            pending.contexts != contexts
+                || (!pending.persistent && pending.started_at.elapsed() >= KEY_CHORD_TIMEOUT)
         }) {
             self.pending = None;
             return true;
@@ -415,7 +761,9 @@ impl KeyChordMatcher {
         }
 
         if let Some(pending) = self.pending.take() {
-            if crate::key_hint::plain(KeyCode::Esc).is_press(key_event) {
+            if crate::key_hint::plain(KeyCode::Esc).is_press(key_event)
+                || (pending.persistent && chord_stroke_matches(pending.prefix, key_event))
+            {
                 return KeyChordMatch::Cancelled;
             }
             if let Some(binding) =
@@ -437,8 +785,18 @@ impl KeyChordMatcher {
             })
             .map(|binding| binding.chord.prefix)
         {
+            let persistent = keymap.bindings.iter().any(|binding| {
+                binding.chord.prefix == prefix
+                    && contexts.contains_action(binding.action)
+                    && (binding.is_leader()
+                        || (keymap.leader.contains(&prefix)
+                            && contexts.contains(KeymapContext::Global)
+                            && !contexts.contains(KeymapContext::List)
+                            && binding.action.context.overlaps(KeymapContext::Global)))
+            });
             self.pending = Some(PendingChord {
                 started_at: Instant::now(),
+                persistent,
                 prefix,
                 contexts,
             });
@@ -483,7 +841,7 @@ fn dispatch_binding(action: KeymapActionId) -> Option<KeyBinding> {
     ))
 }
 
-fn dispatch_event(action: KeymapActionId) -> Option<KeyEvent> {
+pub(crate) fn dispatch_event(action: KeymapActionId) -> Option<KeyEvent> {
     let (code, modifiers) = dispatch_binding(action)?.parts();
     Some(KeyEvent::new(code, modifiers))
 }
@@ -498,14 +856,14 @@ pub(crate) fn is_dispatch_token(binding: KeyBinding) -> bool {
     )
 }
 
-fn is_dispatch_token_event(event: KeyEvent) -> bool {
+pub(crate) fn is_dispatch_token_event(event: KeyEvent) -> bool {
     matches!(
         event.code,
         KeyCode::F(FIRST_DISPATCH_FUNCTION_KEY..=LAST_DISPATCH_FUNCTION_KEY)
     )
 }
 
-fn chord_stroke_matches(binding: KeyBinding, key_event: KeyEvent) -> bool {
+pub(crate) fn chord_stroke_matches(binding: KeyBinding, key_event: KeyEvent) -> bool {
     let ctrl_slash = crate::key_hint::ctrl(KeyCode::Char('/'));
     let ctrl_seven = crate::key_hint::ctrl(KeyCode::Char('7'));
 
@@ -547,9 +905,24 @@ pub(super) fn validate_chord_conflicts(keymap: &RuntimeKeymap) -> Result<(), Str
     for (index, binding) in keymap.chords.bindings.iter().enumerate() {
         validate_binding_shape(binding)?;
         validate_reserved_strokes(binding)?;
+        if binding.chord.completion == binding.chord.prefix
+            && ((keymap.chords.leader.contains(&binding.chord.prefix)
+                && binding.action.context.overlaps(KeymapContext::Global))
+                || keymap.chords.bindings.iter().any(|leader| {
+                    leader.is_leader()
+                        && leader.chord.prefix == binding.chord.prefix
+                        && leader.overlaps(binding.action)
+                }))
+        {
+            return Err(format!(
+                "Ambiguous `{}` = `{}`: repeating the leader is reserved for cancellation.",
+                binding.action.config_path(),
+                binding.spec,
+            ));
+        }
 
         if let Some(conflict) = runtime_action_bindings(keymap)
-            .filter(|candidate| binding.action.overlaps(candidate.id))
+            .filter(|candidate| binding.overlaps(candidate.id))
             .find(|candidate| {
                 candidate.bindings.iter().any(|single| {
                     normalize_chord_binding(*single).parts() == binding.chord.prefix.parts()
@@ -567,8 +940,21 @@ Unbind or remap the existing shortcut before using it as a chord prefix.",
 
         for previous in &keymap.chords.bindings[..index] {
             if previous.action != binding.action
-                && previous.action.overlaps(binding.action)
+                && (previous.overlaps(binding.action) || binding.overlaps(previous.action))
                 && previous.chord == binding.chord
+                && !matches!(
+                    (
+                        (previous.action.context, previous.action.action),
+                        (binding.action.context, binding.action.action),
+                    ),
+                    (
+                        (KeymapContext::Global, "find_transcript"),
+                        (KeymapContext::Pager, "find")
+                    ) | (
+                        (KeymapContext::Pager, "find"),
+                        (KeymapContext::Global, "find_transcript")
+                    )
+                )
             {
                 return Err(format!(
                     "Ambiguous `{}` = `{}`: the same chord is already assigned to `{}`. \
@@ -600,13 +986,13 @@ Windows. Choose a different chord and retry.",
     }
 
     if matches!(prefix_key, KeyCode::Char(_))
-        && !crate::key_hint::has_ctrl_or_alt(prefix_modifiers)
+        && crate::key_hint::is_plain_text_key_event(KeyEvent::new(prefix_key, prefix_modifiers))
         && !binding.action.context.allows_plain_chord_prefix()
         && binding.action.context != KeymapContext::Agents
     {
         return Err(format!(
             "Invalid `{path}` = `{}`: a chord prefix outside Vim or the command center must use ctrl, \
-alt, or a non-character key so ordinary text input is not intercepted.",
+alt, super, or a non-character key so ordinary text input is not intercepted.",
             binding.spec
         ));
     }

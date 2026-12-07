@@ -1,12 +1,11 @@
-//! Local file-link parsing, label comparison, and display for Markdown transcripts.
+//! Local file-link destination parsing and display for Markdown transcripts.
 //!
-//! Markdown rendering intentionally treats local file links differently from normal web links. For
-//! local paths, transcripts always show the real file target (including normalized location
-//! suffixes) and can shorten absolute paths relative to a known working directory. Descriptive
-//! Markdown labels remain visible alongside that target, while path-like labels collapse to the
-//! canonical target to avoid duplicate file references.
-//!
+//! Local Markdown links preserve their labels. Since ordinary file destinations have no trusted
+//! navigation capability, the renderer also displays their target, shortening absolute paths
+//! relative to the session working directory when possible. This module only formats destinations;
+//! it does not resolve files or infer execution-host paths from the frontend filesystem.
 
+use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::normalize_markdown_hash_location_suffix;
 use regex_lite::Regex;
@@ -22,12 +21,184 @@ static COLON_LOCATION_SUFFIX_RE: LazyLock<Regex> =
         },
     );
 
-// Covered by load_location_suffix_regexes.
 static HASH_LOCATION_SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| match Regex::new(r"^L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?$") {
         Ok(regex) => regex,
         Err(error) => panic!("invalid hash location regex: {error}"),
     });
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SourcePoint {
+    pub(crate) line: usize,
+    pub(crate) column: Option<usize>,
+}
+
+/// One-based source coordinates. An end point denotes an inclusive range of lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SourceLocation {
+    pub(crate) start: SourcePoint,
+    pub(crate) end: Option<SourcePoint>,
+}
+
+impl SourceLocation {
+    pub(crate) fn single(line: usize, column: Option<usize>) -> Self {
+        Self {
+            // Single locations historically treat zero coordinates as one.
+            start: SourcePoint {
+                line: line.max(1),
+                column: column.map(|n| n.max(1)),
+            },
+            end: None,
+        }
+    }
+
+    // The suffix matchers validate the shape and normalize both spellings to colon form.
+    fn parse(suffix: &str) -> Option<Self> {
+        let mut points = suffix.strip_prefix(':')?.split(['-', '–']);
+        let parse_point = |point: &str| {
+            let mut fields = point.split(':');
+            Some(SourcePoint {
+                line: fields.next()?.parse().ok()?,
+                column: fields.next().map(str::parse).transpose().ok()?,
+            })
+        };
+        let start = parse_point(points.next()?)?;
+        let Some(end) = points.next() else {
+            return Some(Self::single(start.line, start.column));
+        };
+        let end = parse_point(end)?;
+        // Missing columns span from the start of the first line to the end of the last.
+        let first = (start.line, start.column.unwrap_or(1));
+        let last = (end.line, end.column.unwrap_or(usize::MAX));
+        if start.line == 0 || start.column == Some(0) || end.column == Some(0) || first > last {
+            return None;
+        }
+        Some(Self {
+            start,
+            end: Some(end),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileLink {
+    pub(crate) path: String,
+    pub(crate) location: Option<SourceLocation>,
+}
+
+impl FileLink {
+    pub(crate) fn is_image(&self) -> bool {
+        self.location.is_none() && crate::sidebar_image::supports_path(&self.path)
+    }
+}
+
+pub(crate) fn is_markdown_file(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+    })
+}
+
+pub(super) fn local_image_path(
+    destination: &str,
+    cwd: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    let link = sidebar_file_link(destination)?;
+    let path = Path::new(&link.path);
+    if link.location.is_some() || is_absolute_local_link_path(&link.path) != path.is_absolute() {
+        return None;
+    }
+    let resolved = cwd.unwrap_or_else(|| Path::new("")).join(path);
+    #[cfg(windows)]
+    if !matches!(resolved.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return None;
+    }
+    resolved.is_absolute().then_some(resolved)
+}
+
+pub(crate) fn sidebar_file_link(destination: &str) -> Option<FileLink> {
+    if destination.len() > 8192 || destination.contains('?') {
+        return None;
+    }
+    if destination.starts_with("file://") && Url::parse(destination).ok()?.has_host() {
+        return None;
+    }
+    let (path, location) = parse_local_link_target(destination, /*for_navigation*/ true)?;
+    if destination.contains('#') && location.is_none() {
+        return None;
+    }
+    let location = match location {
+        Some(suffix) => Some(SourceLocation::parse(&suffix)?),
+        None => None,
+    };
+    (!path.is_empty()
+        && !path.ends_with('/')
+        && path.len() <= 4096
+        && !path.starts_with('~')
+        && !path.starts_with("//")
+        && !path.chars().any(char::is_control)
+        && (is_absolute_local_link_path(&path) || Url::parse(&path).is_err()))
+    .then_some(FileLink { path, location })
+}
+
+/// Recognize complete, path-shaped range tokens in prose. Explicit Markdown links also
+/// support spaces and extensionless filenames. Never infer a file from a bare number or URL.
+pub(super) fn bare_file_ranges<'a>(
+    text: &'a str,
+    prefix: &str,
+) -> impl Iterator<Item = (std::range::Range<usize>, FileLink)> + 'a {
+    // A formatting boundary may split a path or URL (e.g. src/__tests__/file.ts).
+    // Only start a link on a complete token, including one enclosed in emphasis.
+    let prefix = prefix.strip_suffix('\\').unwrap_or(prefix);
+    let at_boundary = prefix
+        .trim_end_matches(['*', '_', '~'])
+        .chars()
+        .next_back()
+        .is_none_or(|ch| {
+            ch.is_whitespace() || matches!(ch, '(' | '[' | '<' | '|' | '>' | '"' | '\'')
+        });
+    text.split_whitespace().filter_map(move |token| {
+        if !at_boundary && text.substr_range(token)?.start == 0 {
+            return None;
+        }
+        let token =
+            token.trim_end_matches([')', ']', '>', '"', '\'', '.', ',', ';', ':', '!', '?']);
+        if !token.ends_with(|ch: char| ch.is_ascii_digit())
+            || !token.contains(['-', '–'])
+            || !token.contains([':', '#'])
+        {
+            return None;
+        }
+        // Strip unmatched prose wrappers, preserving balanced [id] and (group) directories.
+        let mut paren = token
+            .matches('(')
+            .count()
+            .saturating_sub(token.matches(')').count());
+        let mut bracket = token
+            .matches('[')
+            .count()
+            .saturating_sub(token.matches(']').count());
+        let candidate = token.trim_start_matches(|ch| {
+            let remaining = match ch {
+                '(' => &mut paren,
+                '[' => &mut bracket,
+                _ => return matches!(ch, '<' | '"' | '\''),
+            };
+            let trim = *remaining > 0;
+            *remaining = remaining.saturating_sub(1);
+            trim
+        });
+        let link = sidebar_file_link(candidate)?;
+        if link.location?.end.is_none()
+            || link.path.contains("://")
+            || !link.path.contains(['.', '/', '\\'])
+        {
+            return None;
+        }
+        Some((text.substr_range(candidate)?, link))
+    })
+}
 
 pub(super) fn is_local_path_like_link(dest_url: &str) -> bool {
     dest_url.starts_with("file://")
@@ -43,59 +214,13 @@ pub(super) fn is_local_path_like_link(dest_url: &str) -> bool {
         )
 }
 
-/// Decide whether a local-file link label adds meaning beyond its canonical target.
-///
-/// Matching path-like labels collapse to the target; prose labels remain visible.
-pub(super) fn should_render_local_link_label(label: &str, destination: &str) -> bool {
-    let label = label.trim();
-    if label.is_empty() {
-        return false;
-    }
-    let Some(parsed_label) = comparable_local_link_path(label) else {
-        return true;
-    };
-    let Some(target) = comparable_local_link_path(destination) else {
-        return true;
-    };
-    let target_path = trim_trailing_local_path_separator(target.trim_start_matches("./"));
-    let has_boundary_suffix = |path: &str, suffix: &str| {
-        !suffix.is_empty()
-            && path
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
-    };
-    // Labels can spell a filename literally or URL-encode it. Compare both without decoding
-    // the destination twice (for example, percent%2520.rs denotes percent%20.rs).
-    let literal_label = normalize_local_link_path_text(label).to_lowercase();
-    ![literal_label, parsed_label].iter().any(|label| {
-        let label_path = trim_trailing_local_path_separator(label.trim_start_matches("./"));
-        has_boundary_suffix(target_path, label_path)
-            || (is_absolute_local_link_path(label_path)
-                && has_boundary_suffix(label_path, target_path))
-    })
-}
-
-/// Normalize original Markdown strings for comparison only, never already-rendered path text.
-/// Case and URL spelling are intentionally forgiving; the visible target retains its spelling.
-fn comparable_local_link_path(text: &str) -> Option<String> {
-    let text = if text
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"))
-    {
-        std::borrow::Cow::Owned(format!("file://{}", &text[7..]))
-    } else {
-        std::borrow::Cow::Borrowed(text)
-    };
-    let (path, _) = parse_local_link_target(&text)?;
-    Some(normalize_local_link_path_text(&path).to_lowercase())
-}
-
 /// Parse a local link target into normalized path text plus an optional location suffix.
 ///
 /// This accepts the path shapes Codex emits today: `file://` URLs, absolute and relative paths,
 /// `~/...`, Windows paths, and `#L..C..` or `:line:col` suffixes.
 pub(super) fn render_local_link_target(dest_url: &str, cwd: Option<&Path>) -> Option<String> {
-    let (path_text, location_suffix) = parse_local_link_target(dest_url)?;
+    let (path_text, location_suffix) =
+        parse_local_link_target(dest_url, /*for_navigation*/ false)?;
     let mut rendered = display_local_link_path(&path_text, cwd);
     if let Some(location_suffix) = location_suffix {
         rendered.push_str(&location_suffix);
@@ -106,17 +231,24 @@ pub(super) fn render_local_link_target(dest_url: &str, cwd: Option<&Path>) -> Op
 /// Split a local-link destination into `(normalized_path_text, location_suffix)`.
 ///
 /// The returned path text never includes a trailing `#L..` or `:line[:col]` suffix. Path
-/// normalization preserves `~/...` and rewrites path separators into display-stable forward
-/// slashes. The suffix, when present, is returned separately in normalized markdown form.
+/// normalization preserves home-relative paths and uses forward slashes as separators.
+/// A backslash in a POSIX file URI is part of the filename and is preserved.
 ///
-/// Returns `None` only when the destination looks like a `file://` URL but cannot be parsed into a
-/// local path. Plain path-like inputs always return `Some(...)` even if they are relative.
-fn parse_local_link_target(dest_url: &str) -> Option<(String, Option<String>)> {
+/// Navigation rejects partial ranges before decoding the filename.
+fn parse_local_link_target(
+    dest_url: &str,
+    for_navigation: bool,
+) -> Option<(String, Option<String>)> {
     if dest_url.starts_with("file://") {
         let url = Url::parse(dest_url).ok()?;
         // Infer the path's OS from the URI, not the host running the TUI.
         let path = PathUri::parse(&url[..url::Position::AfterPath]).ok()?;
-        let path_text = normalize_local_link_path_text(&path.inferred_native_path_string());
+        let native_path = path.inferred_native_path_string();
+        let path_text = if path.infer_path_convention() == Some(PathConvention::Posix) {
+            native_path
+        } else {
+            normalize_local_link_path_text(&native_path)
+        };
         let location_suffix = url
             .fragment()
             .and_then(normalize_hash_location_suffix_fragment);
@@ -133,20 +265,36 @@ fn parse_local_link_target(dest_url: &str) -> Option<(String, Option<String>)> {
         path_text = candidate_path;
         location_suffix = Some(normalized);
     }
-    if location_suffix.is_none()
-        && let Some(suffix) = extract_colon_location_suffix(path_text)
-    {
-        let path_len = path_text.len().saturating_sub(suffix.len());
-        path_text = &path_text[..path_len];
-        location_suffix = Some(suffix);
+    // A valid hash location disambiguates colons and dashes in POSIX filenames.
+    if location_suffix.is_none() {
+        if let Some(suffix) = extract_colon_location_suffix(path_text) {
+            let path_len = path_text.len().saturating_sub(suffix.len());
+            path_text = &path_text[..path_len];
+            location_suffix = Some(suffix);
+        }
+        if for_navigation && has_unparsed_range(path_text) {
+            return None;
+        }
     }
-
     let decoded_path_text =
         urlencoding::decode(path_text).unwrap_or(std::borrow::Cow::Borrowed(path_text));
     Some((
         normalize_local_link_path_text(&decoded_path_text),
         location_suffix,
     ))
+}
+
+// After removing a valid location, a remaining point followed by a dash
+// signals a malformed or extra range. Ignore directories and filename stems.
+fn has_unparsed_range(path: &str) -> bool {
+    let tail = path.rsplit(['.', '/', '\\']).next().unwrap_or(path);
+    let tail = &tail[tail.rfind('#').unwrap_or(0)..];
+    tail.rsplit(['-', '–']).skip(1).any(|point| {
+        COLON_LOCATION_SUFFIX_RE.is_match(point)
+            || point
+                .strip_prefix('#')
+                .is_some_and(|fragment| HASH_LOCATION_SUFFIX_RE.is_match(fragment))
+    })
 }
 
 /// Normalize a hash fragment like `L12` or `L12C3-L14C9` into the display suffix we render.

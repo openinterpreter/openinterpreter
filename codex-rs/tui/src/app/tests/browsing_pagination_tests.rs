@@ -9,7 +9,8 @@ use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Result<()> {
-    for cancel_before_completion in [false, true] {
+    for action in [None, Some(KeyCode::Esc), Some(KeyCode::Home)] {
+        let cancel_before_completion = action == Some(KeyCode::Esc);
         let (mut app, _codex_home, thread_id) =
             completed_history_app(&["Oldest", "Middle", "Newest"]).await?;
         let (mut app_server, _requests, proxy) = start_recording_app_server(
@@ -34,14 +35,15 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
                 ])) as Arc<dyn HistoryCell>
             })
             .collect();
-        app.transcript_cells
-            .extend(crate::thread_transcript::thread_items_to_transcript_cells(
+        app.thread_views.current_mut().transcript_cells.extend(
+            crate::thread_transcript::thread_items_to_transcript_cells(
                 Some(thread_id),
                 &app.config.cwd,
-                started.turns.iter().flat_map(|turn| turn.items.clone()),
+                started.turns.iter().flat_map(Turn::item_payloads).cloned(),
                 crate::thread_transcript::RawReasoningVisibility::Hidden,
                 Some(&app.config),
-            ));
+            ),
+        );
         app.enqueue_primary_thread_session(started.session, started.turns)
             .await?;
         app.scrollback_has_older_history = app_server.has_older_history(thread_id);
@@ -67,7 +69,7 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
             ),
             (true, 0)
         );
-        assert!(!app.transcript_view.needs_history(&app.transcript_cells));
+        assert!(!app.transcript_needs_history());
         app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
             .await?;
         assert_eq!(
@@ -97,13 +99,9 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
             )
             .await?;
         let next_cursor = first_page.next_cursor.clone().expect("older prompt page");
-        if cancel_before_completion {
-            app.handle_tui_event(
-                &mut tui,
-                &mut app_server,
-                TuiEvent::Key(KeyCode::Esc.into()),
-            )
-            .await?;
+        if let Some(code) = action {
+            app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(code.into()))
+                .await?;
         }
         app.handle_older_history_page(
             &mut tui,
@@ -135,6 +133,10 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
                 (app.backtrack.nth_user_message, app.transcript_view.history),
                 (2, TranscriptHistoryState::Complete)
             );
+            app.render_owned_transcript(&mut tui, size)?;
+            let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+            let text = buffer_text(buffer);
+            assert!(text.contains("Newest prompt"), "{text}");
             for (code, selected) in [(KeyCode::Left, 1), (KeyCode::Char('h'), 0)] {
                 app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(code.into()))
                     .await?;

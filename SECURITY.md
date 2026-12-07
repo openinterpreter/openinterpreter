@@ -1,26 +1,17 @@
 # Security Policy
 
-Thank you for helping us keep Open Interpreter secure.
+Thank you for helping us keep Codex secure!
 
 ## Reporting Security Issues
 
-Please do not open a public issue for a suspected vulnerability.
+The security is essential to OpenAI's mission. We appreciate the work of security researchers acting in good faith to identify and responsibly report potential vulnerabilities, helping us maintain strong privacy and security standards for our users and technology.
 
-For a vulnerability in an Open Interpreter-owned surface—such as harness
-emulation, provider compatibility, Open Interpreter packaging and updates,
-branding endpoints, ACP support, or compatibility/import behavior—email
-[killian@openinterpreter.com](mailto:killian@openinterpreter.com) with the
-subject `Open Interpreter security report`.
+Our security program is managed through Bugcrowd, and we ask that any validated vulnerabilities be reported via the [Bugcrowd program](https://bugcrowd.com/engagements/openai).
 
-Open Interpreter is built on OpenAI Codex. If the vulnerability also exists in
-unmodified Codex, follow the
-[OpenAI vulnerability disclosure program](https://bugcrowd.com/engagements/openai)
-instead. This lets the upstream security team fix the source and allows Open
-Interpreter to receive the correction through an upstream release.
+## Vulnerability Disclosure Program
 
-When uncertain, report privately through the Open Interpreter address above. We
-will route inherited issues upstream without publishing sensitive details.
+Our Vulnerability Program Guidelines are defined on our [Bugcrowd program page](https://bugcrowd.com/engagements/openai).
 
-## Operating the inherited Codex runtime safely
+## How to operate CODEX safely
 
 For details on Codex security boundaries, including sandboxing, approvals, and network controls, see [Agent approvals & security](https://developers.openai.com/codex/agent-approvals-security).

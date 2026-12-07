@@ -2,4 +2,4 @@
 source: tui/src/chatwidget/tests/approval_requests.rs
 expression: lines_to_single_string(&decision)
 ---
-✔ You approved the agent network access to http://example.com this time
+✔ You approved codex network access to http://example.com this time

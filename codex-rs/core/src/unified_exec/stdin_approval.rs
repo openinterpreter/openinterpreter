@@ -2,6 +2,7 @@
 //! Permission snapshots stay host-owned; neither an earlier approval nor a policy
 //! change alters the sandbox of an already-running process. Native launches keep
 //! their configured Windows sandbox selection; executor launches use executor defaults.
+//! Runtime-internal grants alone do not require review; agent grants and policy drift do.
 
 use super::ProcessEntry;
 use super::UnifiedExecContext;
@@ -19,6 +20,7 @@ use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::SandboxPermissions;
 use codex_protocol::permissions::NetworkSandboxPolicy;
+use codex_protocol::protocol::AskForApproval;
 use codex_sandboxing::policy_transforms::effective_permission_profile;
 use codex_sandboxing::policy_transforms::merge_permission_profiles;
 
@@ -32,6 +34,7 @@ pub(crate) struct TerminalPermissions {
     policy: TerminalPolicy,
     sandbox_source: TerminalSandboxSource,
     launch_permissions: SandboxPermissions,
+    filesystem_escalated: bool,
     additional_permissions: Option<AdditionalPermissionProfile>,
     internal_permissions: Option<AdditionalPermissionProfile>,
 }
@@ -40,6 +43,7 @@ pub(crate) struct TerminalPermissions {
 #[derive(PartialEq, Eq)]
 struct TerminalPolicy {
     sandbox: FileSystemSandboxContext,
+    has_denied_reads: bool,
     environment_network: Option<EnvironmentNetworkPolicy>,
     controller_network: Option<NetworkProxySpec>,
     controller_proxy: bool,
@@ -66,9 +70,10 @@ impl TerminalPolicy {
         }
         Self {
             sandbox,
+            has_denied_reads: environment.has_denied_reads(),
             environment_network: environment.config().network_policy.clone(),
             controller_network: turn.config.permissions.network.clone(),
-            controller_proxy: turn.network.is_some(),
+            controller_proxy: turn.network_for(environment.permission_profile()).is_some(),
         }
     }
 
@@ -99,12 +104,17 @@ impl TerminalPermissions {
                 merge_permission_profiles(additional_permissions, internal_permissions),
             ),
             sandbox_source,
-            // A bypass is a property of the successful attempt, not a difference
-            // between settings: a full-access environment can still bypass a proxy.
+            // Retain the successful attempt's authority independently from its baseline.
             launch_permissions,
+            filesystem_escalated: false,
             additional_permissions: additional_permissions.cloned(),
             internal_permissions: internal_permissions.cloned(),
         }
+    }
+
+    pub(crate) fn with_filesystem_escalation(mut self) -> Self {
+        self.filesystem_escalated = true;
+        self
     }
 
     /// Compares launch policy with current policy including retained grants,
@@ -117,25 +127,26 @@ impl TerminalPermissions {
         let bypassed = self.launch_permissions.requires_escalated_permissions();
         // Approval cannot retrofit denied reads onto a running process. Unless
         // its sandbox still matches, start a new terminal under the current policy.
-        if baseline
-            .file_system_sandbox_policy()
-            .has_denied_read_restrictions()
+        if current.has_denied_reads
             && (bypassed || self.policy.file_system_context() != current.file_system_context())
         {
             return Err(
                 "this terminal cannot enforce the current denied-read restrictions; start a new terminal",
             );
         }
-        // Once the retained settings match, only the baseline permissions can differ.
-        Ok(if bypassed || &self.policy != current {
-            SandboxPermissions::RequireEscalated
-        } else if self.policy.sandbox.permissions
-            == effective_permission_profile(baseline, /*additional_permissions*/ None)
-        {
-            SandboxPermissions::UseDefault
-        } else {
-            SandboxPermissions::WithAdditionalPermissions
-        })
+        // Runtime-internal grants are part of an ordinary launch, so only permissions
+        // beyond the baseline plus those grants need a fresh stdin approval.
+        Ok(
+            if bypassed || self.filesystem_escalated || &self.policy != current {
+                SandboxPermissions::RequireEscalated
+            } else if self.policy.sandbox.permissions
+                == effective_permission_profile(baseline, self.internal_permissions.as_ref())
+            {
+                SandboxPermissions::UseDefault
+            } else {
+                SandboxPermissions::WithAdditionalPermissions
+            },
+        )
     }
 
     fn approval_reason(
@@ -144,6 +155,8 @@ impl TerminalPermissions {
     ) -> Result<String, serde_json::Error> {
         let authority = if self.launch_permissions.requires_escalated_permissions() {
             "This terminal was launched outside the sandbox, bypassing any managed network proxy."
+        } else if self.filesystem_escalated {
+            "This terminal has approved broader filesystem access; denied reads are still enforced."
         } else if self.policy.sandbox.permissions == PermissionProfile::Disabled {
             "This terminal runs without a filesystem sandbox."
         } else {
@@ -225,16 +238,51 @@ impl ProcessEntry {
         let reason = permissions
             .approval_reason(sandbox_permissions)
             .map_err(approval_error)?;
+        // A scoped grant can authorize retained authority without permitting new
+        // sandbox escalations. Still review every input, and only recognize grants
+        // that remain active for this terminal's environment with the same policy.
+        let additional_permissions_preapproved = matches!(
+            context.step_context.turn.approval_policy(),
+            AskForApproval::Granular(policy) if !policy.sandbox_approval
+        ) && sandbox_permissions
+            == SandboxPermissions::WithAdditionalPermissions
+            && permissions
+                .additional_permissions
+                .as_ref()
+                .zip(
+                    context
+                        .step_context
+                        .turn
+                        .granted_permissions(&self.environment_id),
+                )
+                .is_some_and(|(retained, current_grants)| {
+                    // Root containment does not prove filesystem coverage: child
+                    // restrictions, protected metadata, and symlinks can differ.
+                    // Require the original filesystem grants, including their order.
+                    retained.file_system == current_grants.file_system
+                        && (retained
+                            .network
+                            .as_ref()
+                            .and_then(|network| network.enabled)
+                            != Some(true)
+                            || current_grants
+                                .network
+                                .as_ref()
+                                .and_then(|network| network.enabled)
+                                == Some(true))
+                });
         let action = ApprovalAction::WriteStdin {
             id: self.call_id.clone(),
             approval_id: context.call_id.clone(),
             environment_id: self.environment_id.clone(),
             process_id: self.process_id,
+            original_command: self.hook_command.clone(),
             input: input.to_string(),
             cwd: self.cwd.clone(),
             tty: self.tty,
             sandbox_permissions,
             additional_permissions: permissions.additional_permissions.clone(),
+            additional_permissions_preapproved,
         };
         Ok(Some((action, reason)))
     }

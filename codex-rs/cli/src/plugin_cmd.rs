@@ -5,9 +5,12 @@ use anyhow::ensure;
 use clap::Parser;
 use codex_app_server_protocol::PluginAuthPolicy;
 use codex_app_server_protocol::PluginInstallPolicy;
+use codex_config::types::PluginsConfigToml;
 use codex_core::config::Config;
-use codex_core::config::find_codex_home;
+use codex_core::config::ConfigOverrides;
+use codex_core::config::LoaderOverrides;
 use codex_core::plugins_manager_for_config;
+use codex_core::plugins_manager_for_config_with_runtime;
 use codex_core_plugins::ConfiguredMarketplace;
 use codex_core_plugins::OPENAI_BUNDLED_MARKETPLACE_NAME;
 use codex_core_plugins::PluginInstallOutcome;
@@ -29,6 +32,7 @@ use codex_core_plugins::remote::RemoteMarketplace;
 use codex_core_plugins::remote::RemoteMarketplaceSource;
 use codex_core_plugins::remote::RemotePluginCatalogCacheMode;
 use codex_core_plugins::remote::RemotePluginSummary;
+use codex_core_plugins::remote_bundle::with_archive_verification_telemetry;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
@@ -37,41 +41,24 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cli::CliConfigOverrides;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::io;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tracing::Dispatch;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::filter_fn;
+use tracing_subscriber::layer::SubscriberExt;
 
+use crate::cloud_config;
 use crate::marketplace_cmd::MarketplaceCli;
 
 const OPENAI_BUNDLED_ALPHA_MARKETPLACE_NAME: &str = "openai-bundled-alpha";
 const OPENAI_PRIMARY_RUNTIME_MARKETPLACE_NAME: &str = "openai-primary-runtime";
 
-fn plugin_command(suffix: &str) -> String {
-    format!(
-        "{} plugin{suffix}",
-        codex_product_info::Product::current().command_name()
-    )
-}
-
-fn add_plugin_examples() -> String {
-    let command = plugin_command(" add");
-    format!("Examples:\n  {command} sample@debug\n  {command} sample --marketplace debug")
-}
-
-fn list_plugin_examples() -> String {
-    let command = plugin_command(" list");
-    format!(
-        "Examples:\n  {command}\n  {command} --marketplace debug\n  {command} --json\n  {command} --available --json"
-    )
-}
-
-fn remove_plugin_examples() -> String {
-    let command = plugin_command(" remove");
-    format!("Examples:\n  {command} sample@debug\n  {command} sample --marketplace debug")
-}
-
 #[derive(Debug, Parser)]
-#[command(bin_name = plugin_command(""))]
+#[command(bin_name = "codex plugin")]
 pub struct PluginCli {
     #[clap(flatten)]
     pub config_overrides: CliConfigOverrides,
@@ -103,8 +90,8 @@ pub enum PluginSubcommand {
 
 #[derive(Debug, Parser)]
 #[command(
-    bin_name = plugin_command(" add"),
-    after_help = add_plugin_examples()
+    bin_name = "codex plugin add",
+    after_help = "Examples:\n  codex plugin add sample@debug\n  codex plugin add sample --marketplace debug"
 )]
 pub struct AddPluginArgs {
     /// Plugin selector to install: either PLUGIN@MARKETPLACE or PLUGIN with --marketplace.
@@ -122,8 +109,8 @@ pub struct AddPluginArgs {
 
 #[derive(Debug, Parser)]
 #[command(
-    bin_name = plugin_command(" list"),
-    after_help = list_plugin_examples()
+    bin_name = "codex plugin list",
+    after_help = "Examples:\n  codex plugin list\n  codex plugin list --marketplace debug\n  codex plugin list --json\n  codex plugin list --available --json"
 )]
 pub struct ListPluginsArgs {
     /// Only list plugins from this marketplace name.
@@ -141,8 +128,8 @@ pub struct ListPluginsArgs {
 
 #[derive(Debug, Parser)]
 #[command(
-    bin_name = plugin_command(" remove"),
-    after_help = remove_plugin_examples()
+    bin_name = "codex plugin remove",
+    after_help = "Examples:\n  codex plugin remove sample@debug\n  codex plugin remove sample --marketplace debug"
 )]
 pub struct RemovePluginArgs {
     /// Plugin selector to remove: either PLUGIN@MARKETPLACE or PLUGIN with --marketplace.
@@ -158,17 +145,14 @@ pub struct RemovePluginArgs {
     json: bool,
 }
 
-pub async fn run_plugin_add(
-    overrides: Vec<(String, toml::Value)>,
-    args: AddPluginArgs,
-) -> Result<()> {
-    let context = load_plugin_command_context(overrides).await?;
+pub async fn run_plugin_add(overrides: &CliConfigOverrides, args: AddPluginArgs) -> Result<()> {
     let AddPluginArgs {
         plugin,
         marketplace_name,
         json,
     } = args;
     let selection = parse_plugin_selection(plugin, marketplace_name)?;
+    let context = load_plugin_command_context(overrides, Some(&selection.marketplace_name)).await?;
     let outcome = if selection.marketplace_name == REMOTE_GLOBAL_MARKETPLACE_NAME {
         let mut listing = fetch_remote_marketplaces(
             &context,
@@ -192,20 +176,34 @@ pub async fn run_plugin_add(
             .await?;
         }
         let plugin = resolve_remote_plugin(listing.marketplaces, &selection)?;
-        context
-            .manager
-            .install_remote_plugin(
-                &context.plugins_input,
-                context.auth.as_ref(),
-                RemotePluginInstallRequest {
-                    marketplace_name: selection.marketplace_name,
-                    remote_plugin_id: plugin.remote_plugin_id,
-                    install_attempt_id: None,
-                },
-                /*on_effective_plugins_changed*/ None,
+        let install = context.manager.install_remote_plugin(
+            &context.plugins_input,
+            context.auth.as_ref(),
+            RemotePluginInstallRequest {
+                marketplace_name: selection.marketplace_name,
+                remote_plugin_id: plugin.remote_plugin_id,
+                install_attempt_id: None,
+            },
+            /*on_effective_plugins_changed*/ None,
+        );
+        with_archive_verification_telemetry(install, |event_name| {
+            let provider = codex_core::otel_init::build_provider(
+                &context.config,
+                env!("CARGO_PKG_VERSION"),
+                /*service_name_override*/ None,
+                /*default_analytics_enabled*/ false,
             )
-            .await?
-            .installed
+            .ok()
+            .flatten()?;
+            let dispatch = provider.logger_layer().map(|logger| {
+                let logger =
+                    logger.with_filter(filter_fn(move |metadata| metadata.name() == event_name));
+                Dispatch::new(tracing_subscriber::registry().with(logger))
+            });
+            Some((provider, dispatch))
+        })
+        .await?
+        .installed
     } else {
         let marketplace = find_marketplace_for_plugin(
             &context.manager,
@@ -265,11 +263,8 @@ impl JsonPluginAddOutput {
     }
 }
 
-pub async fn run_plugin_list(
-    overrides: Vec<(String, toml::Value)>,
-    args: ListPluginsArgs,
-) -> Result<()> {
-    let context = load_plugin_command_context(overrides).await?;
+pub async fn run_plugin_list(overrides: &CliConfigOverrides, args: ListPluginsArgs) -> Result<()> {
+    let context = load_plugin_command_context(overrides, args.marketplace_name.as_deref()).await?;
     let remote_listing = fetch_remote_marketplaces(
         &context,
         args.marketplace_name.as_deref(),
@@ -318,12 +313,9 @@ pub async fn run_plugin_list(
                 path: Some(marketplace.path),
             }
         })
-        .chain(
-            remote_listing
-                .marketplaces
-                .into_iter()
-                .map(PluginListMarketplace::from),
-        )
+        .chain(remote_listing.marketplaces.into_iter().map(|marketplace| {
+            PluginListMarketplace::from_remote(marketplace, &plugins_input.plugins)
+        }))
         .filter(|marketplace| {
             args.marketplace_name
                 .as_ref()
@@ -331,17 +323,49 @@ pub async fn run_plugin_list(
         })
         .collect::<Vec<_>>();
 
+    write_plugin_list(&mut io::stdout().lock(), marketplaces, args)
+}
+
+fn write_plugin_list(
+    writer: &mut impl Write,
+    marketplaces: Vec<PluginListMarketplace>,
+    args: ListPluginsArgs,
+) -> Result<()> {
+    let result = render_plugin_list(writer, marketplaces, args)
+        .and_then(|()| writer.flush().map_err(Into::into));
+    match result {
+        // A consumer such as `head` may finish before the full catalog is written.
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+        {
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn render_plugin_list(
+    writer: &mut impl Write,
+    marketplaces: Vec<PluginListMarketplace>,
+    args: ListPluginsArgs,
+) -> Result<()> {
     if args.json {
         let output = JsonPluginListOutput::from_marketplaces(marketplaces, args.available);
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        writeln!(writer, "{}", serde_json::to_string_pretty(&output)?)?;
         return Ok(());
     }
 
     if marketplaces.is_empty() {
         if let Some(marketplace_name) = args.marketplace_name {
-            println!("No plugins found in marketplace `{marketplace_name}`.");
+            writeln!(
+                writer,
+                "No plugins found in marketplace `{marketplace_name}`."
+            )?;
         } else {
-            println!("No marketplace plugins found.");
+            writeln!(writer, "No marketplace plugins found.")?;
         }
     } else {
         for (index, marketplace) in marketplaces.into_iter().enumerate() {
@@ -400,23 +424,25 @@ pub async fn run_plugin_list(
             }
 
             if index > 0 {
-                println!();
+                writeln!(writer)?;
             }
-            println!("Marketplace `{}`", marketplace.name);
+            writeln!(writer, "Marketplace `{}`", marketplace.name)?;
             if let Some(path) = &marketplace.path {
-                println!("{}", path.display());
+                writeln!(writer, "{}", path.display())?;
             } else {
-                println!("Remote catalog");
+                writeln!(writer, "Remote catalog")?;
             }
-            println!();
-            println!(
+            writeln!(writer)?;
+            writeln!(
+                writer,
                 "{:<plugin_width$}  {:<status_width$}  {:<installed_version_width$}  SOURCE",
                 "PLUGIN", "STATUS", "VERSION"
-            );
+            )?;
             for (plugin, status, installed_version, path) in rows {
-                println!(
+                writeln!(
+                    writer,
                     "{plugin:<plugin_width$}  {status:<status_width$}  {installed_version:<installed_version_width$}  {path}"
-                );
+                )?;
             }
         }
     }
@@ -430,14 +456,15 @@ struct PluginListMarketplace {
     plugins: Vec<PluginListEntry>,
 }
 
-impl From<RemoteMarketplace> for PluginListMarketplace {
-    fn from(marketplace: RemoteMarketplace) -> Self {
+impl PluginListMarketplace {
+    fn from_remote(marketplace: RemoteMarketplace, plugin_policy: &PluginsConfigToml) -> Self {
         Self {
             plugins: marketplace
                 .plugins
                 .into_iter()
                 .map(|plugin| {
                     let version = plugin.local_version.or(plugin.version);
+                    let enabled = plugin.enabled && plugin_policy.allows_plugin(&plugin.id);
                     PluginListEntry {
                         plugin_id: plugin.id,
                         name: plugin.name,
@@ -445,7 +472,7 @@ impl From<RemoteMarketplace> for PluginListMarketplace {
                         display_version: version.clone(),
                         version,
                         installed: plugin.installed,
-                        enabled: plugin.enabled,
+                        enabled,
                         source: JsonPluginSource::Remote {
                             id: plugin.remote_plugin_id,
                         },
@@ -667,16 +694,21 @@ fn auth_policy_label(policy: MarketplacePluginAuthPolicy) -> &'static str {
 }
 
 pub async fn run_plugin_remove(
-    overrides: Vec<(String, toml::Value)>,
+    overrides: &CliConfigOverrides,
     args: RemovePluginArgs,
 ) -> Result<()> {
-    let context = load_plugin_command_context(overrides).await?;
     let RemovePluginArgs {
         plugin,
         marketplace_name,
         json,
     } = args;
     let selection = parse_plugin_selection(plugin, marketplace_name)?;
+    let overrides = overrides.parse_overrides().map_err(anyhow::Error::msg)?;
+    let config = Config::load_with_cli_overrides(overrides)
+        .await
+        .context("failed to load configuration")?;
+    let context =
+        plugin_command_context_from_config(config, Some(&selection.marketplace_name)).await?;
 
     if selection.marketplace_name == REMOTE_GLOBAL_MARKETPLACE_NAME {
         ensure!(
@@ -750,26 +782,48 @@ struct PluginCommandContext {
     plugins_input: PluginsConfigInput,
     manager: Arc<PluginsManager>,
     auth: Option<CodexAuth>,
+    // Keep the shared CLI dispatcher's stack frame small enough for interactive commands.
+    config: Box<Config>,
 }
 
 async fn load_plugin_command_context(
-    overrides: Vec<(String, toml::Value)>,
+    overrides: &CliConfigOverrides,
+    marketplace_name: Option<&str>,
 ) -> Result<PluginCommandContext> {
-    let codex_home = find_codex_home().context("failed to resolve CODEX_HOME")?;
-    let config = Config::load_with_cli_overrides(overrides)
-        .await
-        .context("failed to load configuration")?;
+    let config = cloud_config::config_builder(
+        overrides,
+        LoaderOverrides::default(),
+        ConfigOverrides::default(),
+        /*resolution*/ None,
+    )
+    .await?
+    .build()
+    .await
+    .context("failed to load configuration")?;
+    plugin_command_context_from_config(config, marketplace_name).await
+}
+
+async fn plugin_command_context_from_config(
+    config: Config,
+    marketplace_name: Option<&str>,
+) -> Result<PluginCommandContext> {
     let plugins_input = config.plugins_config_input();
     let auth_manager = load_cli_auth_manager(&config).await?;
-    let manager = Arc::new(plugins_manager_for_config(
-        &config,
-        Arc::clone(&auth_manager),
-    ));
+    let auth = auth_manager.auth().await;
+    let uses_remote_catalog = plugins_input.plugins_enabled
+        && auth.as_ref().is_some_and(CodexAuth::uses_codex_backend)
+        && marketplace_name.is_none_or(|name| name == REMOTE_GLOBAL_MARKETPLACE_NAME);
+    let manager = Arc::new(if uses_remote_catalog {
+        plugins_manager_for_config_with_runtime(&config, Arc::clone(&auth_manager)).await?
+    } else {
+        plugins_manager_for_config(&config, Arc::clone(&auth_manager))
+    });
     Ok(PluginCommandContext {
-        codex_home: codex_home.to_path_buf(),
+        codex_home: config.codex_home.to_path_buf(),
         plugins_input,
         manager,
-        auth: auth_manager.auth().await,
+        auth,
+        config: Box::new(config),
     })
 }
 
@@ -849,7 +903,9 @@ async fn fetch_remote_marketplaces(
         );
         return Ok(RemoteMarketplaceListing::default());
     }
-    let service = context.plugins_input.remote_plugin_service_config();
+    let service = context
+        .manager
+        .remote_plugin_service_config(&context.plugins_input);
     let result = if context.plugins_input.remote_plugin_enabled {
         remote::fetch_remote_marketplaces(
             &service,
@@ -1114,3 +1170,7 @@ fn path_ends_with(path: &Path, suffix: &[&str]) -> bool {
             .collect::<Vec<_>>(),
     )
 }
+
+#[cfg(test)]
+#[path = "plugin_cmd_tests.rs"]
+mod tests;

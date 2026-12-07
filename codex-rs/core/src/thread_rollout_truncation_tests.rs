@@ -2,12 +2,10 @@ use super::*;
 use crate::session::step_context::StepContext;
 use crate::session::tests::build_world_state_from_turn_context;
 use crate::session::tests::make_session_and_context;
-use codex_protocol::AgentPath;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ReasoningItemReasoningSummary;
-use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
@@ -21,9 +19,13 @@ fn response_item(item: ResponseItem) -> RolloutItem {
 
 fn user_msg(text: &str) -> ResponseItem {
     ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
         id: None,
         role: "user".to_string(),
         content: vec![ContentItem::OutputText {
+            annotations: None,
+            logprobs: None,
             text: text.to_string(),
         }],
         phase: None,
@@ -33,52 +35,25 @@ fn user_msg(text: &str) -> ResponseItem {
 
 fn assistant_msg(text: &str) -> ResponseItem {
     ResponseItem::Message {
+        status: None,
+        encrypted_content: None,
         id: None,
         role: "assistant".to_string(),
         content: vec![ContentItem::OutputText {
+            annotations: None,
+            logprobs: None,
             text: text.to_string(),
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     }
-}
-
-fn developer_msg(text: &str) -> ResponseItem {
-    ResponseItem::Message {
-        id: None,
-        role: "developer".to_string(),
-        content: vec![ContentItem::InputText {
-            text: text.to_string(),
-        }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    }
-}
-
-fn inter_agent_msg(text: &str, trigger_turn: bool) -> ResponseItem {
-    let communication = InterAgentCommunication::new(
-        AgentPath::root(),
-        AgentPath::try_from("/root/worker").expect("agent path"),
-        Vec::new(),
-        text.to_string(),
-        trigger_turn,
-    );
-    communication.to_response_input_item().into()
-}
-
-fn inter_agent_communication(text: &str, trigger_turn: bool) -> RolloutItem {
-    RolloutItem::InterAgentCommunication(InterAgentCommunication::new(
-        AgentPath::root(),
-        AgentPath::try_from("/root/worker").expect("agent path"),
-        Vec::new(),
-        text.to_string(),
-        trigger_turn,
-    ))
 }
 
 fn turn_started(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+        turn_attribution: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         root_turn_id: None,
         trace_id: None,
         started_at: None,
@@ -89,7 +64,9 @@ fn turn_started(turn_id: &str) -> RolloutItem {
 
 fn turn_completed(turn_id: &str) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+        root_turn_id: None,
         turn_id: turn_id.to_string(),
+        client_turn_id: None,
         started_at: None,
         last_agent_message: None,
         error: None,
@@ -278,6 +255,8 @@ fn truncates_rollout_from_start_before_nth_user_only() {
             internal_chat_message_metadata_passthrough: None,
         },
         ResponseItem::FunctionCall {
+            status: None,
+            encrypted_content: None,
             id: None,
             call_id: "c1".to_string(),
             name: "tool".to_string(),
@@ -289,47 +268,24 @@ fn truncates_rollout_from_start_before_nth_user_only() {
         assistant_msg("a4"),
     ];
 
-    let rollout: Vec<RolloutItem> = items.iter().cloned().map(response_item).collect();
+    let mut rollout: Vec<RolloutItem> = items.into_iter().map(response_item).collect();
 
-    let truncated = truncate_rollout_before_nth_user_message_from_start(
-        rollout.clone(),
-        /*n_from_start*/ 1,
-    );
-    let expected = vec![
-        response_item(items[0].clone()),
-        response_item(items[1].clone()),
-        response_item(items[2].clone()),
-    ];
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
+    assert_eq!(fork_prefix_len(&rollout, /*n*/ 1), 3);
 
-    let truncated2 = truncate_rollout_before_nth_user_message_from_start(
-        rollout.clone(),
-        /*n_from_start*/ 2,
-    );
-    assert_eq!(
-        serde_json::to_value(&truncated2).unwrap(),
-        serde_json::to_value(&rollout).unwrap()
-    );
+    rollout.push(turn_completed("turn-2"));
+    assert_eq!(fork_prefix_len(&rollout, /*n*/ 2), rollout.len());
 }
 
 #[test]
-fn truncation_max_keeps_full_rollout() {
+fn truncation_max_keeps_completed_rollout() {
     let rollout = vec![
         response_item(user_msg("u1")),
         response_item(assistant_msg("a1")),
         response_item(user_msg("u2")),
+        turn_completed("turn-2"),
     ];
 
-    let truncated =
-        truncate_rollout_before_nth_user_message_from_start(rollout.clone(), usize::MAX);
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&rollout).unwrap()
-    );
+    assert_eq!(fork_prefix_len(&rollout, usize::MAX), rollout.len());
 }
 
 #[test]
@@ -350,15 +306,7 @@ fn truncates_rollout_from_start_applies_thread_rollback_markers() {
 
     // Effective user history after applying rollback(1) is: u1, u3, u4.
     // So n_from_start=2 should cut before u4 (not u3).
-    let truncated = truncate_rollout_before_nth_user_message_from_start(
-        rollout_items.clone(),
-        /*n_from_start*/ 2,
-    );
-    let expected = rollout_items[..7].to_vec();
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
+    assert_eq!(fork_prefix_len(&rollout_items, /*n*/ 2), 7);
 }
 
 #[tokio::test]
@@ -367,244 +315,18 @@ async fn ignores_session_prefix_messages_when_truncating_rollout_from_start() {
     let turn_context = Arc::new(turn_context);
     let world_state = build_world_state_from_turn_context(&session, &turn_context).await;
     let step_context = StepContext::for_test(turn_context);
-    let mut items = session
+    let updates = session
         .build_initial_context_with_world_state(&step_context, &world_state)
-        .await;
+        .await
+        .0;
+    let mut items = crate::context_manager::updates::merge_world_state_updates(updates);
     items.push(user_msg("feature request"));
     items.push(assistant_msg("ack"));
+    let second_user_index = items.len();
     items.push(user_msg("second question"));
     items.push(assistant_msg("answer"));
 
-    let rollout_items: Vec<RolloutItem> = items.iter().cloned().map(response_item).collect();
+    let rollout_items: Vec<RolloutItem> = items.into_iter().map(response_item).collect();
 
-    let truncated =
-        truncate_rollout_before_nth_user_message_from_start(rollout_items, /*n_from_start*/ 1);
-    let expected: Vec<RolloutItem> = vec![
-        response_item(items[0].clone()),
-        response_item(items[1].clone()),
-        response_item(items[2].clone()),
-        response_item(items[3].clone()),
-    ];
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-}
-
-#[test]
-fn truncates_rollout_to_last_n_fork_turns_counts_trigger_turn_messages() {
-    let rollout = vec![
-        response_item(user_msg("u1")),
-        response_item(assistant_msg("a1")),
-        response_item(inter_agent_msg(
-            "queued message",
-            /*trigger_turn*/ false,
-        )),
-        response_item(assistant_msg("a2")),
-        response_item(inter_agent_msg(
-            "triggered task",
-            /*trigger_turn*/ true,
-        )),
-        response_item(assistant_msg("a3")),
-        response_item(user_msg("u2")),
-        response_item(assistant_msg("a4")),
-    ];
-
-    let truncated = truncate_rollout_to_last_n_fork_turns(rollout.clone(), /*n_from_end*/ 2);
-    let expected = rollout[4..].to_vec();
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-}
-
-#[test]
-fn fork_turn_positions_use_inter_agent_delivery_metadata() {
-    let rollout = vec![
-        response_item(user_msg("user task")),
-        inter_agent_communication("queued during user turn", /*trigger_turn*/ false),
-        response_item(assistant_msg("first answer")),
-        inter_agent_communication("follow-up task", /*trigger_turn*/ true),
-        response_item(assistant_msg("second answer")),
-        response_item(user_msg("next user task")),
-    ];
-
-    assert_eq!(fork_turn_positions_in_rollout(&rollout), vec![0, 3, 5]);
-}
-
-#[test]
-fn fork_turn_positions_use_canonical_agent_messages_and_delivery_metadata() {
-    let queued = InterAgentCommunication::new(
-        AgentPath::root(),
-        AgentPath::try_from("/root/worker").expect("agent path"),
-        Vec::new(),
-        "queued during user turn".to_string(),
-        /*trigger_turn*/ false,
-    );
-    let triggered = InterAgentCommunication::new(
-        AgentPath::root(),
-        AgentPath::try_from("/root/worker").expect("agent path"),
-        Vec::new(),
-        "follow-up task".to_string(),
-        /*trigger_turn*/ true,
-    );
-    let mut rollout = vec![
-        response_item(user_msg("user task")),
-        RolloutItem::InterAgentCommunicationMetadata {
-            trigger_turn: false,
-        },
-        response_item(queued.to_model_input_item()),
-        response_item(assistant_msg("first answer")),
-        RolloutItem::InterAgentCommunicationMetadata { trigger_turn: true },
-        response_item(triggered.to_model_input_item()),
-        response_item(assistant_msg("second answer")),
-        response_item(user_msg("next user task")),
-    ];
-
-    assert_eq!(fork_turn_positions_in_rollout(&rollout), vec![0, 4, 7]);
-
-    rollout.insert(
-        7,
-        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
-            num_turns: 1,
-        })),
-    );
-    assert_eq!(fork_turn_positions_in_rollout(&rollout), vec![0, 8]);
-}
-
-#[test]
-fn truncates_rollout_to_last_n_fork_turns_drops_startup_prefix_even_when_under_limit() {
-    let rollout = vec![
-        response_item(developer_msg("startup developer context")),
-        response_item(user_msg("current task")),
-        response_item(assistant_msg("answer")),
-    ];
-
-    let truncated = truncate_rollout_to_last_n_fork_turns(rollout.clone(), /*n_from_end*/ 2);
-    let expected = rollout[1..].to_vec();
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-}
-
-#[test]
-fn truncates_rollout_to_last_n_fork_turns_applies_thread_rollback_markers() {
-    let rollout = vec![
-        response_item(user_msg("u1")),
-        response_item(assistant_msg("a1")),
-        response_item(inter_agent_msg(
-            "triggered task",
-            /*trigger_turn*/ true,
-        )),
-        response_item(assistant_msg("a2")),
-        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
-            num_turns: 1,
-        })),
-        response_item(user_msg("u2")),
-        response_item(assistant_msg("a3")),
-    ];
-
-    let truncated = truncate_rollout_to_last_n_fork_turns(rollout.clone(), /*n_from_end*/ 2);
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&rollout).unwrap()
-    );
-}
-
-#[test]
-fn fork_turn_positions_ignore_zero_turn_rollback_markers() {
-    let rollout = vec![
-        response_item(user_msg("u1")),
-        response_item(inter_agent_msg(
-            "triggered task",
-            /*trigger_turn*/ true,
-        )),
-        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
-            num_turns: 0,
-        })),
-        response_item(user_msg("u2")),
-    ];
-
-    assert_eq!(fork_turn_positions_in_rollout(&rollout), vec![0, 1, 3]);
-}
-
-#[test]
-fn truncates_rollout_to_last_n_fork_turns_discards_trigger_boundaries_in_rolled_back_suffix() {
-    let rollout = vec![
-        response_item(user_msg("u1")),
-        response_item(user_msg("u2")),
-        response_item(inter_agent_msg(
-            "triggered task",
-            /*trigger_turn*/ true,
-        )),
-        response_item(assistant_msg("a1")),
-        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
-            num_turns: 1,
-        })),
-        response_item(user_msg("u3")),
-        response_item(assistant_msg("a2")),
-    ];
-
-    let truncated = truncate_rollout_to_last_n_fork_turns(rollout.clone(), /*n_from_end*/ 2);
-
-    let expected = rollout[1..].to_vec();
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-}
-
-#[test]
-fn truncates_rollout_to_last_n_fork_turns_discards_rolled_back_assistant_instruction_turns() {
-    let rollout = vec![
-        response_item(user_msg("u1")),
-        response_item(assistant_msg("a1")),
-        response_item(inter_agent_msg(
-            "triggered task 1",
-            /*trigger_turn*/ true,
-        )),
-        response_item(assistant_msg("a2")),
-        RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
-            num_turns: 1,
-        })),
-        response_item(inter_agent_msg(
-            "triggered task 2",
-            /*trigger_turn*/ true,
-        )),
-        response_item(assistant_msg("a3")),
-    ];
-
-    let truncated = truncate_rollout_to_last_n_fork_turns(rollout.clone(), /*n_from_end*/ 1);
-    let expected = rollout[5..].to_vec();
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&expected).unwrap()
-    );
-}
-
-#[test]
-fn truncates_rollout_to_last_n_fork_turns_keeps_full_rollout_when_n_is_large() {
-    let rollout = vec![
-        response_item(user_msg("u1")),
-        response_item(assistant_msg("a1")),
-        response_item(inter_agent_msg(
-            "triggered task",
-            /*trigger_turn*/ true,
-        )),
-        response_item(assistant_msg("a2")),
-    ];
-
-    let truncated = truncate_rollout_to_last_n_fork_turns(rollout.clone(), /*n_from_end*/ 10);
-
-    assert_eq!(
-        serde_json::to_value(&truncated).unwrap(),
-        serde_json::to_value(&rollout).unwrap()
-    );
+    assert_eq!(fork_prefix_len(&rollout_items, /*n*/ 1), second_user_index);
 }

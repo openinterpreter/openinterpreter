@@ -1,5 +1,6 @@
 //! Clipboard routing, native ownership, and payload-boundary regressions.
 
+use super::ClipboardCopyMode;
 use super::ClipboardLease;
 use super::CopyEnvironment;
 use super::CopyFormat;
@@ -7,6 +8,7 @@ use super::CopyOutcome;
 use super::CopyStatus;
 use super::OSC52_MAX_RAW_BYTES;
 use super::copy_to_clipboard_with;
+use codex_terminal_detection::TerminalName;
 use pretty_assertions::assert_eq;
 use std::cell::RefCell;
 
@@ -17,8 +19,8 @@ fn local_tmux_preserves_native_html_when_terminal_silently_rejects_copy() {
         "**hello**",
         CopyFormat::Markdown,
         CopyEnvironment {
-            ssh_session: false,
-            tmux_session: true,
+            terminal_copy: ClipboardCopyMode::ClientBuffer,
+            forwarded_x11: false,
             wsl_session: false,
         },
         |_| {
@@ -48,8 +50,8 @@ fn copy_uses_osc52_when_tmux_fails_even_if_native_copy_succeeds() {
         "hello",
         CopyFormat::PlainText,
         CopyEnvironment {
-            ssh_session: false,
-            tmux_session: true,
+            terminal_copy: ClipboardCopyMode::ClientBuffer,
+            forwarded_x11: false,
             wsl_session: false,
         },
         |_| {
@@ -73,10 +75,105 @@ fn copy_uses_osc52_when_tmux_fails_even_if_native_copy_succeeds() {
 
 fn local_tmux_environment() -> CopyEnvironment {
     CopyEnvironment {
-        tmux_session: true,
-        ssh_session: false,
+        terminal_copy: ClipboardCopyMode::ClientBuffer,
+        forwarded_x11: false,
         wsl_session: false,
     }
+}
+
+#[test]
+fn terminal_only_copy_reports_the_send_result() {
+    let environment = CopyEnvironment {
+        terminal_copy: ClipboardCopyMode::PreferTerminal {
+            client_buffer: false,
+            native_for_large_copies: false,
+        },
+        forwarded_x11: false,
+        wsl_session: false,
+    };
+    for send in [Ok(()), Err("write failed".to_string())] {
+        let result = copy_to_clipboard_with(
+            "hello",
+            CopyFormat::Markdown,
+            environment,
+            |_| panic!("not in tmux"),
+            |text| {
+                assert_eq!(text, "hello");
+                send.clone()
+            },
+            |_, _| panic!("must not write to the container clipboard"),
+            |_| panic!("must not write to the WSL clipboard"),
+        );
+        assert_eq!(
+            result.map(|outcome| outcome.store(&mut None)),
+            send.map(|()| CopyStatus::Unconfirmed)
+        );
+    }
+}
+
+#[test]
+fn oversized_dev_container_copy_can_keep_native_ownership_without_confirming_delivery() {
+    let environment = CopyEnvironment {
+        terminal_copy: ClipboardCopyMode::PreferTerminal {
+            client_buffer: true,
+            native_for_large_copies: true,
+        },
+        ..local_tmux_environment()
+    };
+    for size in [OSC52_MAX_RAW_BYTES, OSC52_MAX_RAW_BYTES + 1] {
+        let text = "x".repeat(size);
+        let result = copy_to_clipboard_with(
+            &text,
+            CopyFormat::PlainText,
+            environment,
+            |_| Ok(()),
+            |_| panic!("no OSC 52 fallback expected"),
+            |actual, _| {
+                assert_eq!(actual, text);
+                Ok(Some(ClipboardLease::test()))
+            },
+            |_| panic!("must not target the WSL clipboard"),
+        );
+        let mut lease = None;
+        assert_eq!(result.unwrap().store(&mut lease), CopyStatus::Unconfirmed);
+        assert_eq!(lease.is_some(), size > OSC52_MAX_RAW_BYTES);
+    }
+}
+
+#[test]
+fn rex_selects_osc52_without_ssh_or_tmux() {
+    assert_eq!(
+        ClipboardCopyMode::for_terminal(TerminalName::Rex),
+        ClipboardCopyMode::Osc52,
+    );
+}
+
+#[test]
+fn osc52_forwarding_runs_even_when_native_copy_succeeds() {
+    let calls = RefCell::new(Vec::new());
+    let result = copy_to_clipboard_with(
+        "hello",
+        CopyFormat::PlainText,
+        CopyEnvironment {
+            terminal_copy: ClipboardCopyMode::Osc52,
+            forwarded_x11: false,
+            wsl_session: false,
+        },
+        |_| panic!("forwarding should use OSC 52 directly"),
+        |_| {
+            calls.borrow_mut().push("osc52");
+            Ok(())
+        },
+        |text, html| {
+            assert_eq!((text, html), ("hello", None));
+            calls.borrow_mut().push("native");
+            Ok(Some(ClipboardLease::test()))
+        },
+        |_| panic!("native copy succeeded"),
+    );
+
+    assert!(matches!(result, Ok(CopyOutcome::Copied(Some(_)))));
+    assert_eq!(calls.into_inner(), vec!["native", "osc52"]);
 }
 
 #[test]
@@ -135,4 +232,25 @@ fn confirmed_copy_without_new_lease_preserves_native_ownership() {
         CopyStatus::Confirmed
     );
     assert!(lease.is_some());
+}
+
+#[test]
+fn screen_forwards_one_complete_osc52_across_bounded_passthrough_strings() {
+    for text in ["hello", &"世界".repeat(500)] {
+        let sequence = super::osc52_sequence(text, super::Osc52Target::ChunkedDcs).unwrap();
+        let chunks = sequence
+            .strip_prefix("\x1bP")
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap();
+        let mut forwarded = String::new();
+        for chunk in chunks.split("\x1b\\\x1bP") {
+            assert!(chunk.len() < 256);
+            forwarded.push_str(chunk);
+        }
+        assert_eq!(
+            forwarded,
+            super::osc52_sequence(text, super::Osc52Target::Direct).unwrap()
+        );
+    }
 }

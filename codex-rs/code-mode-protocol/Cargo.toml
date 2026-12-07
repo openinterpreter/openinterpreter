@@ -17,7 +17,7 @@ codex-protocol = { workspace = true }
 prost = "0.14.3"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "sync"] }
+tokio = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tonic = { workspace = true }
 tonic-prost = { workspace = true }
@@ -32,5 +32,6 @@ tonic-prost-build = { version = "=0.14.3", default-features = false, features = 
 ignored = ["prost", "tonic-prost"]
 
 [dev-dependencies]
+insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -2,20 +2,16 @@
 source: tui/src/status/tests.rs
 expression: sanitized
 ---
-/status
+  >_ OpenAI Codex (v0.0.0)
 
-╭───────────────────────────────────────────────────────────────────────╮
-│  >_ OpenAI Codex (v0.0.40)                                            │
-│                                                                       │
-│ Visit https://chatgpt.com/codex/settings/usage for up-to-date         │
-│ information on rate limits and credits                                │
-│                                                                       │
-│  Model:            gpt-5.1-codex-max (reasoning none, summaries auto) │
-│  Directory: [[workspace]]                                             │
-│  Permissions:      Workspace (Approve for me)                         │
-│  Agents.md:        <none>                                             │
-│                                                                       │
-│  Token usage:      0 total  (0 input + 0 output)                      │
-│  Context window:   100% left (0 used / 272K)                          │
-│  Limits:           data not available yet                             │
-╰───────────────────────────────────────────────────────────────────────╯
+  Visit https://chatgpt.com/settings/usage for up-to-date
+  information on rate limits and credits
+
+  Model:           gpt-5.1-codex-max (reasoning none, summaries auto)
+  Directory:       [[workspace]]
+  Permissions:     Workspace (Approve for me)
+  Agents.md:       <none>
+
+  Token usage:     0 total  (0 input + 0 output)
+  Context window:  100% left (0 used / 272K)
+  Limits:          data not available yet

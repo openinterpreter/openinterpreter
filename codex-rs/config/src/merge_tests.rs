@@ -255,34 +255,30 @@ fn multi_agent_v2_cli_overrides_preserve_boolean_and_nested_configuration() {
     }
 }
 
-#[test]
-fn code_mode_overrides_preserve_enabled_state_and_cell_overhead() {
+#[test_case::test_case("code_mode", "enabled", "experimental_show_cell_overhead"; "code mode")]
+#[test_case::test_case("send_message_to_user_async", "root_agent", "subagents"; "async user messages")]
+fn boolean_overrides_preserve_nested_option(feature: &str, toggle_field: &str, option: &str) {
     for feature_path in ["features", "profiles.work.features"] {
         for enabled in [true, false] {
             let toggle = (
-                format!("{feature_path}.code_mode"),
+                format!("{feature_path}.{feature}"),
                 TomlValue::Boolean(enabled),
             );
-            let overhead = (
-                format!("{feature_path}.code_mode.experimental_show_cell_overhead"),
+            let nested = (
+                format!("{feature_path}.{feature}.{option}"),
                 TomlValue::Boolean(true),
             );
             let expected = parse_toml(&format!(
-                "[{feature_path}.code_mode]\nenabled = {enabled}\nexperimental_show_cell_overhead = true\n",
+                "[{feature_path}.{feature}]\n{toggle_field} = {enabled}\n{option} = true\n",
             ));
 
-            // Adding a display option must preserve the toggle in either override order.
-            for overrides in [
-                vec![toggle.clone(), overhead.clone()],
-                vec![overhead, toggle],
-            ] {
+            for overrides in [vec![toggle.clone(), nested.clone()], vec![nested, toggle]] {
                 assert_eq!(crate::build_cli_overrides_layer(&overrides), expected);
             }
 
-            let boolean_layer = parse_toml(&format!("[{feature_path}]\ncode_mode = {enabled}\n"));
-            let table_layer = parse_toml(&format!(
-                "[{feature_path}.code_mode]\nexperimental_show_cell_overhead = true\n",
-            ));
+            let boolean_layer = parse_toml(&format!("[{feature_path}]\n{feature} = {enabled}\n"));
+            let table_layer =
+                parse_toml(&format!("[{feature_path}.{feature}]\n{option} = true\n",));
             for (mut base, overlay) in [
                 (boolean_layer.clone(), table_layer.clone()),
                 (table_layer, boolean_layer),
@@ -295,33 +291,46 @@ fn code_mode_overrides_preserve_enabled_state_and_cell_overhead() {
 }
 
 #[test]
-fn sleep_tool_overrides_preserve_disabled_state_and_mode() {
-    for feature_path in ["features", "profiles.work.features"] {
-        let disabled = (
-            format!("{feature_path}.sleep_tool"),
-            TomlValue::Boolean(false),
-        );
-        let mode = (
-            format!("{feature_path}.sleep_tool.mode"),
-            TomlValue::String("always_on".to_string()),
-        );
-        let expected = parse_toml(&format!(
-            "[{feature_path}.sleep_tool]\nenabled = false\nmode = \"always_on\"\n",
-        ));
-        for overrides in [vec![disabled.clone(), mode.clone()], vec![mode, disabled]] {
-            assert_eq!(crate::build_cli_overrides_layer(&overrides), expected);
-        }
+fn structured_feature_overrides_preserve_disabled_state_and_settings() {
+    for (feature, key, value) in [
+        ("sleep_tool", "mode", "always_on"),
+        ("runtime_agent_instances", "mode", "assertion_only"),
+        (
+            "guardianv3",
+            "reviewer.retrieval_instructions",
+            "Check revocations.",
+        ),
+    ] {
+        for feature_path in ["features", "profiles.work.features"] {
+            let disabled = (
+                format!("{feature_path}.{feature}"),
+                TomlValue::Boolean(false),
+            );
+            let setting = (
+                format!("{feature_path}.{feature}.{key}"),
+                TomlValue::String(value.to_string()),
+            );
+            let expected = parse_toml(&format!(
+                "[{feature_path}.{feature}]\nenabled = false\n{key} = \"{value}\"\n",
+            ));
+            for overrides in [
+                vec![disabled.clone(), setting.clone()],
+                vec![setting, disabled],
+            ] {
+                assert_eq!(crate::build_cli_overrides_layer(&overrides), expected);
+            }
 
-        let boolean_layer = parse_toml(&format!("[{feature_path}]\nsleep_tool = false\n"));
-        let table_layer = parse_toml(&format!(
-            "[{feature_path}.sleep_tool]\nmode = \"always_on\"\n",
-        ));
-        for (mut base, overlay) in [
-            (boolean_layer.clone(), table_layer.clone()),
-            (table_layer, boolean_layer),
-        ] {
-            merge_toml_values(&mut base, &overlay);
-            assert_eq!(base, expected);
+            let boolean_layer = parse_toml(&format!("[{feature_path}]\n{feature} = false\n"));
+            let table_layer = parse_toml(&format!(
+                "[{feature_path}.{feature}]\n{key} = \"{value}\"\n",
+            ));
+            for (mut base, overlay) in [
+                (boolean_layer.clone(), table_layer.clone()),
+                (table_layer, boolean_layer),
+            ] {
+                merge_toml_values(&mut base, &overlay);
+                assert_eq!(base, expected);
+            }
         }
     }
 }
@@ -728,4 +737,21 @@ exclude = []
 
         assert_eq!(base, overlay);
     }
+}
+
+#[test]
+fn sparse_overlay_preserves_unvisited_base_aliases() {
+    let mut base = parse_toml(
+        "[memories]\nno_memories_if_mcp_or_web_search = false\n[agents]\nmax_threads = 2",
+    );
+    let overlay = parse_toml("[agents]\nmax_depth = 3");
+
+    merge_toml_values(&mut base, &overlay);
+
+    assert_eq!(
+        base,
+        parse_toml(
+            "[memories]\nno_memories_if_mcp_or_web_search = false\n[agents]\nmax_concurrent_threads_per_session = 2\nmax_depth = 3",
+        ),
+    );
 }

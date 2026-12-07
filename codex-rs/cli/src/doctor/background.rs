@@ -11,7 +11,6 @@ use std::num::NonZeroU32;
 use std::path::Path;
 
 use codex_core::config::Config;
-use codex_product_info::Product;
 use serde::Deserialize;
 
 use super::CheckStatus;
@@ -98,10 +97,7 @@ pub(super) async fn background_server_check(config: &Config) -> DoctorCheck {
     )
     .details(details);
     if status.check_status() == CheckStatus::Warning {
-        check = check.remediation(format!(
-            "Run {} app-server daemon version for more details.",
-            Product::current().command_name()
-        ));
+        check = check.remediation("Run codex app-server daemon version for more details.");
     }
     check
 }

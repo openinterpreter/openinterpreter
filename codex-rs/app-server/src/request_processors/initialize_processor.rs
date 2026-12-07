@@ -1,6 +1,3 @@
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
-
 use axum::http::HeaderValue;
 use codex_analytics::AppServerRpcTransport;
 use codex_login::default_client::SetOriginatorError;
@@ -15,33 +12,37 @@ use super::*;
 use crate::message_processor::ConnectionSessionState;
 use crate::message_processor::InitializedConnectionSessionState;
 use crate::transport::ConnectionOrigin;
+use crate::transport::DeliveryPolicy;
 
 const NON_ORIGINATING_CLIENT_NAMES: &[&str] = &["codex_app_server_daemon", "codex-backend"];
 
 #[derive(Clone)]
 pub(crate) struct InitializeRequestProcessor {
+    gateway_login_control: Arc<codex_login::GatewayLoginControl>,
+    gateway_login_initialized: Arc<std::sync::OnceLock<()>>,
     outgoing: Arc<OutgoingMessageSender>,
     analytics_events_client: AnalyticsEventsClient,
     config: Arc<Config>,
-    config_warnings: Arc<Vec<ConfigWarningNotification>>,
     rpc_transport: AppServerRpcTransport,
     user_verification: Arc<crate::user_verification::Service>,
 }
 
 impl InitializeRequestProcessor {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        gateway_login_control: Arc<codex_login::GatewayLoginControl>,
         outgoing: Arc<OutgoingMessageSender>,
         analytics_events_client: AnalyticsEventsClient,
         config: Arc<Config>,
-        config_warnings: Vec<ConfigWarningNotification>,
         rpc_transport: AppServerRpcTransport,
         user_verification: Arc<crate::user_verification::Service>,
     ) -> Self {
         Self {
+            gateway_login_control,
+            gateway_login_initialized: Arc::new(std::sync::OnceLock::new()),
             outgoing,
             analytics_events_client,
             config,
-            config_warnings: Arc::new(config_warnings),
             rpc_transport,
             user_verification,
         }
@@ -53,11 +54,7 @@ impl InitializeRequestProcessor {
         request_id: RequestId,
         params: InitializeParams,
         session: &ConnectionSessionState,
-        // `Some(...)` means the caller wants initialize to immediately mark the
-        // connection outbound-ready. Websocket JSON-RPC calls pass `None` so
-        // lib.rs can deliver connection-scoped initialize notifications first.
-        outbound_initialized: Option<&AtomicBool>,
-    ) -> Result<bool, JSONRPCErrorError> {
+    ) -> Result<(), JSONRPCErrorError> {
         let connection_request_id = ConnectionRequestId {
             connection_id,
             request_id,
@@ -125,10 +122,13 @@ impl InitializeRequestProcessor {
         let user_agent_suffix = format!("{name}; {version}");
         let mutates_global_identity = !NON_ORIGINATING_CLIENT_NAMES.contains(&name.as_str());
         let codex_home = self.config.codex_home.clone();
+        let policy = Arc::new(DeliveryPolicy::new(
+            experimental_api_enabled,
+            opt_out_notification_methods.into_iter().collect(),
+        ));
         if session
             .initialize(InitializedConnectionSessionState {
-                experimental_api_enabled,
-                opted_out_notification_methods: opt_out_notification_methods.into_iter().collect(),
+                policy,
                 app_server_client_name: name.clone(),
                 client_version: version,
                 request_attestation,
@@ -138,10 +138,28 @@ impl InitializeRequestProcessor {
         {
             return Err(invalid_request("Already initialized"));
         }
+        if experimental_api_enabled && capabilities.required_human_approval {
+            self.outgoing
+                .enable_human_approval_connection(connection_id)
+                .await;
+        }
         if user_verification_enabled {
             self.outgoing
                 .enable_user_verification_connection(connection_id)
                 .await;
+        }
+
+        if capabilities.explicit_gateway_oauth || mutates_global_identity {
+            // Only the first originating client may restore legacy automatic login.
+            // Any explicit opt-in is sticky across subsequent connections.
+            self.gateway_login_initialized.get_or_init(|| {
+                if !capabilities.explicit_gateway_oauth {
+                    self.gateway_login_control.allow_automatic_login();
+                }
+            });
+            if capabilities.explicit_gateway_oauth {
+                self.gateway_login_control.require_explicit_login();
+            }
         }
 
         if mutates_global_identity {
@@ -202,34 +220,7 @@ impl InitializeRequestProcessor {
             .send_response(connection_request_id, response)
             .await;
 
-        if let Some(outbound_initialized) = outbound_initialized {
-            outbound_initialized.store(true, Ordering::Release);
-            return Ok(true);
-        }
-
-        Ok(false)
-    }
-
-    pub(crate) async fn send_initialize_notifications_to_connection(
-        &self,
-        connection_id: ConnectionId,
-    ) {
-        for notification in self.config_warnings.iter().cloned() {
-            self.outgoing
-                .send_server_notification_to_connections(
-                    &[connection_id],
-                    ServerNotification::ConfigWarning(notification),
-                )
-                .await;
-        }
-    }
-
-    pub(crate) async fn send_initialize_notifications(&self) {
-        for notification in self.config_warnings.iter().cloned() {
-            self.outgoing
-                .send_server_notification(ServerNotification::ConfigWarning(notification))
-                .await;
-        }
+        Ok(())
     }
 
     pub(crate) fn track_initialized_request(

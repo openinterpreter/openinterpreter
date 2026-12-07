@@ -10,14 +10,13 @@ from .cargo import build_source_binaries
 from .layout import build_package_dir
 from .layout import prepare_package_dir
 from .layout import validate_package_dir
-from .layout import verify_llama_server_input
 from .ripgrep import resolve_rg_bin
+from .symbols import strip_binary
 from .targets import PACKAGE_VARIANTS
 from .targets import TARGET_SPECS
 from .targets import PackageInputs
 from .targets import default_target
 from .targets import resolve_input_path
-from .zsh import resolve_zsh_bin
 from .version import read_workspace_version
 
 
@@ -46,6 +45,10 @@ def parse_package_version(value: str) -> str:
 
 
 def parse_args() -> argparse.Namespace:
+    return create_parser().parse_args()
+
+
+def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Build a canonical Codex package directory and optional archive.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -107,28 +110,26 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--strip",
+        choices=("auto", "all", "none"),
+        default="auto",
+        help=(
+            "Strip Unix first-party package binaries: auto strips source-built "
+            "release-profile inputs, all also strips other profiles and prebuilt "
+            "inputs, none preserves symbols. "
+            "Original inputs and third-party resources are never modified."
+        ),
+    )
+    parser.add_argument(
+        "--strip-tool",
+        help="Target-compatible strip executable override, for example llvm-strip.",
+    )
+    parser.add_argument(
         "--entrypoint-bin",
         type=Path,
         help=(
             "Optional prebuilt entrypoint executable for the selected package "
             "variant. If omitted, the entrypoint is built with Cargo."
-        ),
-    )
-    parser.add_argument(
-        "--llama-server-bin",
-        type=Path,
-        help="Prebuilt llama-server executable for open-interpreter packages.",
-    )
-    parser.add_argument(
-        "--llama-server-sha256",
-        help="Pinned SHA-256 of the target's prebuilt llama-server executable.",
-    )
-    parser.add_argument(
-        "--managed-codex-bin",
-        type=Path,
-        help=(
-            "Optional prebuilt Codex CLI executable for package variants that "
-            "need an internal managed Codex daemon command."
         ),
     )
     parser.add_argument(
@@ -140,26 +141,17 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--exec-server-bin",
+        type=Path,
+        help="Optional prebuilt codex-exec-server executable. If omitted, build it with Cargo.",
+    )
+    parser.add_argument(
         "--bwrap-bin",
         type=Path,
         help=(
             "Optional prebuilt Linux bwrap executable. If omitted for Linux "
             "targets, bwrap is built with Cargo."
         ),
-    )
-    zsh_source = parser.add_mutually_exclusive_group()
-    zsh_source.add_argument(
-        "--zsh-manifest",
-        type=Path,
-        help=(
-            "Optional DotSlash manifest for the patched zsh fork instead of "
-            "scripts/codex_package/codex-zsh."
-        ),
-    )
-    zsh_source.add_argument(
-        "--zsh-bin",
-        type=Path,
-        help="Optional prebuilt zsh executable instead of fetching from a manifest.",
     )
     parser.add_argument(
         "--codex-command-runner-bin",
@@ -187,31 +179,20 @@ def parse_args() -> argparse.Namespace:
             "scripts/codex_package/rg."
         ),
     )
-    return parser.parse_args()
+    return parser
 
 
 def main() -> int:
     args = parse_args()
+    package_dir = assemble_package(args)
+    archive_package(package_dir, args)
+    return 0
+
+
+def assemble_package(args: argparse.Namespace) -> Path:
+    """Build the directory before optional downstream additions and archiving."""
     spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
     variant = PACKAGE_VARIANTS[args.variant]
-    llama_server_bin = resolve_optional_input_path(
-        args.llama_server_bin,
-        "prebuilt llama-server executable",
-        "--llama-server-bin",
-    )
-    llama_server_sha256 = getattr(args, "llama_server_sha256", None)
-    if variant.llama_cpp_allowed and (llama_server_bin is None) != (llama_server_sha256 is None):
-        raise RuntimeError(
-            "Bundling llama-server requires both --llama-server-bin and --llama-server-sha256."
-        )
-    if not variant.llama_cpp_allowed and (
-        llama_server_bin is not None or llama_server_sha256 is not None
-    ):
-        raise RuntimeError(
-            f"llama-server inputs are not supported for {variant.name} packages."
-        )
-    if llama_server_bin is not None:
-        verify_llama_server_input(llama_server_bin, llama_server_sha256, spec)
     package_dir_arg = getattr(args, "package_dir", None)
     package_dir = (
         package_dir_arg.resolve()
@@ -229,15 +210,15 @@ def main() -> int:
             "prebuilt entrypoint executable",
             "--entrypoint-bin",
         ),
-        managed_codex_bin=resolve_optional_input_path(
-            args.managed_codex_bin,
-            "prebuilt managed Codex executable",
-            "--managed-codex-bin",
-        ),
         code_mode_host_bin=resolve_optional_input_path(
             args.code_mode_host_bin,
             "prebuilt code-mode host executable",
             "--code-mode-host-bin",
+        ),
+        exec_server_bin=resolve_optional_input_path(
+            args.exec_server_bin,
+            "prebuilt executor executable",
+            "--exec-server-bin",
         ),
         bwrap_bin=resolve_optional_input_path(
             args.bwrap_bin,
@@ -255,38 +236,39 @@ def main() -> int:
             "--codex-windows-sandbox-setup-bin",
         ),
     )
-    if (
-        not variant.managed_codex_required
-        and source_outputs.managed_codex_bin is not None
-    ):
-        raise RuntimeError(
-            f"--managed-codex-bin is not supported for {variant.name} packages."
-        )
     inputs = PackageInputs(
         entrypoint_bin=source_outputs.entrypoint_bin,
-        managed_codex_bin=source_outputs.managed_codex_bin,
         code_mode_host_bin=source_outputs.code_mode_host_bin,
+        exec_server_bin=source_outputs.exec_server_bin,
         rg_bin=resolve_rg_bin(spec, args.rg_bin),
-        zsh_bin=resolve_zsh_bin(spec, args.zsh_manifest, zsh_bin=args.zsh_bin),
         bwrap_bin=source_outputs.bwrap_bin,
         codex_command_runner_bin=source_outputs.codex_command_runner_bin,
         codex_windows_sandbox_setup_bin=source_outputs.codex_windows_sandbox_setup_bin,
-        llama_server_bin=llama_server_bin,
-        llama_server_sha256=llama_server_sha256,
     )
     prepare_package_dir(package_dir, force=args.force)
     build_package_dir(package_dir, args.package_version, variant, spec, inputs)
-    validate_package_dir(
-        package_dir, variant, spec, include_zsh=inputs.zsh_bin is not None
-    )
+    for filename, prebuilt in (
+        (variant.entrypoint_name(spec), args.entrypoint_bin),
+        (f"codex-code-mode-host{spec.exe_suffix}", args.code_mode_host_bin),
+        (f"codex-exec-server{spec.exe_suffix}", args.exec_server_bin),
+    ):
+        if args.strip == "all" or (
+            args.strip == "auto"
+            and args.cargo_profile == "release"
+            and prebuilt is None
+        ):
+            strip_binary(package_dir / "bin" / filename, spec, tool=args.strip_tool)
+    validate_package_dir(package_dir, variant, spec)
+    return package_dir
 
+
+def archive_package(package_dir: Path, args: argparse.Namespace) -> None:
     for archive_output in args.archive_output:
         archive_path = archive_output.resolve()
         write_archive(package_dir, archive_path, force=args.force)
         print(f"Built Codex package archive at {archive_path}")
 
     print(f"Built Codex package directory at {package_dir}")
-    return 0
 
 
 def resolve_optional_input_path(

@@ -1,14 +1,148 @@
+//! Records client injections and preserves their existing active-turn delivery.
+
+use super::InputOrigin;
+use super::RealtimeRecord;
 use super::TurnInput as PendingTurnInput;
 use super::session::Session;
 use super::turn_context::TurnContext;
-use codex_analytics::ImagePreparationMetadata;
+use crate::agent::host::AgentRuntimeServices;
 use codex_features::Feature;
-use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
+use codex_protocol::AgentPath;
+use codex_protocol::SessionId;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
+use codex_protocol::protocol::InterAgentCommunication;
+use codex_protocol::protocol::MultiAgentVersion;
+use codex_thread_store::PersistContext;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+/// Native queue-only delivery accepts only ordinary plaintext agent messages.
+pub(crate) fn plaintext_agent_messages<'a>(
+    items: impl IntoIterator<Item = &'a ResponseItem>,
+) -> Option<Vec<InterAgentCommunication>> {
+    items
+        .into_iter()
+        .map(|item| {
+            let ResponseItem::AgentMessage {
+                id,
+                author,
+                recipient,
+                content,
+                internal_chat_message_metadata_passthrough,
+            } = item
+            else {
+                return None;
+            };
+            let [AgentMessageInputContent::InputText { text }] = content.as_slice() else {
+                return None;
+            };
+            Some(InterAgentCommunication {
+                id: id.clone(),
+                author: AgentPath::try_from(author.as_str()).ok()?,
+                recipient: AgentPath::try_from(recipient.as_str()).ok()?,
+                other_recipients: Vec::new(),
+                content: text.clone(),
+                encrypted_content: None,
+                internal_chat_message_metadata_passthrough:
+                    internal_chat_message_metadata_passthrough.clone(),
+                trigger_turn: false,
+            })
+        })
+        .collect()
+}
+
+/// Uploaded files need the admission checks on typed turn input before entering history.
+pub(crate) fn validate_injected_response_item(item: &ResponseItem) -> CodexResult<()> {
+    if item.file_audio_ids().next().is_some() {
+        return Err(CodexErr::InvalidRequest(
+            "Uploaded audio files must be submitted as turn input.".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 impl Session {
+    /// Seal idle input before exposing its wake to the ordinary mailbox scheduler.
+    pub(crate) async fn checkpoint_client_injection(
+        self: &Arc<Self>,
+        recorded_mail: Option<u64>,
+    ) -> std::io::Result<()> {
+        self.try_ensure_rollout_materialized(PersistContext::ThreadPreparation)
+            .await?;
+        if let Some(recorded_through) = recorded_mail.filter(|sequence| *sequence > 0) {
+            let eligible = if self.get_config().await.multi_agent_v2.disable_native_tools {
+                // Hosted children share the root's session ID without native lineage.
+                matches!(&self.agent_runtime, AgentRuntimeServices::Host(_))
+                    && self.session_id() == SessionId::from(self.thread_id())
+                    && self.has_outstanding_durable_sleep()
+            } else {
+                self.multi_agent_version()
+                    .is_some_and(MultiAgentVersion::uses_v2_runtime)
+            };
+            if !eligible {
+                return Ok(());
+            }
+            {
+                let mut state = self.state.lock().await;
+                if state
+                    .session_configuration
+                    .session_source
+                    .is_non_root_agent()
+                {
+                    return Ok(());
+                }
+                state.pending_recorded_mail_sequence =
+                    state.pending_recorded_mail_sequence.max(recorded_through);
+            }
+            self.maybe_start_turn_for_pending_work().await;
+        }
+        Ok(())
+    }
+
+    /// History injection can precede the first turn. Capture full initial context
+    /// only when the thread has no reference context, including after compaction.
+    pub(crate) async fn history_injection_context(
+        self: &Arc<Self>,
+    ) -> CodexResult<Arc<TurnContext>> {
+        self.conversation.check_history_recovery()?;
+        if self.reference_context_item().await.is_some() {
+            let turn = self.new_inject_items_context().await;
+            // Compaction can clear the baseline while we build this context.
+            // Rebuilding initial context requires a full skills snapshot.
+            if self.reference_context_item().await.is_some() {
+                return Ok(turn);
+            }
+        }
+        let turn = self.new_default_turn().await;
+        if self.reference_context_item().await.is_none() {
+            let step = self
+                .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
+                .await?;
+            self.try_publish_initial_context(step.as_ref()).await?;
+        }
+        Ok(turn)
+    }
+
+    pub(crate) async fn record_inherited_items(
+        self: &Arc<Self>,
+        items: Vec<ResponseItemEnvelope>,
+    ) -> CodexResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let turn = self.history_injection_context().await?;
+        // The parent already prepared the images and their dimension notices.
+        self.record_prepared_conversation_items(&turn, turn.model_info(), items, Vec::new())
+            .await;
+        self.flush_rollout().await?;
+        Ok(())
+    }
+
     /// Returns the input if there is no active turn to inject into.
     #[expect(
         clippy::await_holding_invalid_type,
@@ -19,10 +153,10 @@ impl Session {
         input: Vec<T>,
     ) -> Result<(), Vec<T>> {
         let mut active = self.active_turn.lock().await;
-        match active.as_mut() {
+        match active.as_mut().filter(|turn| turn.finishing.is_none()) {
             Some(active_turn) => {
                 self.input_queue
-                    .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+                    .extend_pending_input_and_notify_for_turn_state(
                         active_turn.turn_state.as_ref(),
                         input
                             .into_iter()
@@ -54,7 +188,7 @@ impl Session {
             return Err(input);
         }
         self.input_queue
-            .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+            .extend_pending_input_and_notify_for_turn_state(
                 active_turn.turn_state.as_ref(),
                 input
                     .into_iter()
@@ -66,24 +200,34 @@ impl Session {
         Ok(())
     }
 
-    /// Preserves trusted client provenance while items wait for an active turn.
+    /// Applies client developer-message retention before queueing or recording items.
+    /// Returns the recorded history sequence, or zero for queued input.
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "active turn checks and turn state updates must remain atomic"
     )]
     pub(crate) async fn inject_client_response_items(
         &self,
-        items: Vec<ResponseItem>,
+        items: Vec<impl Into<ResponseItemEnvelope>>,
         turn_context: &TurnContext,
-    ) {
-        let items = items
+    ) -> u64 {
+        let mut items = items
             .into_iter()
+            .map(Into::into)
             .map(|item| self.annotate_client_response_item(item))
             .collect::<Vec<_>>();
         let mut active = self.active_turn.lock().await;
-        if let Some(active_turn) = active.as_mut() {
+        if turn_context.config.multi_agent_v2.disable_native_tools
+            && self
+                .input_queue
+                .try_enqueue_after_followup(&mut items)
+                .await
+        {
+            return 0;
+        }
+        if let Some(active_turn) = active.as_mut().filter(|turn| turn.finishing.is_none()) {
             self.input_queue
-                .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+                .extend_pending_input_and_notify_for_turn_state(
                     active_turn.turn_state.as_ref(),
                     items
                         .into_iter()
@@ -91,42 +235,47 @@ impl Session {
                         .collect(),
                 )
                 .await;
-            return;
+            return 0;
         }
+        let finishing = active.as_ref().and_then(|turn| turn.finishing.clone());
         drop(active);
+        if let Some(finishing) = finishing {
+            finishing.cancelled().await;
+        }
         self.record_annotated_conversation_items(turn_context, turn_context.model_info(), items)
-            .await;
+            .await
     }
 
-    pub(crate) fn annotate_client_response_item(&self, item: ResponseItem) -> ResponseItemEnvelope {
-        let metadata = (self.enabled(Feature::RetainClientDeveloperMessages)
-            && matches!(&item, ResponseItem::Message { role, .. } if role == "developer"))
-        .then_some(CodexHarnessMetadata {
-            client_authored: true,
-            ..Default::default()
-        });
-
-        ResponseItemEnvelope { item, metadata }
+    pub(crate) fn annotate_client_response_item(
+        &self,
+        mut envelope: ResponseItemEnvelope,
+    ) -> ResponseItemEnvelope {
+        if self.enabled(Feature::RetainClientDeveloperMessages)
+            && matches!(&envelope.item, ResponseItem::Message { role, .. } if role == "developer")
+        {
+            envelope
+                .metadata
+                .get_or_insert_default()
+                .retain_across_windows
+                .get_or_insert(true);
+        }
+        envelope
     }
 
+    #[tracing::instrument(
+        name = "record_conversation_items",
+        level = "trace",
+        skip_all,
+        fields(item_count = items.len())
+    )]
     pub(crate) async fn record_annotated_conversation_items(
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
         items: Vec<ResponseItemEnvelope>,
-    ) {
-        if items.iter().all(|item| item.metadata.is_none()) {
-            let items = items
-                .into_iter()
-                .map(ResponseItemEnvelope::into_item)
-                .collect::<Vec<_>>();
-            self.record_conversation_items(turn_context, model_info, &items)
-                .await;
-            return;
-        }
-
+    ) -> u64 {
         let (annotated_items, image_preparations) = self
-            .prepare_annotated_conversation_items_for_history(turn_context, model_info, items)
+            .prepare_conversation_items_for_history(turn_context, model_info, items)
             .await;
         self.record_prepared_conversation_items(
             turn_context,
@@ -134,36 +283,38 @@ impl Session {
             annotated_items,
             image_preparations,
         )
-        .await;
+        .await
     }
 
-    pub(super) async fn prepare_annotated_conversation_items_for_history(
+    pub(crate) async fn record_input_item(
         &self,
-        turn_context: &TurnContext,
+        turn: &TurnContext,
         model_info: &ModelInfo,
-        items: Vec<ResponseItemEnvelope>,
-    ) -> (Vec<ResponseItemEnvelope>, Vec<ImagePreparationMetadata>) {
-        let mut annotated_items = Vec::with_capacity(items.len());
-        let mut image_preparations = Vec::new();
-        for envelope in items {
-            let (prepared_items, prepared_images) = self
-                .prepare_conversation_items_for_history(
-                    turn_context,
-                    model_info,
-                    std::slice::from_ref(&envelope.item),
-                )
-                .await;
-            image_preparations.extend(prepared_images);
-
-            let mut metadata = envelope.metadata;
-            annotated_items.extend(prepared_items.into_owned().into_iter().map(|item| {
-                ResponseItemEnvelope {
-                    item,
-                    metadata: metadata.take(),
-                }
-            }));
+        item: ResponseItemEnvelope,
+        origin: InputOrigin,
+    ) -> std::io::Result<()> {
+        let sealed_chunk = matches!(origin, InputOrigin::Transcript(_))
+            && item
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.realtime_session_input.is_some());
+        if sealed_chunk {
+            self.try_ensure_rollout_materialized(PersistContext::Standard)
+                .await?;
         }
-        (annotated_items, image_preparations)
+        let (items, images) = self
+            .prepare_conversation_items_for_history(turn, model_info, vec![item])
+            .await;
+        self.record_prepared_items(
+            turn,
+            model_info,
+            items,
+            images,
+            sealed_chunk.then_some(RealtimeRecord::Chunk),
+            Some(origin),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Injects items into active work, or records them without starting a turn.
@@ -175,6 +326,15 @@ impl Session {
         let Err(items) = self.inject_if_running(items).await else {
             return;
         };
+        let finishing = self
+            .active_turn
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|turn| turn.finishing.clone());
+        if let Some(finishing) = finishing {
+            finishing.cancelled().await;
+        }
         let default_turn_context;
         let turn_context = match current_turn_context {
             Some(turn_context) => turn_context,

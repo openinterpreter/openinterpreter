@@ -1,16 +1,14 @@
 name: public-ci
 
 on:
-  push:
-    branches:
-      - main
   pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to the same pull request supersedes the run in progress.
 concurrency:
   group: public-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -22,209 +20,28 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check declared upstream changes
+        env:
+          FORK_DELTA_BASE: 7abbad450424bcafeb70af1a0f4664dda42b90c6
+        run: python3 .github/scripts/check-fork-delta.py
       - name: Validate workflow YAML
         run: |
-          set -euo pipefail
-          ruby -e 'require "yaml"; Dir[".github/workflows/*.yml"].sort.each { |path| YAML.load_file(path); puts path }'
-
-      - name: Validate localized documentation parity
-        run: node scripts/check-doc-locales.mjs
-
-      - name: Test streaming web chat guide sample
-        run: node scripts/test-streaming-web-chat.mjs
-
-      - name: Validate installer scripts
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |path| YAML.safe_load_file(path, aliases: true) }'
+      - name: Validate installer shell syntax
         run: |
-          set -euo pipefail
           bash -n scripts/install/install.sh
-          bash -n scripts/install/install-open-interpreter.sh
-          shellcheck -s sh scripts/install/install.sh
-          shellcheck -s sh scripts/install/install-open-interpreter.sh
-          grep -q 'open-interpreter-package' scripts/install/install.sh
-          grep -q 'open-interpreter-package' scripts/install/install.ps1
-          grep -q 'openinterpreter/openinterpreter' scripts/install/install.sh
-          grep -q 'openinterpreter/openinterpreter' scripts/install/install.ps1
-
-      - name: Test packaging and installer scripts
+          # Frozen upstream uses three intentional && / || continue guards and
+          # has one unused local. Preserve that source verbatim for Phase 1.
+          shellcheck -s sh -e SC2015,SC2034 scripts/install/install.sh
+      - name: Test upstream package and installer scripts
         env:
           CODEX_REPO_ROOT: ${{ github.workspace }}
         run: |
-          set -euo pipefail
           python3 -m unittest discover -s scripts/codex_package -p 'test_*.py'
           python3 -m unittest discover -s scripts/install -p 'test_*.py'
-          python3 -m unittest discover -s .github/scripts -p 'test_oix_release_provenance.py'
-
-      - name: Validate release workflow shape
-        run: |
-          set -euo pipefail
-          ruby <<'RUBY'
-          require "yaml"
-
-          release = YAML.load_file(".github/workflows/rust-release.yml")
-          tags = release.fetch(true).fetch("push").fetch("tags")
-          raise "release workflow missing tag trigger" unless tags.any? { |tag| tag.include?("v*.*.*") }
-
-          build_steps = release.fetch("jobs").fetch("build").fetch("steps")
-          rusty_v8 = build_steps.find { |step| step["uses"] == "./.github/actions/setup-rusty-v8" }
-          raise "release workflow missing checksum-verified rusty_v8 setup" unless rusty_v8
-          raise "rusty_v8 setup must run on every release target" if rusty_v8.key?("if")
-
-          text = File.read(".github/workflows/rust-release.yml")
-          raise "release workflow must build the open-interpreter bundle" unless text.include?("open-interpreter")
-          raise "release workflow must validate the Open Interpreter asset set" unless text.include?("Validate Open Interpreter release assets")
-
-          jobs = release.fetch("jobs")
-          %w[resolve_macos_signing_mode resolve_windows_signing_mode].each do |job_name|
-            job = jobs.fetch(job_name)
-            output = job.fetch("outputs").fetch("signing_mode")
-            raise "#{job_name} must expose the derived signing mode" unless output.include?("steps.resolve.outputs.signing_mode")
-          end
-
-          build_needs = Array(jobs.fetch("build").fetch("needs"))
-          %w[resolve_macos_signing_mode resolve_windows_signing_mode].each do |job_name|
-            raise "release build must resolve #{job_name} first" unless build_needs.include?(job_name)
-          end
-
-          signed_macos = jobs.fetch("sign-macos-binaries")
-          raise "macOS signing job must be conditional" unless signed_macos.fetch("if").include?("signing_mode == 'signed'")
-          unsigned_macos = jobs.fetch("prepare-unsigned-macos")
-          raise "unsigned macOS job must be conditional" unless unsigned_macos.fetch("if").include?("signing_mode == 'unsigned'")
-
-          package_macos = jobs.fetch("package-macos")
-          package_needs = Array(package_macos.fetch("needs"))
-          %w[sign-macos-binaries prepare-unsigned-macos].each do |job_name|
-            raise "macOS packaging must depend on #{job_name}" unless package_needs.include?(job_name)
-          end
-          raise "macOS packaging must select mode-specific artifacts" unless text.include?("${{ needs.resolve_macos_signing_mode.outputs.signing_mode }}-binaries")
-          raise "macOS verification must support unsigned mode" unless text.include?("MACOS_SIGNING_MODE")
-
-          signed_dmg = jobs.fetch("sign-macos-dmg")
-          raise "macOS DMG signing job must be conditional" unless signed_dmg.fetch("if").include?("signing_mode == 'signed'")
-          finalize_macos = jobs.fetch("finalize-macos")
-          raise "macOS finalization must depend on the derived mode" unless Array(finalize_macos.fetch("needs")).include?("resolve_macos_signing_mode")
-
-          windows = YAML.load_file(".github/workflows/rust-release-windows.yml")
-          workflow_call = windows.fetch(true).fetch("workflow_call")
-          signing_input = workflow_call.fetch("inputs").fetch("signing_mode")
-          raise "Windows release workflow must require signing_mode" unless signing_input.fetch("required") == true
-          windows_job = windows.fetch("jobs").fetch("build-windows")
-          windows_sign = windows_job.fetch("steps").find { |step| step["uses"] == "./.github/actions/windows-code-sign" }
-          raise "Windows signing step must be conditional" unless windows_sign.fetch("if").include?("inputs.signing_mode == 'signed'")
-          caller_windows = jobs.fetch("build-windows")
-          raise "caller must pass the derived Windows signing mode" unless caller_windows.fetch("with").fetch("signing_mode").include?("resolve_windows_signing_mode.outputs.signing_mode")
-
-          cargo_ci = YAML.load_file(".github/workflows/cargo-ci.yml")
-          cargo_steps = cargo_ci.fetch("jobs").fetch("fmt-build-test").fetch("steps")
-          cleanup = cargo_steps.find { |step| step["name"] == "Invalidate cached rusty_v8 build output" }
-          raise "cargo CI missing rusty_v8 cleanup" unless cleanup
-          cleanup_run = cleanup.fetch("run")
-          guard_start = cleanup_run.index("if [ -d target ]; then")
-          find_target = guard_start && cleanup_run.index("find target", guard_start)
-          guard_end = find_target && cleanup_run.index("\nfi", find_target)
-          raise "cargo CI rusty_v8 cleanup must guard an absent target directory" unless guard_start && find_target && guard_end
-
-          public_ci = File.read(".github/workflows/public-ci.yml")
-          %w[codex codex-code-mode-host codex-command-runner codex-windows-sandbox-setup].each do |binary|
-            raise "Windows CI must build release binary #{binary}" unless public_ci.include?("--bin #{binary}")
-          end
-          RUBY
-
-      - name: Test release signing mode resolver
-        run: |
-          set -euo pipefail
-          bash -n .github/scripts/resolve-release-signing-mode.sh
-          python3 .github/scripts/test_release_signing_mode.py
-
-      - name: Confirm only listed workflows start automatically
-        run: |
-          set -euo pipefail
-          ruby <<'RUBY'
-          require "yaml"
-
-          # Every workflow starts only by hand or as a called workflow unless
-          # it is listed here with the exact events it may respond to. A new
-          # workflow file is therefore manual-only until it is reviewed and
-          # added, whatever its name.
-          automatic = {
-            "cargo-ci.yml" => %w[pull_request push],
-            "public-ci.yml" => %w[pull_request push],
-            "readme-translations.yml" => %w[pull_request push],
-            "website-docs-sync.yml" => %w[push],
-            "rust-release.yml" => %w[push],
-            # Review builds exercise all six standalone engine targets; tag
-            # publication remains guarded by the engine workflow preflight.
-            "rust-release-llama-server.yml" => %w[pull_request push],
-            # These two run their jobs only in the upstream repository.
-            "issue-translator.yml" => %w[issues],
-            "python-sdk-cli-release.yml" => %w[workflow_run],
-          }
-          manual = %w[workflow_dispatch workflow_call]
-          # Runner labels that are billed at a larger-runner rate.
-          larger_runner = /x?large\b|\d+-?cores?\b/i
-
-          # Runner selections of a workflow and of the local workflows it
-          # calls: every `runs-on` value plus the matrix values that feed one.
-          runner_values = lambda do |path, seen|
-            next [] if seen.include?(path) || !File.exist?(path)
-            seen << path
-            found = []
-            walk = lambda do |node, key|
-              case node
-              when Hash
-                found << node["uses"] if node["uses"].is_a?(String) && node["uses"].start_with?("./.github/workflows/")
-                node.each { |name, value| walk.call(value, name.to_s) }
-              when Array
-                node.each { |value| walk.call(value, key) }
-              when String
-                found << node if %w[runs-on runner os labels group].include?(key)
-              end
-            end
-            walk.call(YAML.load_file(path).fetch("jobs", {}), nil)
-            found.flat_map do |value|
-              value.start_with?("./.github/workflows/") ? runner_values.call(value.delete_prefix("./"), seen) : [value]
-            end
-          end
-
-          Dir[".github/workflows/*.{yml,yaml}"].sort.each do |path|
-            file = File.basename(path)
-            workflow = YAML.load_file(path)
-            # YAML reads an unquoted `on` key as the boolean true.
-            declared = workflow.key?(true) ? workflow[true] : workflow.fetch("on")
-            events = case declared
-                     when Hash then declared.keys
-                     when Array then declared
-                     else [declared]
-                     end.map(&:to_s)
-            unexpected = events - manual - automatic.fetch(file, [])
-            unless unexpected.empty?
-              raise "#{file} may not start on #{unexpected.inspect}; " \
-                    "keep it manual-only or list it in public-ci.yml"
-            end
-
-            # A workflow that starts on a pull request or a branch push must
-            # use standard runners only.
-            push = declared.is_a?(Hash) ? declared["push"] : nil
-            branch_push = events.include?("push") && !(push.is_a?(Hash) && push.key?("tags") && !push.key?("branches"))
-            next unless events.include?("pull_request") || branch_push
-
-            billed = runner_values.call(path, []).select do |value|
-              value.match?(larger_runner) || value.end_with?("-runners")
-            end
-            unless billed.empty?
-              raise "#{file} starts on pull requests or branch pushes and must use " \
-                    "standard runners, found #{billed.uniq.inspect}"
-            end
-          end
-
-          %w[issue-translator.yml python-sdk-cli-release.yml].each do |file|
-            path = File.join(".github/workflows", file)
-            next unless File.exist?(path)
-            unless File.read(path).include?("github.repository == 'openai/codex'")
-              raise "#{file} must keep its jobs limited to the upstream repository"
-            end
-          end
-          RUBY
 
   windows-installer:
     name: Windows installer architecture
@@ -238,43 +55,41 @@ jobs:
             target: aarch64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-
-      - name: Test with Windows PowerShell
-        shell: powershell
-        run: scripts/install/test_install_ps1.ps1
-
-      - name: Test with PowerShell
-        shell: pwsh
-        run: scripts/install/test_install_ps1.ps1
-
-      # This intentionally mirrors the release binary set, not merely one
-      # Windows-only crate. Windows-only Rust modules and target-specific native
-      # dependencies are excluded on Linux and macOS, so failures otherwise
-      # surface only after a release tag starts the packaging matrix.
-      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
         with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+          persist-credentials: false
+      - name: Enable long paths for Git on Windows
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - name: Verify installer routing in Windows PowerShell
+        shell: powershell
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: ./.github/scripts/test-installer-architecture.ps1
+      - name: Verify installer routing in PowerShell
+        shell: pwsh
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: ./.github/scripts/test-installer-architecture.ps1
+      - name: Install the target specified by rust-toolchain.toml
+        shell: pwsh
+        working-directory: codex-rs
+        env:
+          TARGET: ${{ matrix.target }}
+        run: rustup target add $env:TARGET
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: codex-rs
-
-      - name: Configure checksum-verified rusty_v8 artifact
-        uses: ./.github/actions/setup-rusty-v8
+      - uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
-
-      # rust-cache can restore v8's Cargo fingerprint without preserving the
-      # large native archive in its build-script output directory. Force only
-      # that package to rerun its build script so it unpacks the verified
-      # RUSTY_V8_ARCHIVE downloaded above into this runner's target directory.
-      - name: Invalidate cached rusty_v8 build output
+      - name: Refresh cached V8 build output from the verified archive
         shell: pwsh
         working-directory: codex-rs
         run: |
-          $ErrorActionPreference = "Stop"
           if (Test-Path target) {
             Get-ChildItem -Path target -Directory -Recurse -Force |
               Where-Object {
@@ -284,19 +99,13 @@ jobs:
               Sort-Object { $_.FullName.Length } -Descending |
               ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
           }
-
       - name: Build the native Windows release binaries
         shell: pwsh
         working-directory: codex-rs
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          $ErrorActionPreference = "Stop"
           if ($env:TARGET -eq "x86_64-pc-windows-msvc") {
             $env:LIBSQLITE3_FLAGS = "SQLITE_DISABLE_INTRINSIC"
           }
-          cargo build --locked --target $env:TARGET --release `
-            --bin codex `
-            --bin codex-code-mode-host `
-            --bin codex-command-runner `
-            --bin codex-windows-sandbox-setup
+          cargo build --locked --target $env:TARGET --release --bin codex --bin codex-code-mode-host --bin codex-command-runner --bin codex-windows-sandbox-setup

@@ -1,5 +1,5 @@
+use crate::key_aliases::normalize_base_key_aliases;
 use crate::key_aliases::normalize_key_aliases;
-use crate::key_aliases::normalized_with_key_aliases;
 use codex_network_proxy::normalize_host;
 use toml::Value as TomlValue;
 
@@ -55,6 +55,8 @@ impl ShellEnvironmentPolicyFilterRepresentation {
 
 /// Merge config `overlay` into `base`, giving `overlay` precedence.
 pub fn merge_toml_values(base: &mut TomlValue, overlay: &TomlValue) {
+    let overlay = normalize_key_aliases(overlay);
+    normalize_base_key_aliases(base, &overlay, &mut Vec::new());
     merge_toml_values_at_path(base, overlay, &mut Vec::new());
 }
 
@@ -68,35 +70,49 @@ pub fn is_structured_feature_path<S: AsRef<str>>(path: &[S]) -> bool {
     features.as_ref() == "features"
         && matches!(
             feature.as_ref(),
-            "code_mode" | "multi_agent_v2" | "network_proxy" | "sleep_tool"
+            "code_mode"
+                | "guardianv3"
+                | "multi_agent_v2"
+                | "network_proxy"
+                | "send_message_to_user_async"
+                | "sleep_tool"
+                | "runtime_agent_instances"
         )
 }
 
-fn merge_toml_values_at_path(base: &mut TomlValue, overlay: &TomlValue, path: &mut Vec<String>) {
-    replace_shell_environment_policy_filter_representation(base, overlay, path);
+/// Resolve the toggle field only at feature paths that support merging a boolean and a table.
+pub fn structured_feature_toggle_field<S: AsRef<str>>(path: &[S]) -> Option<&'static str> {
+    let feature = path.last()?;
+    is_structured_feature_path(path).then(|| codex_features::feature_toggle_field(feature.as_ref()))
+}
 
-    if is_structured_feature_path(path) {
+fn merge_toml_values_at_path(base: &mut TomlValue, overlay: TomlValue, path: &mut Vec<String>) {
+    // A server and tool identify one provider. A partial override cannot inherit half an identity.
+    if matches!(path.as_slice(), [tui, key] if tui == "tui" && key == "status_line_provider") {
+        *base = overlay;
+        return;
+    }
+    replace_shell_environment_policy_filter_representation(base, &overlay, path);
+
+    if let Some(toggle_field) = structured_feature_toggle_field(path) {
         if let TomlValue::Boolean(enabled) = base
             && overlay.is_table()
         {
             *base = TomlValue::Table(toml::map::Map::from_iter([(
-                "enabled".to_string(),
+                toggle_field.to_string(),
                 TomlValue::Boolean(*enabled),
             )]));
         } else if let TomlValue::Table(table) = base
             && let TomlValue::Boolean(enabled) = overlay
         {
-            table.insert("enabled".to_string(), TomlValue::Boolean(*enabled));
+            table.insert(toggle_field.to_string(), TomlValue::Boolean(enabled));
             return;
         }
     }
 
-    if let TomlValue::Table(overlay_table) = overlay
-        && let TomlValue::Table(base_table) = base
+    if let TomlValue::Table(base_table) = &mut *base
+        && let TomlValue::Table(mut overlay_table) = overlay
     {
-        normalize_key_aliases(path, base_table);
-        let mut overlay_table = overlay_table.clone();
-        normalize_key_aliases(path, &mut overlay_table);
         if is_network_domains_path(path) {
             normalize_network_domain_keys(base_table);
             normalize_network_domain_keys(&mut overlay_table);
@@ -140,14 +156,14 @@ fn merge_toml_values_at_path(base: &mut TomlValue, overlay: &TomlValue, path: &m
         for (key, value) in overlay_table {
             path.push(key.clone());
             if let Some(existing) = base_table.get_mut(&key) {
-                merge_toml_values_at_path(existing, &value, path);
+                merge_toml_values_at_path(existing, value, path);
             } else {
-                base_table.insert(key, normalized_with_key_aliases(&value, path));
+                base_table.insert(key, value);
             }
             path.pop();
         }
     } else {
-        *base = normalized_with_key_aliases(overlay, path);
+        *base = overlay;
     }
 }
 

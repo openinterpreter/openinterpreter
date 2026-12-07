@@ -51,7 +51,7 @@ async fn backend_banner_fallback_updates_task_settings_and_keeps_notice() -> Res
     for mode_kind in [ModeKind::Default, ModeKind::Plan] {
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
         let (mut server, requests, proxy) = start_fallback_thread(&mut app).await?;
-        let thread_id = app.active_thread_id.expect("active fallback thread");
+        let thread_id = app.active_thread_id().expect("active fallback thread");
         app.chat_widget
             .set_reasoning_effort(Some(ReasoningEffortConfig::Medium));
         if mode_kind == ModeKind::Plan {
@@ -83,7 +83,9 @@ async fn backend_banner_fallback_updates_task_settings_and_keeps_notice() -> Res
             &mut server,
             AppEvent::RateLimitsLoaded {
                 request_id: 1,
-                origin: RateLimitRefreshOrigin::StatusCommand { request_id: 0 },
+                origin: RateLimitRefreshOrigin::StatusCommand {
+                    request_id: uuid::Uuid::new_v4(),
+                },
                 hard_stop_generation: generation,
                 result: Ok(response.clone()),
             },
@@ -118,7 +120,7 @@ async fn backend_banner_fallback_updates_task_settings_and_keeps_notice() -> Res
         app.chat_widget
             .handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         let queued = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
-        assert!(queued.iter().any(|event| matches!(event, AppEvent::OpenUrlInBrowser { url } if url == "https://chatgpt.com/codex/settings/usage")));
+        assert!(queued.iter().any(|event| matches!(event, AppEvent::OpenUrlInBrowser { url } if url == "https://chatgpt.com/settings/usage")));
         let notices = queued
             .iter()
             .filter_map(|event| match event {
@@ -188,8 +190,8 @@ async fn backend_banner_fallback_uses_current_task_and_accepted_generation() -> 
         /*initial_user_message*/ None,
     );
     app.replace_chat_widget(ChatWidget::new_with_app_event(init));
-    app.store_active_thread_receiver().await;
-    app.active_thread_id = None;
+    app.save_active_thread_state().await;
+    app.bind_thread_view(/*thread_id*/ None);
     app.enqueue_primary_thread_session(second.session, second.turns)
         .await?;
     configure_fallback_model(&mut app);
@@ -201,7 +203,9 @@ async fn backend_banner_fallback_uses_current_task_and_accepted_generation() -> 
             &mut server,
             AppEvent::RateLimitsLoaded {
                 request_id: 1,
-                origin: RateLimitRefreshOrigin::StatusCommand { request_id: 0 },
+                origin: RateLimitRefreshOrigin::StatusCommand {
+                    request_id: uuid::Uuid::new_v4(),
+                },
                 hard_stop_generation: generation,
                 result: Ok(fallback_response()),
             },
@@ -275,9 +279,8 @@ async fn backend_banner_fallback_handles_settings_failure_and_queued_manual_sele
     {
         let (mut app, mut events, _ops) = make_test_app_with_channels().await;
         let id = ThreadId::new();
-        app.active_thread_id = Some(id);
-        app.chat_widget
-            .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
+        app.bind_thread_view(Some(id));
+        app.configure_test_thread(id);
         if use_reserve {
             app.primary_session_configured =
                 Some(test_thread_session(id, app.config.cwd.to_path_buf()));
@@ -328,9 +331,11 @@ async fn backend_banner_fallback_handles_settings_failure_and_queued_manual_sele
         })
         .await?;
         let mut server = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
             client,
             crate::app_server_session::ThreadParamsMode::Embedded,
         );
+        assert!(!crate::app::safety_recourse::supports_server(&server));
         while events.try_recv().is_ok() {}
         let pending_turn = if use_reserve && error_code.is_some() {
             app.chat_widget
@@ -455,7 +460,10 @@ async fn backend_banner_fallback_preserves_permissions_for_first_eligible_cyber_
     cyber_model.model = "cyber-test-model".into();
     cyber_model.model_specialty = Some(MODEL_SPECIALTY_CYBER.into());
     models.push(cyber_model.clone());
-    app.model_catalog = Arc::new(ModelCatalog::new(models));
+    app.model_catalog = Arc::new(ModelCatalog::new(
+        models,
+        Some(app.config.model_provider_id.clone()),
+    ));
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut init = app.chatwidget_init_for_forked_or_resumed_thread(
         &mut tui,
@@ -464,7 +472,9 @@ async fn backend_banner_fallback_preserves_permissions_for_first_eligible_cyber_
     );
     init.model_catalog = app.model_catalog.clone();
     app.replace_chat_widget(ChatWidget::new_with_app_event(init));
-    app.chat_widget
+    app.thread_views
+        .current_mut()
+        .chat_widget
         .handle_thread_session(app.primary_session_configured.clone().unwrap());
     app.chat_widget.set_model("gpt-5.5");
     app.chat_widget

@@ -1,19 +1,21 @@
 //! Bounded app-server transcript loading for resume, fork, and transcript views.
 
+use codex_app_server_protocol::ThreadItem;
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::AppServerSession;
 use crate::history_cell::HistoryRenderMode;
 use crate::legacy_core::config::Config;
-use crate::local_settings::LocalSettings;
-use crate::resize_reflow_cap::resize_reflow_max_rows;
+use crate::terminal_capabilities::resize_reflow_max_rows;
 use crate::thread_transcript::RawReasoningVisibility;
 use crate::thread_transcript::thread_items_to_transcript_cells;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadHistoryMode;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
+use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
 use codex_app_server_protocol::ThreadRevertParams;
@@ -22,18 +24,29 @@ use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnItemsView;
+use codex_app_server_protocol::TurnStatus;
 use codex_protocol::ThreadId;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
 
 pub(crate) const INITIAL_HISTORY_TURN_LIMIT: u32 = 5;
+const HISTORY_TURN_PAGE_LIMIT: u32 = 100;
 pub(crate) const HISTORY_ITEM_PAGE_LIMIT: u32 = 100;
 pub(crate) const HISTORY_ITEM_SCAN_LIMIT: usize = 4 * HISTORY_ITEM_PAGE_LIMIT as usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HistoryHydrationScope<'a> {
     Initial,
+    /// Initial history on the scoped handle returned by prepare_thread_resume.
+    PreparedCloud,
+    CloudRecovery {
+        anchor: Option<&'a str>,
+        streamed_turns: &'a [&'a str],
+        scan_for_fragment: bool,
+    },
     Complete,
+    /// Include older turns that have no items.
+    FullTranscript,
     ThroughTurn(&'a str),
 }
 
@@ -46,33 +59,45 @@ struct HistoryLoadBudget {
 impl HistoryLoadBudget {
     fn new(
         scope: HistoryHydrationScope<'_>,
-        config: Option<&Config>,
         local_settings: Option<&crate::local_settings::LocalSettings>,
         terminal_height: u16,
     ) -> Self {
-        let transcript_mode = local_settings
-            .map(|settings| settings.transcript_mode)
-            .or_else(|| config.map(|config| LocalSettings::from(config).transcript_mode));
-        if scope == HistoryHydrationScope::Initial
-            && transcript_mode.is_some_and(crate::transcript_mode::TranscriptMode::is_owned)
+        use HistoryHydrationScope::CloudRecovery;
+        use HistoryHydrationScope::Initial;
+        use HistoryHydrationScope::PreparedCloud;
+
+        let transcript_mode = local_settings.map(|settings| settings.transcript_mode);
+        if matches!(scope, CloudRecovery { .. })
+            || (matches!(scope, Initial | PreparedCloud)
+                && transcript_mode.is_some_and(crate::transcript_mode::TranscriptMode::is_owned))
         {
             // A few screenfuls cover the first viewport and nearby reading without coupling
             // owned history to terminal scrollback settings, including unlimited scrollback.
             return Self {
-                rows: Some(usize::from(terminal_height.max(/*other*/ 1)) * 3),
+                rows: if matches!(
+                    scope,
+                    CloudRecovery {
+                        scan_for_fragment: true,
+                        ..
+                    }
+                ) {
+                    None
+                } else {
+                    Some(usize::from(terminal_height.max(/*other*/ 1)) * 3)
+                },
                 items: Some(HISTORY_ITEM_SCAN_LIMIT),
             };
         }
         let rows = local_settings
             .and_then(|settings| resize_reflow_max_rows(settings.terminal_resize_reflow()));
-        let items = match (scope, config, rows) {
-            (HistoryHydrationScope::Complete, _, _)
-            | (HistoryHydrationScope::ThroughTurn(_), _, _)
-            | (HistoryHydrationScope::Initial, Some(_), None) => None,
-            (HistoryHydrationScope::Initial, Some(_), Some(max_rows)) => {
+        let items = match (scope, local_settings, rows) {
+            (HistoryHydrationScope::Complete | HistoryHydrationScope::FullTranscript, _, _)
+            | (HistoryHydrationScope::ThroughTurn(_) | CloudRecovery { .. }, _, _)
+            | (Initial | PreparedCloud, Some(_), None) => None,
+            (Initial | PreparedCloud, Some(_), Some(max_rows)) => {
                 Some(max_rows.saturating_add(HISTORY_ITEM_SCAN_LIMIT))
             }
-            (HistoryHydrationScope::Initial, None, _) => Some(HISTORY_ITEM_PAGE_LIMIT as usize),
+            (Initial | PreparedCloud, None, _) => Some(HISTORY_ITEM_PAGE_LIMIT as usize),
         };
         Self { rows, items }
     }
@@ -107,9 +132,10 @@ pub(crate) fn thread_items_page_params(
     ThreadItemsListParams {
         thread_id: thread_id.to_string(),
         turn_id: turn_id.map(str::to_string),
-        cursor,
+        cursor: cursor.map(ThreadItemsListCursor::Opaque),
         limit: Some(limit),
         sort_direction: Some(SortDirection::Desc),
+        defer_output: None,
     }
 }
 
@@ -124,6 +150,42 @@ fn advancing_cursor(
     next.filter(|next| seen_cursors.insert(next.clone()))
 }
 
+fn recovery_cursor(
+    current: Option<&str>,
+    next: Option<String>,
+    seen_cursors: &mut HashSet<String>,
+    incomplete: &mut bool,
+) -> Option<String> {
+    let continued = next.is_some();
+    let next = advancing_cursor(current, next, seen_cursors);
+    *incomplete |= continued && next.is_none();
+    next
+}
+
+fn prepend_older_turns(turns: &mut Vec<Turn>, mut older: Vec<Turn>) {
+    let mut new_ids: HashSet<_> = older.iter().map(|turn| turn.id.clone()).collect();
+    for known in turns.iter() {
+        new_ids.remove(&known.id);
+    }
+    older.retain(|turn| new_ids.remove(&turn.id));
+    turns.splice(0..0, older.into_iter().rev());
+}
+
+// Turn metadata can extend before the loaded item window. Inside the window an empty
+// interrupted turn is genuinely itemless and its notice is ready to replay.
+fn mark_loaded_interruptions(turns: &mut [Turn], older_cursor: Option<&str>) {
+    let mut in_window = older_cursor.is_none();
+    for turn in turns {
+        in_window |= !turn.items.is_empty();
+        if in_window
+            && turn.status == TurnStatus::Interrupted
+            && turn.items_view == TurnItemsView::NotLoaded
+        {
+            turn.items_view = TurnItemsView::Summary;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ThreadHistoryPagination {
     pub(super) history_mode: ThreadHistoryMode,
@@ -132,6 +194,14 @@ pub(crate) struct ThreadHistoryPagination {
     seen_turn_cursors: HashSet<String>,
     seen_item_cursors: HashSet<String>,
     loading_older: bool,
+    incomplete: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct CloudSteerReceipts {
+    pub(crate) confirmed: Vec<String>,
+    pub(crate) checked_turns: HashSet<String>,
+    pub(crate) ambiguous_turns: HashSet<String>,
 }
 
 impl AppServerSession {
@@ -139,11 +209,9 @@ impl AppServerSession {
         &mut self,
         thread_id: ThreadId,
         before_turn_id: String,
-        retained_turns: &[Turn],
     ) -> std::result::Result<ThreadRevertResponse, codex_app_server_client::TypedRequestError> {
         let request_id = self.next_request_id();
-        let response: ThreadRevertResponse = self
-            .client
+        self.request_handle
             .request_typed(ClientRequest::ThreadRevert {
                 request_id,
                 params: ThreadRevertParams {
@@ -151,7 +219,57 @@ impl AppServerSession {
                     before_turn_id,
                 },
             })
-            .await?;
+            .await
+    }
+
+    /// A revert cuts the rollout in recording order. Even an earlier turn can lose
+    /// a late result, so only keep loaded items present in the surviving suffix.
+    pub(crate) async fn refresh_reverted_history(
+        &mut self,
+        thread_id: ThreadId,
+        response: &ThreadRevertResponse,
+        retained_turns: &mut [Turn],
+    ) -> Result<()> {
+        let mut loaded = HashMap::new();
+        for (index, turn) in retained_turns.iter().enumerate() {
+            for item in &turn.items {
+                loaded.insert((turn.id.as_str(), item.id()), index);
+            }
+        }
+        let mut surviving = vec![Vec::new(); retained_turns.len()];
+        let mut remaining = loaded.len();
+        let mut cursor = response.items_backwards_cursor.clone();
+        while remaining > 0 && cursor.is_some() {
+            let limit = remaining.min(HISTORY_ITEM_PAGE_LIMIT as usize) as u32;
+            let page = self
+                .thread_items_page(thread_id, /*turn_id*/ None, cursor, limit)
+                .await?;
+            if page.data.is_empty() {
+                break;
+            }
+            remaining = remaining.saturating_sub(page.data.len());
+            cursor = page.next_cursor;
+            for entry in page.data {
+                if let Some(index) = loaded.get(&(entry.turn_id.as_str(), entry.item.id())) {
+                    surviving[*index].push(ThreadItem::try_from(entry)?);
+                }
+            }
+        }
+        for (turn, mut items) in retained_turns.iter_mut().zip(surviving) {
+            items.reverse();
+            let is_prompt =
+                |item: &&ThreadItem| matches!(item.payload, ThreadItemPayload::UserMessage { .. });
+            if !turn
+                .items
+                .iter()
+                .filter(is_prompt)
+                .map(ThreadItem::id)
+                .eq(items.iter().filter(is_prompt).map(ThreadItem::id))
+            {
+                color_eyre::eyre::bail!("retained prompts no longer match the reverted thread");
+            }
+            turn.items = items;
+        }
         // Older cursors in the retained prefix remain valid. If the entire displayed window
         // disappeared, resume paging at the replacement history's end instead.
         if retained_turns.iter().all(|turn| turn.items.is_empty()) {
@@ -167,13 +285,86 @@ impl AppServerSession {
         } else if let Some(page) = self.history_pagination.get_mut(&thread_id) {
             page.loading_older = false;
         }
-        Ok(response)
+        Ok(())
+    }
+
+    /// A recovery snapshot is complete only after all item and turn metadata pages are exhausted.
+    pub(crate) fn recovery_history_complete(&self, thread_id: ThreadId) -> bool {
+        self.history_pagination.get(&thread_id).is_some_and(|page| {
+            !page.incomplete && page.next_item_cursor.is_none() && page.next_turn_cursor.is_none()
+        })
     }
 
     pub(crate) fn has_older_history(&self, thread_id: ThreadId) -> bool {
+        self.older_item_cursor(thread_id).is_some()
+    }
+
+    pub(crate) fn history_pagination(
+        &self,
+        thread_id: ThreadId,
+    ) -> Option<ThreadHistoryPagination> {
+        self.history_pagination.get(&thread_id).cloned()
+    }
+
+    pub(crate) fn restore_history_pagination(
+        &mut self,
+        thread_id: ThreadId,
+        page: Option<ThreadHistoryPagination>,
+    ) {
+        if let Some(mut page) = page {
+            page.loading_older = false;
+            self.history_pagination.insert(thread_id, page);
+        } else {
+            self.history_pagination.remove(&thread_id);
+        }
+    }
+
+    pub(crate) fn older_item_cursor(&self, thread_id: ThreadId) -> Option<&str> {
         self.history_pagination
             .get(&thread_id)
-            .is_some_and(|page| page.next_item_cursor.is_some())
+            .and_then(|page| page.next_item_cursor.as_deref())
+    }
+
+    /// Reading further back to verify a reconnect doesn't render those older rows.
+    /// Keep the existing pager. Return true when trimming a complete snapshot, so the
+    /// caller doesn't merge back obsolete saved turns that aren't on the server.
+    pub(crate) fn preserve_rendered_history_boundary(
+        &self,
+        id: ThreadId,
+        saved: &[Turn],
+        seen: &HashSet<String>,
+        fresh: &mut [Turn],
+        metadata: &mut super::AttachmentMetadata,
+    ) -> bool {
+        let (Some(new), Some(page)) = (&mut metadata.pagination, self.history_pagination.get(&id))
+        else {
+            return false;
+        };
+        let boundary = saved
+            .iter()
+            .find_map(|turn| turn.items.first().map(|item| (&turn.id, item.id())));
+        let Some((index, offset)) = fresh.iter().enumerate().find_map(|(i, turn)| {
+            turn.items
+                .iter()
+                .position(|item| match boundary {
+                    Some(saved) => (&turn.id, item.id()) == saved,
+                    None => seen.contains(item.id()),
+                })
+                .map(|offset| (i, offset))
+        }) else {
+            return false;
+        };
+        if offset == 0 && fresh[..index].iter().all(|turn| turn.items.is_empty()) {
+            return false;
+        }
+        for turn in &mut fresh[..index] {
+            turn.items.clear();
+            turn.items_view = TurnItemsView::NotLoaded;
+        }
+        fresh[index].items.drain(..offset);
+        let exhausted = new.next_item_cursor.is_none();
+        new.clone_from(page);
+        exhausted
     }
 
     pub(crate) fn begin_older_history_page(&mut self, thread_id: ThreadId) -> Option<String> {
@@ -188,9 +379,14 @@ impl AppServerSession {
 
     /// Match a completion to the page still pending for this thread, before interpreting its result.
     pub(crate) fn is_older_history_page_pending(&self, thread_id: ThreadId, cursor: &str) -> bool {
-        self.history_pagination.get(&thread_id).is_some_and(|page| {
-            page.loading_older && page.next_item_cursor.as_deref() == Some(cursor)
-        })
+        self.pending_older_history_cursor(thread_id) == Some(cursor)
+    }
+
+    pub(crate) fn pending_older_history_cursor(&self, thread_id: ThreadId) -> Option<&str> {
+        self.history_pagination
+            .get(&thread_id)
+            .filter(|page| page.loading_older)
+            .and_then(|page| page.next_item_cursor.as_deref())
     }
 
     pub(crate) fn cancel_older_history_page(&mut self, thread_id: ThreadId, cursor: &str) {
@@ -207,7 +403,7 @@ impl AppServerSession {
         cursor: &str,
         page: ThreadItemsListResponse,
         turns: &mut Vec<Turn>,
-    ) -> Result<Vec<ThreadItem>> {
+    ) -> Result<Vec<(String, ThreadItemPayload)>> {
         if !self.is_older_history_page_pending(thread_id, cursor) {
             return Ok(Vec::new());
         }
@@ -215,8 +411,9 @@ impl AppServerSession {
             return Ok(Vec::new());
         };
         let items = self
-            .merge_thread_item_page(thread_id, page, &mut state, turns)
+            .merge_thread_item_page(thread_id, page, &mut state, turns, usize::MAX)
             .await?;
+        mark_loaded_interruptions(turns, state.next_item_cursor.as_deref());
         state.loading_older = false;
         self.history_pagination.insert(thread_id, state);
         Ok(items)
@@ -230,7 +427,7 @@ impl AppServerSession {
         limit: u32,
     ) -> Result<ThreadItemsListResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadItemsList {
                 request_id,
                 params: thread_items_page_params(thread_id, turn_id, cursor, limit),
@@ -239,26 +436,80 @@ impl AppServerSession {
             .wrap_err("failed to load a bounded thread item page")
     }
 
-    pub(crate) async fn thread_turns_page(
+    /// Collect receipts and check whether the viewport includes the entire interrupted turn.
+    /// Items from different turns can interleave, so an older turn alone cannot prove coverage.
+    pub(crate) async fn check_cloud_interrupted_turn(
+        &mut self,
+        thread_id: ThreadId,
+        turn: &Turn,
+        history_complete: bool,
+        receipts: &mut CloudSteerReceipts,
+    ) -> Result<bool> {
+        let mut record = |item: &ThreadItemPayload| {
+            if let ThreadItemPayload::UserMessage { client_id, .. } = item {
+                match client_id {
+                    Some(id) => receipts.confirmed.push(id.clone()),
+                    None => {
+                        receipts.ambiguous_turns.insert(turn.id.clone());
+                    }
+                }
+            }
+        };
+        // Keep receipt evidence even if we later trim these rows for display.
+        for item in turn.item_payloads() {
+            record(item);
+        }
+        if history_complete {
+            receipts.checked_turns.insert(turn.id.clone());
+            return Ok(true);
+        }
+        let mut loaded = turn.items.iter().rev();
+        let mut matches = true;
+        let mut cursor = None;
+        let mut seen = HashSet::new();
+        for _ in 0..HISTORY_ITEM_SCAN_LIMIT.div_ceil(HISTORY_ITEM_PAGE_LIMIT as usize) {
+            let page = self
+                .thread_items_page(thread_id, Some(&turn.id), cursor, HISTORY_ITEM_PAGE_LIMIT)
+                .await?;
+            for entry in page.data {
+                record(&entry.item.payload);
+                matches &= loaded.next().is_some_and(|row| row.id() == entry.item.id());
+            }
+            let Some(next) = page.next_cursor else {
+                receipts.checked_turns.insert(turn.id.clone());
+                return Ok(matches && loaded.next().is_none());
+            };
+            if next.is_empty() || !seen.insert(next.clone()) {
+                break;
+            }
+            cursor = Some(next);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn thread_turns_page(
         &mut self,
         thread_id: ThreadId,
         cursor: Option<String>,
         limit: u32,
-    ) -> Result<ThreadTurnsListResponse> {
+    ) -> impl Future<Output = Result<ThreadTurnsListResponse>> + use<> {
         let request_id = self.next_request_id();
-        self.client
-            .request_typed(ClientRequest::ThreadTurnsList {
-                request_id,
-                params: ThreadTurnsListParams {
-                    thread_id: thread_id.to_string(),
-                    cursor,
-                    limit: Some(limit),
-                    sort_direction: Some(SortDirection::Desc),
-                    items_view: Some(TurnItemsView::NotLoaded),
-                },
-            })
-            .await
-            .wrap_err("failed to load a bounded thread history page")
+        let handle = self.request_handle();
+        async move {
+            handle
+                .request_typed(ClientRequest::ThreadTurnsList {
+                    request_id,
+                    params: ThreadTurnsListParams {
+                        thread_id: thread_id.to_string(),
+                        cursor,
+                        limit: Some(limit),
+                        sort_direction: Some(SortDirection::Desc),
+                        items_view: Some(TurnItemsView::NotLoaded),
+                    },
+                })
+                .await
+                .wrap_err("failed to load a bounded thread history page")
+        }
     }
 
     async fn merge_thread_item_page(
@@ -267,11 +518,13 @@ impl AppServerSession {
         page: ThreadItemsListResponse,
         state: &mut ThreadHistoryPagination,
         turns: &mut Vec<Turn>,
-    ) -> Result<Vec<ThreadItem>> {
-        state.next_item_cursor = advancing_cursor(
+        max_pages: usize,
+    ) -> Result<Vec<(String, ThreadItemPayload)>> {
+        state.next_item_cursor = recovery_cursor(
             state.next_item_cursor.as_deref(),
             page.next_cursor,
             &mut state.seen_item_cursors,
+            &mut state.incomplete,
         );
         let mut missing_turn_ids = page
             .data
@@ -281,31 +534,43 @@ impl AppServerSession {
             .collect::<HashSet<_>>();
         let mut items = Vec::new();
         for entry in page.data {
-            while !turns.iter().any(|turn| turn.id == entry.turn_id) {
+            while !turns.iter().any(|turn| turn.id == entry.turn_id)
+                && state.seen_turn_cursors.len() < max_pages
+            {
                 let Some(cursor) = state.next_turn_cursor.take() else {
                     break;
                 };
                 // Fetch only the remaining item-backed turns so metadata does not run ahead
                 // of this page. Empty turns between them may require another bounded request.
-                let limit = missing_turn_ids.len().min(HISTORY_ITEM_PAGE_LIMIT as usize) as u32;
+                let limit = if max_pages == usize::MAX {
+                    missing_turn_ids.len().min(HISTORY_ITEM_PAGE_LIMIT as usize) as u32
+                } else {
+                    // Recovery limits the request count, so cross itemless gaps in batches.
+                    HISTORY_TURN_PAGE_LIMIT
+                };
                 let page = self
                     .thread_turns_page(thread_id, Some(cursor.clone()), limit)
                     .await?;
-                state.next_turn_cursor = advancing_cursor(
+                state.next_turn_cursor = recovery_cursor(
                     Some(&cursor),
                     page.next_cursor,
                     &mut state.seen_turn_cursors,
+                    &mut state.incomplete,
                 );
                 for turn in &page.data {
                     missing_turn_ids.remove(&turn.id);
                 }
-                turns.splice(0..0, page.data.into_iter().rev());
+                prepend_older_turns(turns, page.data);
             }
-            if let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id)
-                && !turn.items.iter().any(|item| item.id() == entry.item.id())
-            {
-                items.push(entry.item.clone());
-                turn.items.insert(/*index*/ 0, entry.item);
+            let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id) else {
+                state.incomplete = true;
+                continue;
+            };
+            if !turn.items.iter().any(|item| item.id() == entry.item.id()) {
+                let turn_id = entry.turn_id.clone();
+                let item = ThreadItem::try_from(entry)?;
+                items.push((turn_id, item.payload.clone()));
+                turn.items.insert(/*index*/ 0, item);
                 turn.items_view = TurnItemsView::Summary;
             }
         }
@@ -330,55 +595,121 @@ impl AppServerSession {
             .wrap_err("invalid thread id in bounded history response")?;
         if thread.history_mode == ThreadHistoryMode::Legacy {
             if thread.turns.is_empty() {
-                thread.turns = Box::pin(self.thread_read(thread_id, /*include_turns*/ true))
-                    .await?
-                    .turns;
+                let latest = Box::pin(self.thread_read(thread_id, /*include_turns*/ true)).await?;
+                thread.status = latest.status;
+                thread.turns = latest.turns;
             }
             self.history_pagination.entry(thread_id).or_default();
             return Ok(());
         }
 
-        let page = self
-            .thread_turns_page(thread_id, turn_cursor, INITIAL_HISTORY_TURN_LIMIT)
-            .await?;
-        thread.turns = page.data.into_iter().rev().collect();
+        // A missing cursor in a paginated saved-chat resume means this stream was
+        // empty when subscribed. An unanchored page would also contain later live events.
+        let anchored = self.attachment_subscribed == Some(true);
+        let (width, height) = crossterm::terminal::size().unwrap_or(/*default*/ (80, 24));
+        let width = width.max(/*other*/ 1);
+        let budget = HistoryLoadBudget::new(scope, local_settings, height);
+        // Share the recovery budget across item-backed and metadata-only turn lookups.
+        let max_pages = if matches!(scope, HistoryHydrationScope::CloudRecovery { .. }) {
+            HISTORY_ITEM_SCAN_LIMIT.div_ceil(HISTORY_TURN_PAGE_LIMIT as usize)
+        } else {
+            usize::MAX
+        };
+        let mut scanned_items = 0;
+        let mut rendered_rows = 0;
+        let mut viewport_rows = 0;
+        let mut first_items = None;
+        let next_turn_cursor = if !anchored || turn_cursor.is_some() {
+            let turns = self.thread_turns_page(thread_id, turn_cursor, INITIAL_HISTORY_TURN_LIMIT);
+            let page = if scope == HistoryHydrationScope::PreparedCloud
+                && (!anchored || item_cursor.is_some())
+                && let Some(limit) = budget.next_page_size(viewport_rows, scanned_items)
+            {
+                let items = self.thread_items_page(
+                    thread_id,
+                    /*turn_id*/ None,
+                    item_cursor.clone(),
+                    limit,
+                );
+                // Keep the two request futures out of the picker's bounded stack.
+                let (items, turns) = Box::pin(join_initial_pages(items, turns)).await?;
+                first_items = Some(items);
+                turns
+            } else {
+                turns.await?
+            };
+            thread.turns = page.data.into_iter().rev().collect();
+            page.next_cursor
+        } else {
+            None
+        };
         let mut state = ThreadHistoryPagination {
             history_mode: ThreadHistoryMode::Paginated,
-            next_turn_cursor: page.next_cursor,
+            next_turn_cursor,
             next_item_cursor: item_cursor,
             ..ThreadHistoryPagination::default()
         };
-        let (width, height) = crossterm::terminal::size().unwrap_or(/*default*/ (80, 24));
-        let width = width.max(/*other*/ 1);
-        let budget = HistoryLoadBudget::new(scope, config, local_settings, height);
-        let mut scanned_items = 0;
-        let mut rendered_rows = 0;
-        while let Some(limit) = budget.next_page_size(rendered_rows, scanned_items) {
-            let page = self
-                .thread_items_page(
-                    thread_id,
-                    /*turn_id*/ None,
-                    state.next_item_cursor.clone(),
-                    limit,
-                )
-                .await?;
+        while let Some(limit) = budget.next_page_size(viewport_rows, scanned_items) {
+            if anchored && state.next_item_cursor.is_none() {
+                break;
+            }
+
+            let page = match first_items.take() {
+                Some(page) => page,
+                None => {
+                    self.thread_items_page(
+                        thread_id,
+                        /*turn_id*/ None,
+                        state.next_item_cursor.clone(),
+                        limit,
+                    )
+                    .await?
+                }
+            };
             if page.data.is_empty() {
+                state.next_item_cursor = recovery_cursor(
+                    state.next_item_cursor.as_deref(),
+                    page.next_cursor,
+                    &mut state.seen_item_cursors,
+                    &mut state.incomplete,
+                );
+                if self.thread_params_mode() == super::ThreadParamsMode::Cloud
+                    && state.next_item_cursor.is_some()
+                {
+                    // Unknown native items may fill a page; preserve its continuation
+                    // and charge the requested page against the existing scan budget.
+                    scanned_items = scanned_items.saturating_add(limit as usize);
+                    continue;
+                }
                 state.next_item_cursor = None;
                 break;
             }
             scanned_items = scanned_items.saturating_add(page.data.len());
             let items = self
-                .merge_thread_item_page(thread_id, page, &mut state, &mut thread.turns)
+                .merge_thread_item_page(thread_id, page, &mut state, &mut thread.turns, max_pages)
                 .await?;
-            // Finish the anchor turn so prompt editing can detect earlier steers,
-            // but do not scan history older than the displayed transcript.
-            if let HistoryHydrationScope::ThroughTurn(anchor) = scope
-                && let Some(index) = thread.turns.iter().position(|turn| turn.id == anchor)
-                && thread.turns[..index]
+            let paged_through = |id: &str| {
+                thread
+                    .turns
                     .iter()
-                    .any(|turn| !turn.items.is_empty())
+                    .position(|turn| turn.id == id)
+                    .is_some_and(|index| {
+                        thread.turns[..index]
+                            .iter()
+                            .any(|turn| !turn.items.is_empty())
+                    })
+            };
+            // Finish the anchor turn so prompt editing can detect earlier steers.
+            if let HistoryHydrationScope::ThroughTurn(anchor) = scope
+                && paged_through(anchor)
             {
                 break;
+            }
+            if state.next_item_cursor.is_none() {
+                break;
+            }
+            if budget.rows.is_none() {
+                continue;
             }
             if let Some((config, local_settings)) = config.zip(local_settings) {
                 rendered_rows = rendered_history_rows(
@@ -393,10 +724,46 @@ impl AppServerSession {
             } else {
                 rendered_rows = rendered_rows.saturating_add(items.len());
             }
-            if state.next_item_cursor.is_none() {
-                break;
+            // Page through turns with visible fragments, even when they finished offline.
+            // An older item-bearing turn proves we've passed the fragment's whole turn.
+            if let HistoryHydrationScope::CloudRecovery { streamed_turns, .. } = scope
+                && streamed_turns.iter().any(|id| !paged_through(id))
+            {
+                continue;
+            }
+            viewport_rows = rendered_rows;
+        }
+        // A failed Cloud turn may have only an error and no items.
+        if self.thread_params_mode() == super::ThreadParamsMode::Cloud {
+            while (scope == HistoryHydrationScope::FullTranscript
+                || matches!(
+                    scope,
+                    HistoryHydrationScope::CloudRecovery {
+                        scan_for_fragment: true,
+                        ..
+                    }
+                )
+                || matches!(scope, HistoryHydrationScope::CloudRecovery { anchor: Some(id), .. } if !thread.turns.iter().any(|turn| turn.id == id)))
+                && state.seen_turn_cursors.len() < max_pages
+                && let Some(cursor) = state.next_turn_cursor.take()
+            {
+                let page = self
+                    .thread_turns_page(thread_id, Some(cursor.clone()), HISTORY_TURN_PAGE_LIMIT)
+                    .await?;
+                state.next_turn_cursor = recovery_cursor(
+                    Some(&cursor),
+                    page.next_cursor,
+                    &mut state.seen_turn_cursors,
+                    &mut state.incomplete,
+                );
+                prepend_older_turns(&mut thread.turns, page.data);
             }
         }
+        if matches!(scope, HistoryHydrationScope::CloudRecovery { .. }) && state.incomplete {
+            // Keep incomplete history ineligible even where an older item cursor would suffice.
+            state.next_item_cursor = None;
+        }
+        mark_loaded_interruptions(&mut thread.turns, state.next_item_cursor.as_deref());
         if config.is_some() {
             self.history_pagination.insert(thread_id, state);
         }
@@ -404,10 +771,34 @@ impl AppServerSession {
     }
 }
 
+async fn join_initial_pages(
+    items: impl Future<Output = Result<ThreadItemsListResponse>>,
+    turns: impl Future<Output = Result<ThreadTurnsListResponse>>,
+) -> Result<(ThreadItemsListResponse, ThreadTurnsListResponse)> {
+    use codex_app_server_client::PreparedResumeEnded;
+    use codex_app_server_client::TypedRequestError;
+
+    let turns = async {
+        let page = turns.await;
+        if let Err(error) = &page
+            && let Some(TypedRequestError::Transport { source, .. }) = error.downcast_ref()
+            && let Some(cause) = source.get_ref()
+            && cause.is::<PreparedResumeEnded>()
+        {
+            // The worker can send an item error and retire between polls.
+            // Receive its reply before reporting the resulting cancellation.
+            return Ok(page);
+        }
+        page.map(Ok)
+    };
+    let (items, turns) = tokio::try_join!(items, turns)?;
+    Ok((items, turns?))
+}
+
 fn rendered_history_rows(
     thread_id: ThreadId,
     thread: &Thread,
-    items: Vec<ThreadItem>,
+    items: Vec<(String, ThreadItemPayload)>,
     config: &Config,
     local_settings: &crate::local_settings::LocalSettings,
     width: u16,
@@ -425,8 +816,8 @@ fn rendered_history_rows(
     };
     thread_items_to_transcript_cells(
         Some(thread_id),
-        &thread.cwd,
-        items,
+        thread.cwd.as_path(),
+        items.into_iter().map(|(_, item)| item),
         visibility,
         Some(config),
     )

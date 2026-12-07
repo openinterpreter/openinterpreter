@@ -24,6 +24,9 @@ use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_core::find_thread_path_by_id_str;
 use codex_features::Feature;
+use codex_guardian_v3::local_board_options as guardian_board_options;
+use codex_message_board::LocalBoardOptions;
+use codex_message_board::configure_local_board;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::HistoryPosition;
 use codex_state::DirectionalThreadSpawnEdgeStatus;
@@ -74,6 +77,7 @@ async fn thread_delete_rejects_paginated_writer_owned_by_another_process() -> Re
     let request_id = other
         .send_thread_delete_request(ThreadDeleteParams {
             thread_id: thread_id.clone(),
+            saved_side_chat_ids: None,
         })
         .await?;
     let error: JSONRPCError = timeout(
@@ -90,7 +94,10 @@ async fn thread_delete_rejects_paginated_writer_owned_by_another_process() -> Re
     let _: ThreadDeleteResponse = other
         .request(|request_id| ClientRequest::ThreadDelete {
             request_id,
-            params: ThreadDeleteParams { thread_id },
+            params: ThreadDeleteParams {
+                thread_id,
+                saved_side_chat_ids: None,
+            },
         })
         .await?;
     Ok(())
@@ -99,6 +106,12 @@ async fn thread_delete_rejects_paginated_writer_owned_by_another_process() -> Re
 #[tokio::test]
 async fn thread_delete_deletes_spawned_descendants() -> Result<()> {
     let codex_home = TempDir::new()?;
+    // Guardian is disabled by default, so even an invalid storage path must be untouched.
+    let guardian_database = codex_home.path().join("message_board_guardian_1.sqlite");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&guardian_database, &guardian_database)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(&guardian_database)?;
 
     let parent_id = create_delete_test_rollout(codex_home.path(), /*minute*/ 0, "parent")?;
     let child_id = create_delete_test_rollout(codex_home.path(), /*minute*/ 1, "child")?;
@@ -142,6 +155,7 @@ async fn thread_delete_deletes_spawned_descendants() -> Result<()> {
             request_id,
             params: ThreadDeleteParams {
                 thread_id: parent_id.clone(),
+                saved_side_chat_ids: None,
             },
         })
         .await?;
@@ -176,6 +190,10 @@ async fn thread_delete_deletes_spawned_descendants() -> Result<()> {
             .await?,
         Vec::<ThreadId>::new()
     );
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_link(&guardian_database)?, guardian_database);
+    #[cfg(not(unix))]
+    assert!(guardian_database.is_dir());
     Ok(())
 }
 
@@ -238,6 +256,7 @@ async fn thread_delete_preflights_external_fork_references_for_spawned_subtrees(
     let delete_id = mcp
         .send_thread_delete_request(ThreadDeleteParams {
             thread_id: parent_id.clone(),
+            saved_side_chat_ids: None,
         })
         .await?;
     let delete_err: JSONRPCError = timeout(
@@ -305,6 +324,7 @@ async fn thread_delete_handles_live_threads_before_rollout_exists() -> Result<()
             request_id,
             params: ThreadDeleteParams {
                 thread_id: persisted_thread.id,
+                saved_side_chat_ids: None,
             },
         })
         .await?;
@@ -319,6 +339,7 @@ async fn thread_delete_handles_live_threads_before_rollout_exists() -> Result<()
     let delete_id = mcp
         .send_thread_delete_request(ThreadDeleteParams {
             thread_id: thread.id.clone(),
+            saved_side_chat_ids: None,
         })
         .await?;
     let delete_err: JSONRPCError = timeout(
@@ -344,8 +365,12 @@ async fn thread_delete_handles_live_threads_before_rollout_exists() -> Result<()
     Ok(())
 }
 
+#[test_case::test_case(false; "guardian_disabled")]
+#[test_case::test_case(true; "guardian_enabled")]
 #[tokio::test]
-async fn thread_delete_removes_persisted_board_even_with_feature_disabled() -> Result<()> {
+async fn thread_delete_removes_persisted_boards_even_with_agent_feature_disabled(
+    guardian_v3_enabled: bool,
+) -> Result<()> {
     let server = create_mock_responses_server_sequence(vec![
         responses::sse(vec![
             responses::ev_function_call_with_namespace(
@@ -366,12 +391,20 @@ async fn thread_delete_removes_persisted_board_even_with_feature_disabled() -> R
     MockResponsesConfig::new(&server.uri())
         .enable_feature(Feature::AgentMessageBoard)
         .enable_feature(Feature::MultiAgentV2)
+        .with_extra_config("[features.guardianv3]\nenabled = false")
         .write(home.path())?;
     let mut app = TestAppServer::builder()
         .with_codex_home(home.path())
         .build_initialized()
         .await?;
-    let thread = app.start_thread(ThreadStartParams::default()).await?.thread;
+    let thread = app
+        .start_thread(ThreadStartParams {
+            history_mode: Some(codex_app_server_protocol::ThreadHistoryMode::Paginated),
+            config: Some([("features.guardianv3.enabled".into(), json!(true))].into()),
+            ..Default::default()
+        })
+        .await?
+        .thread;
     let completed = app
         .start_turn_and_wait_for_completion(TurnStartParams {
             thread_id: thread.id.clone(),
@@ -391,7 +424,56 @@ async fn thread_delete_removes_persisted_board_even_with_feature_disabled() -> R
             /*busy_timeout*/ None,
         )
         .await?;
-    assert_eq!(board_counts(&pool).await?, (1, 1, 1));
+    assert_eq!(board_counts(&pool).await?, (1, 1, 2));
+    let guardian_options = guardian_board_options();
+    // A thread override cannot create a Guardian board on a server with GV3 disabled.
+    assert!(
+        !sqlite
+            .home()
+            .join("message_board_guardian_1.sqlite")
+            .exists()
+    );
+    let retained_id = create_delete_test_rollout(home.path(), /*minute*/ 1, "Keep me")?;
+    for owner in [&thread.id, &retained_id] {
+        configure_local_board(
+            &sqlite,
+            &guardian_options,
+            ThreadId::from_string(owner)?.into(),
+            serde_json::from_value(json!({
+                "template": {"version": 1, "channels": {"evidence": {}}}
+            }))?,
+        )
+        .await?;
+    }
+    let guardian_pool = sqlite
+        .open_read_only_pool(
+            &sqlite.home().join(format!(
+                "message_board_{}_1.sqlite",
+                guardian_options.storage_namespace
+            )),
+            /*busy_timeout*/ None,
+        )
+        .await?;
+    // Deleting a child must not delete the board owned by its surviving main thread.
+    let child_id = create_delete_test_rollout(home.path(), /*minute*/ 2, "Child")?;
+    StateRuntime::init(sqlite.clone(), "mock_provider".into())
+        .await?
+        .upsert_thread_spawn_edge(
+            ThreadId::from_string(&thread.id)?,
+            ThreadId::from_string(&child_id)?,
+            DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await?;
+    let _: ThreadDeleteResponse = app
+        .request(|request_id| ClientRequest::ThreadDelete {
+            request_id,
+            params: ThreadDeleteParams {
+                thread_id: child_id,
+                saved_side_chat_ids: None,
+            },
+        })
+        .await?;
+    assert_eq!(board_counts(&guardian_pool).await?, (2, 0, 0));
     let _: ThreadArchiveResponse = app
         .request(|request_id| ClientRequest::ThreadArchive {
             request_id,
@@ -404,37 +486,94 @@ async fn thread_delete_removes_persisted_board_even_with_feature_disabled() -> R
 
     MockResponsesConfig::new(&server.uri())
         .disable_feature(Feature::AgentMessageBoard)
+        .with_extra_config(&format!(
+            "[features.guardianv3]\nenabled = {guardian_v3_enabled}"
+        ))
         .write(home.path())?;
     let mut app = TestAppServer::builder()
         .with_codex_home(home.path())
         .build_initialized()
         .await?;
-    assert_eq!(board_counts(&pool).await?, (1, 1, 1));
+    assert_eq!(board_counts(&pool).await?, (1, 1, 2));
+    assert_eq!(board_counts(&guardian_pool).await?, (2, 0, 0));
     let _: ThreadDeleteResponse = app
         .request(|request_id| ClientRequest::ThreadDelete {
             request_id,
             params: ThreadDeleteParams {
-                thread_id: thread.id,
+                thread_id: thread.id.clone(),
+                saved_side_chat_ids: None,
             },
         })
         .await?;
     assert_eq!(board_counts(&pool).await?, (0, 0, 0));
+    let mut expected_guardian_boards = vec![retained_id];
+    if !guardian_v3_enabled {
+        expected_guardian_boards.push(thread.id);
+    }
+    expected_guardian_boards.sort();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT board FROM channels ORDER BY board")
+            .fetch_all(&guardian_pool)
+            .await?,
+        expected_guardian_boards
+    );
     app.shutdown_gracefully().await?;
     Ok(())
 }
 
+#[test_case::test_case("agent_message_board_1.sqlite", false; "agent_board_guardian_disabled")]
+#[test_case::test_case("agent_message_board_1.sqlite", true; "agent_board_guardian_enabled")]
+#[test_case::test_case("message_board_guardian_1.sqlite", true; "guardian_board")]
 #[tokio::test]
-async fn thread_delete_recovers_only_corrupt_board_with_feature_disabled() -> Result<()> {
+async fn thread_delete_recovers_only_corrupt_board_with_agent_feature_disabled(
+    database_file: &str,
+    guardian_v3_enabled: bool,
+) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri())
         .disable_feature(Feature::AgentMessageBoard)
+        .with_extra_config(&format!(
+            "[features.guardianv3]\nenabled = {guardian_v3_enabled}"
+        ))
         .write(home.path())?;
     let thread_id = create_delete_test_rollout(home.path(), /*minute*/ 0, "Delete me")?;
     let retained_id = create_delete_test_rollout(home.path(), /*minute*/ 1, "Keep me")?;
     let corrupt = b"not a SQLite database";
-    let database = home.path().join("agent_message_board_1.sqlite");
+    let database = home.path().join(database_file);
     std::fs::create_dir(&database)?;
+    let (other_options, other_database_file, expected_other_counts_after_failure) =
+        if database_file == "agent_message_board_1.sqlite" {
+            (
+                guardian_board_options(),
+                "message_board_guardian_1.sqlite",
+                (1, 0, 0),
+            )
+        } else {
+            (
+                LocalBoardOptions {
+                    storage_namespace: "agent_message_board".into(),
+                },
+                "agent_message_board_1.sqlite",
+                (0, 0, 0),
+            )
+        };
+    let sqlite = SqliteConfig::new_for_testing(home.path().abs());
+    configure_local_board(
+        &sqlite,
+        &other_options,
+        ThreadId::from_string(&thread_id)?.into(),
+        serde_json::from_value(json!({
+            "template": {"version": 1, "channels": {"evidence": {}}}
+        }))?,
+    )
+    .await?;
+    let other_pool = sqlite
+        .open_read_only_pool(
+            &home.path().join(other_database_file),
+            /*busy_timeout*/ None,
+        )
+        .await?;
     let mut app = TestAppServer::builder()
         .with_codex_home(home.path())
         .build_initialized()
@@ -444,6 +583,7 @@ async fn thread_delete_recovers_only_corrupt_board_with_feature_disabled() -> Re
     let request_id = app
         .send_thread_delete_request(ThreadDeleteParams {
             thread_id: thread_id.clone(),
+            saved_side_chat_ids: None,
         })
         .await?;
     let error = timeout(
@@ -454,6 +594,11 @@ async fn thread_delete_recovers_only_corrupt_board_with_feature_disabled() -> Re
     assert_eq!(error.error.code, -32603);
     assert!(database.is_dir());
     assert!(!home.path().join("db-backups").exists());
+    // Agent cleanup runs first; its failure must leave Guardian evidence untouched.
+    assert_eq!(
+        board_counts(&other_pool).await?,
+        expected_other_counts_after_failure
+    );
     assert!(
         find_thread_path_by_id_str(home.path(), &thread_id, /*state_db_ctx*/ None)
             .await?
@@ -467,6 +612,7 @@ async fn thread_delete_recovers_only_corrupt_board_with_feature_disabled() -> Re
             request_id,
             params: ThreadDeleteParams {
                 thread_id: thread_id.clone(),
+                saved_side_chat_ids: None,
             },
         })
         .await?;
@@ -483,10 +629,9 @@ async fn thread_delete_recovers_only_corrupt_board_with_feature_disabled() -> Re
         std::fs::read_dir(home.path().join("db-backups"))?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(backups.len(), 1);
     assert_eq!(
-        std::fs::read(backups[0].path().join("agent_message_board_1.sqlite"))?,
+        std::fs::read(backups[0].path().join(database_file))?,
         corrupt
     );
-    let sqlite = SqliteConfig::new_for_testing(home.path().abs());
     let pool = sqlite
         .open_read_only_pool(&database, /*busy_timeout*/ None)
         .await?;
@@ -497,6 +642,15 @@ async fn thread_delete_recovers_only_corrupt_board_with_feature_disabled() -> Re
             .await?,
         vec![thread_id]
     );
+    assert_eq!(
+        board_counts(&other_pool).await?,
+        if guardian_v3_enabled {
+            (0, 0, 0)
+        } else {
+            (1, 0, 0)
+        }
+    );
+    other_pool.close().await;
     pool.close().await;
     app.shutdown_gracefully().await?;
     Ok(())

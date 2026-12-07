@@ -1,6 +1,12 @@
 use anyhow::Result;
+use codex_config::CONFIG_TOML_FILE;
+use codex_config::LoaderOverrides;
+use codex_config::loader::project_trust_key;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
+use codex_core::config::ConfigOverrides;
 use codex_features::Feature;
 use codex_login::CodexAuth;
 use codex_models_manager::manager::RefreshStrategy;
@@ -30,6 +36,7 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+use tempfile::TempDir;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio::time::sleep;
@@ -48,7 +55,6 @@ struct RemoteModelResponse {
 fn remote_model(slug: &str) -> ModelInfo {
     ModelInfo {
         visibility: ModelVisibility::List,
-        used_fallback_model_metadata: false,
         ..model_info_from_slug(slug)
     }
 }
@@ -70,10 +76,7 @@ fn tool_names(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(super) async fn wait_for_model_available(
-    manager: &SharedModelsManager,
-    slug: &str,
-) -> ModelPreset {
+async fn wait_for_model_available(manager: &SharedModelsManager, slug: &str) -> ModelPreset {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         if let Some(model) = manager
@@ -197,7 +200,6 @@ async fn remote_tool_mode_selector_overrides_feature_flags() -> Result<()> {
             // Code-mode entrypoints.
             codex_code_mode::PUBLIC_TOOL_NAME.to_string(),
             codex_code_mode::WAIT_TOOL_NAME.to_string(),
-            "request_user_input".to_string(),
             // Hosted Responses tool.
             "web_search".to_string(),
         ]
@@ -243,6 +245,7 @@ async fn remote_code_mode_only_selector_fails_closed_when_host_is_disabled() -> 
     .await?;
 
     let tools = tool_names(&response.body);
+    assert!(!tools.iter().any(|name| name == "message_user"));
     assert!(
         tools
             .iter()
@@ -412,14 +415,144 @@ async fn multi_agent_config_precedence_overrides_remote_model_selector() -> Resu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_multi_agent_selector_uses_model_selected_before_first_turn() -> Result<()> {
+async fn migrating_only_the_project_agent_setting_preserves_v1_tools() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let home = TempDir::new()?;
+    let project = TempDir::new()?;
+    let project_key = toml::Value::String(project_trust_key(project.path()));
+    std::fs::write(
+        home.path().join(CONFIG_TOML_FILE),
+        format!(
+            "[features]\nmulti_agent = false\n[projects.{project_key}]\ntrust_level = 'trusted'"
+        ),
+    )?;
+    let project_dir = project.path().join(".codex");
+    std::fs::create_dir(&project_dir)?;
+    let config = || {
+        ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .harness_overrides(ConfigOverrides {
+                cwd: Some(project.path().to_path_buf()),
+                ..Default::default()
+            })
+    };
+    let migrated = "[agents]\nenabled = true";
+    for (project_settings, builder, model_version, expected_namespace) in [
+        ("", config(), None, None),
+        (
+            "[features]\nmulti_agent = true",
+            config(),
+            None,
+            Some("multi_agent_v1"),
+        ),
+        (migrated, config(), None, Some("multi_agent_v1")),
+        (
+            "[features]\nmulti_agent = true",
+            config().cli_overrides(vec![("features.collab".to_string(), true.into())]),
+            None,
+            Some("multi_agent_v1"),
+        ),
+        (
+            migrated,
+            config().cli_overrides(vec![("features.collab".to_string(), true.into())]),
+            None,
+            Some("multi_agent_v1"),
+        ),
+        (
+            "[agents]\nenabled = true\n[features]\ncollab = true",
+            config(),
+            None,
+            Some("multi_agent_v1"),
+        ),
+        (
+            "[agents]\nenabled = true\n[features]\ncollab = false",
+            config(),
+            None,
+            None,
+        ),
+        (
+            migrated,
+            config().cli_overrides(vec![("features.collab".to_string(), false.into())]),
+            None,
+            None,
+        ),
+        (
+            migrated,
+            config(),
+            Some(MultiAgentVersion::V2),
+            Some(MULTI_AGENT_V2_NAMESPACE),
+        ),
+        (
+            "[agents]\nenabled = true\n[features]\nmulti_agent = false",
+            config(),
+            None,
+            None,
+        ),
+        (
+            migrated,
+            config().cli_overrides(vec![("features.multi_agent".to_string(), false.into())]),
+            None,
+            None,
+        ),
+        (
+            migrated,
+            config().cloud_config_bundle(
+                CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                    "[features]\nmulti_agent = false",
+                ),
+            ),
+            None,
+            None,
+        ),
+    ] {
+        std::fs::write(project_dir.join(CONFIG_TOML_FILE), project_settings)?;
+        let mut loaded = builder.build().await?;
+        let mut model = remote_model("project-agent-selector");
+        model.multi_agent_version = model_version;
+        let body = response_body_for_remote_model(model, move |fixture| {
+            // Use the real layered config with the fixture's model and mock transport.
+            loaded.model = fixture.model.clone();
+            loaded.model_provider = fixture.model_provider.clone();
+            loaded.codex_self_exe = fixture.codex_self_exe.clone();
+            *fixture = loaded;
+        })
+        .await?;
+        let agent_tools: Vec<_> = tool_names(&body)
+            .into_iter()
+            .filter(|name| {
+                matches!(
+                    name.as_str(),
+                    "multi_agent_v1" | MULTI_AGENT_V2_NAMESPACE | "spawn_agent"
+                )
+            })
+            .collect();
+        assert_eq!(
+            agent_tools,
+            expected_namespace.into_iter().collect::<Vec<_>>(),
+            "project config: {project_settings:?}, model: {model_version:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test_case::test_case(MultiAgentVersion::V1, MultiAgentVersion::V2, false; "v2")]
+#[test_case::test_case(MultiAgentVersion::V1, MultiAgentVersion::V3, false; "v3")]
+#[test_case::test_case(MultiAgentVersion::V2, MultiAgentVersion::V3, true; "v2_feature_selects_v3")]
+#[test_case::test_case(MultiAgentVersion::V3, MultiAgentVersion::V2, true; "v2_feature_selects_v2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_multi_agent_selector_uses_model_selected_before_first_turn(
+    initial_version: MultiAgentVersion,
+    version: MultiAgentVersion,
+    enable_v2: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = wiremock::MockServer::start().await;
     let mut initial_model = remote_model(ROOT_MODEL);
-    initial_model.multi_agent_version = Some(MultiAgentVersion::V1);
+    initial_model.multi_agent_version = Some(initial_version);
     let mut selected_model = remote_model(CHILD_MODEL);
-    selected_model.multi_agent_version = Some(MultiAgentVersion::V2);
+    selected_model.multi_agent_version = Some(version);
     let models_mock = mount_models_once(
         &server,
         ModelsResponse {
@@ -439,16 +572,23 @@ async fn remote_multi_agent_selector_uses_model_selected_before_first_turn() -> 
 
     let mut builder = test_codex()
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
-        .with_config(|config| {
+        .with_config(move |config| {
             config.model = Some(ROOT_MODEL.to_string());
+            if enable_v2 {
+                config
+                    .features
+                    .enable(Feature::MultiAgentV2)
+                    .expect("enable shared runtime");
+            }
         });
     let test = builder.build(&server).await?;
+    let before_turn = enable_v2.then_some(MultiAgentVersion::V2);
     assert_eq!(
         (
             models_mock.requests().len(),
             test.codex.multi_agent_version(),
         ),
-        (1, None)
+        (1, before_turn)
     );
 
     submit_thread_settings(
@@ -459,7 +599,7 @@ async fn remote_multi_agent_selector_uses_model_selected_before_first_turn() -> 
         },
     )
     .await?;
-    assert_eq!(test.codex.multi_agent_version(), None);
+    assert_eq!(test.codex.multi_agent_version(), before_turn);
 
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
@@ -484,7 +624,7 @@ async fn remote_multi_agent_selector_uses_model_selected_before_first_turn() -> 
             )
             .contains(&MULTI_AGENT_V2_NAMESPACE.to_string()),
         ),
-        (1, Some(MultiAgentVersion::V2), true)
+        (1, Some(version), true)
     );
 
     Ok(())

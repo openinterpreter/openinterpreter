@@ -29,6 +29,113 @@ fn transcript_overlay(cells: Vec<Arc<dyn HistoryCell>>) -> TranscriptOverlay {
 }
 
 #[test]
+fn empty_pending_select_mode_closes_instead_of_retaining_overlay_focus() {
+    let mut overlay = transcript_overlay(Vec::new());
+    overlay.begin_select_mode();
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 8,
+    );
+
+    overlay.render(area, &mut Buffer::empty(area));
+
+    assert!(overlay.is_done());
+}
+
+#[tokio::test]
+async fn select_enter_closes_and_remapped_action_marks_in_the_inline_overlay() -> Result<()> {
+    let cells = || {
+        vec![Arc::new(TestCell {
+            lines: vec!["copy me".into()],
+        }) as Arc<dyn HistoryCell>]
+    };
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 8,
+    );
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+
+    let mut remapped = transcript_overlay(cells());
+    let config = serde_json::from_value(serde_json::json!({
+        "global": {"find_transcript": "v"}
+    }))?;
+    let keymap =
+        crate::keymap::RuntimeKeymap::from_config(&config).expect("configured select shortcut");
+    remapped.set_keymap_bindings(&keymap);
+    remapped.render(area, &mut Buffer::empty(area));
+    remapped.begin_select_mode();
+    remapped.handle_event(&mut tui, TuiEvent::Key(KeyCode::Char('v').into()))?;
+    assert_eq!(
+        remapped.view.selected_text(&remapped.cells).as_deref(),
+        Some("c")
+    );
+
+    let mut find = transcript_overlay(cells());
+    find.set_keymap_bindings(&keymap);
+    find.render(area, &mut Buffer::empty(area));
+    find.begin_search();
+    find.handle_event(&mut tui, TuiEvent::Key(KeyCode::Char('v').into()))?;
+    assert!(find.view.is_search_editing());
+    assert!(!find.view.is_select_mode());
+
+    let mut enter = transcript_overlay(cells());
+    let mut pager_find = keymap.clone();
+    pager_find.pager.find = vec![crate::key_hint::KeyBinding::from_event(
+        KeyCode::Enter.into(),
+    )];
+    enter.set_keymap_bindings(&pager_find);
+    enter.render(area, &mut Buffer::empty(area));
+    enter.begin_select_mode();
+    enter.handle_event(&mut tui, TuiEvent::Key(KeyCode::Enter.into()))?;
+    assert!(enter.is_done());
+
+    let mut ordinary = transcript_overlay(vec![Arc::new(history_cell::AgentMarkdownCell::new(
+        "copy me".to_string(),
+        std::path::Path::new("/"),
+    ))]);
+    ordinary.render(area, &mut Buffer::empty(area));
+    ordinary.browsing_footer = Some("browsing prompts".into());
+    assert!(
+        ordinary
+            .view
+            .begin_copy_mode(&ordinary.cells, /*guard*/ None)
+    );
+    ordinary.handle_event(&mut tui, TuiEvent::Key(KeyCode::Enter.into()))?;
+    if let Some((id, close_overlay)) = ordinary.pending_follow_close {
+        assert!(close_overlay);
+        ordinary.browsing_footer = None;
+        ordinary.finish_pending_copy(&(id, Ok(crate::clipboard_copy::CopyStatus::Confirmed)));
+    }
+    assert!(ordinary.is_done());
+
+    Ok(())
+}
+
+#[test]
+fn copy_notice_completes_without_a_selection_and_ignores_stale_results() {
+    use crate::clipboard_copy::CopyStatus;
+    let mut overlay = transcript_overlay(Vec::new());
+    let area = Rect::new(0, 0, 48, 8);
+    let status = Rect::new(0, 4, 48, 1);
+    let mut buffer = Buffer::empty(area);
+    overlay.show_copy_notice(Ok(CopyStatus::Pending(7)));
+    overlay.finish_pending_copy(&(6, Err("stale".into())));
+    overlay.render(area, &mut buffer);
+    let pending = buffer_to_text(&buffer, status);
+    overlay.finish_pending_copy(&(7, Err("clipboard unavailable".into())));
+    overlay.render(area, &mut buffer);
+    let failure = buffer_to_text(&buffer, status);
+    overlay.show_copy_notice(Ok(CopyStatus::Pending(8)));
+    overlay.finish_pending_copy(&(8, Ok(CopyStatus::Confirmed)));
+    overlay.render(area, &mut buffer);
+    let success = buffer_to_text(&buffer, status);
+    insta::assert_snapshot!(format!("{pending}{failure}{success}"), @"
+    Copying selection…
+    Copy failed: clipboard unavailable
+    Copied selection to clipboard
+    ");
+    assert!(!overlay.is_done());
+}
+
+#[test]
 fn scrolling_prepend_and_resize_preserve_reading_content() {
     let cells = (0..30)
         .map(|index| {
@@ -58,6 +165,29 @@ fn scrolling_prepend_and_resize_preserve_reading_content() {
     overlay.render(narrow, &mut resized);
     assert!(buffer_to_text(&resized, narrow).contains("line 12"));
     assert!(!overlay.is_scrolled_to_bottom());
+}
+
+#[test]
+fn repeated_prepend_keeps_fork_lineage_first() {
+    let lineage: Arc<dyn HistoryCell> = Arc::new(history_cell::ForkedThreadHistoryCell(
+        history_cell::PlainHistoryCell::new(vec!["fork lineage".into()]),
+    ));
+    let mut overlay = transcript_overlay(vec![
+        Arc::clone(&lineage),
+        Arc::new(TestCell {
+            lines: vec!["recent".into()],
+        }),
+    ]);
+
+    let older = overlay.prepend(vec![Arc::new(TestCell {
+        lines: vec!["older".into()],
+    })]);
+    let oldest = overlay.prepend(vec![Arc::new(TestCell {
+        lines: vec!["oldest".into()],
+    })]);
+
+    assert_eq!((older, oldest), (1, 1));
+    assert!(Arc::ptr_eq(&overlay.cells[0], &lineage));
 }
 
 #[tokio::test]
@@ -249,7 +379,7 @@ async fn focus_loss_stops_edge_drag_and_preserves_selection_after_focus_returns(
 #[tokio::test]
 async fn opening_find_retains_the_selected_mutable_revision() -> Result<()> {
     let cell = history_cell::DynamicToolCallCell::from_item(
-        codex_app_server_protocol::ThreadItem::DynamicToolCall {
+        codex_app_server_protocol::ThreadItemPayload::DynamicToolCall {
             id: "tool".into(),
             namespace: None,
             tool: "inspect".into(),
@@ -277,7 +407,7 @@ async fn opening_find_retains_the_selected_mutable_revision() -> Result<()> {
         &mut tui,
         TuiEvent::Key(KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)),
     )?;
-    assert!(overlay.view.is_search_active());
+    assert!(overlay.view.is_search_editing());
     overlay.handle_event(
         &mut tui,
         TuiEvent::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
@@ -454,12 +584,7 @@ fn transcript_overlay_snapshots_paginated_history_states() {
         snapshots.push_str(&format!("--- {name} ---\n{}", buffer_to_text(&buf, area)));
     }
 
-    let snapshot_name = if cfg!(target_os = "macos") {
-        "transcript_overlay_paginated_history_states"
-    } else {
-        "transcript_overlay_paginated_history_states_non_macos"
-    };
-    assert_snapshot!(snapshot_name, snapshots);
+    assert_snapshot!("transcript_overlay_paginated_history_states", snapshots);
 }
 
 #[test]
@@ -518,7 +643,6 @@ fn transcript_overlay_absorbs_older_tail_into_live_without_duplicate_cells() {
     let header: Arc<dyn HistoryCell> = Arc::new(history_cell::SessionHeaderHistoryCell::new(
         "test model".to_owned(),
         /*reasoning_effort*/ None,
-        /*show_fast_status*/ false,
         std::path::PathBuf::from("/project"),
         "test",
     ));
@@ -891,4 +1015,43 @@ async fn navigation_supersedes_home_before_and_after_the_first_draw() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn thread_links_return_navigation_to_the_overlay_owner() -> Result<()> {
+    use crossterm::event::MouseButton;
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let id = codex_protocol::ThreadId::new();
+    let lines = crate::markdown_render::render_markdown_lines_with_width_and_cwd(
+        &format!("[other thread](codex://threads/{id})"),
+        /*width*/ None,
+        /*cwd*/ None,
+    );
+    let mut overlay = transcript_overlay(vec![Arc::new(
+        history_cell::AgentMessageCell::new_hyperlink_lines(lines, /*is_first_line*/ true),
+    )]);
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 90, /*height*/ 12,
+    );
+    overlay.render(area, &mut Buffer::empty(area));
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        overlay.handle_event(
+            &mut tui,
+            TuiEvent::Mouse(MouseEvent {
+                kind,
+                column: 4,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            }),
+        )?;
+        overlay.render(area, &mut Buffer::empty(area));
+    }
+    assert_eq!(overlay.pending_thread_link.take(), Some(id));
+    Ok(())
 }

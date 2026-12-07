@@ -13,7 +13,6 @@ pub(crate) struct CatalogRequestProcessor {
     pub(super) outgoing: Arc<OutgoingMessageSender>,
     pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) thread_manager: Arc<ThreadManager>,
-    pub(super) auth_manager: Arc<AuthManager>,
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
     model_catalog: Arc<ModelCatalog>,
@@ -23,7 +22,7 @@ const SKILLS_LIST_CWD_CONCURRENCY: usize = 5;
 
 fn skills_to_info(
     skills: &[codex_skills::SkillMetadata],
-    disabled_paths: &HashSet<AbsolutePathBuf>,
+    disabled_paths: &HashSet<PathUri>,
 ) -> Vec<codex_app_server_protocol::SkillMetadata> {
     skills
         .iter()
@@ -61,7 +60,7 @@ fn skills_to_info(
                             .collect(),
                     }
                 }),
-                path: skill.path_to_skills_md.clone(),
+                path: skill.path_to_skills_md.clone().into(),
                 scope: skill.scope.into(),
                 enabled,
                 plugin_id: skill.plugin_id.clone(),
@@ -98,6 +97,7 @@ fn hooks_to_info(hooks: &[codex_hooks::HookListEntry]) -> Vec<HookMetadata> {
                 source_path: hook.source_path.clone(),
                 source: hook.source.into(),
                 plugin_id: hook.plugin_id.clone(),
+                environment_id: hook.environment_id.clone(),
                 display_order: hook.display_order,
                 enabled: hook.enabled,
                 is_managed: hook.is_managed,
@@ -125,7 +125,6 @@ impl CatalogRequestProcessor {
         outgoing: Arc<OutgoingMessageSender>,
         skills_watcher: Arc<SkillsWatcher>,
         thread_manager: Arc<ThreadManager>,
-        auth_manager: Arc<AuthManager>,
         config: Arc<Config>,
         config_manager: ConfigManager,
         model_catalog: Arc<ModelCatalog>,
@@ -134,7 +133,6 @@ impl CatalogRequestProcessor {
             outgoing,
             skills_watcher,
             thread_manager,
-            auth_manager,
             config,
             config_manager,
             model_catalog,
@@ -181,199 +179,63 @@ impl CatalogRequestProcessor {
         &self,
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.list_models(params)
+        let (config, models_manager) = match params.model_provider.as_deref() {
+            None => self
+                .model_catalog
+                .current()
+                .await
+                .map_err(|err| config_load_error(&err))?,
+            Some(provider_id) => {
+                if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
+                    active
+                } else {
+                    let config =
+                        config_for_provider(&self.config_manager, Some(provider_id)).await?;
+                    // A named catalog must not replace the default provider's disk cache.
+                    let manager = self.thread_manager.temporary_models_manager_for_config(
+                        &config,
+                        &codex_models_manager::manager::ModelCatalogSettings::default(),
+                    );
+                    (config, manager)
+                }
+            }
+        };
+        // Gate the same provider used by the catalog, including when its model cache is warm.
+        // Resolving credentials may refresh them, but explicit host policy prevents browser login.
+        if let Some(gateway) = codex_model_provider::create_model_provider(
+            config.model_provider.clone(),
+            Some(self.thread_manager.auth_manager()),
+        )
+        .gateway_auth_manager()
+        .map_err(|error| internal_error(error.to_string()))?
+        {
+            // Refreshing credentials can contact the gateway before the catalog's own check.
+            self.config_manager
+                .check_thread_model_provider(&config)
+                .await
+                .map_err(|err| config_load_error(&err))?;
+            if let Err(error) = gateway.resolve_access_token().await {
+                let current = self
+                    .config_manager
+                    .load_non_project_config_with_provider(params.model_provider.as_deref())
+                    .await
+                    .map_err(|err| config_load_error(&err))?;
+                // An explicit selection need not match the current default.
+                if current.model_providers.get(&config.model_provider_id)
+                    != Some(&config.model_provider)
+                    || (params.model_provider.is_none()
+                        && current.model_provider_id != config.model_provider_id)
+                {
+                    return Err(invalid_request(
+                        "Model provider settings changed. Restart Codex to apply them, then retry fetching the model list",
+                    ));
+                }
+                return Err(invalid_request(error.to_string()));
+            }
+        }
+        self.list_models(params, config, models_manager)
             .await
             .map(|response| Some(response.into()))
-    }
-
-    pub(crate) async fn interpreter_provider_list(
-        &self,
-        params: InterpreterProviderListParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        Ok(Some(
-            crate::interpreter_catalog::provider_list(&config, params).into(),
-        ))
-    }
-
-    pub(crate) async fn interpreter_provider_set(
-        &self,
-        params: InterpreterProviderSetParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.write_interpreter_config_value(
-            scoped_config_key(params.profile.as_deref(), "model_provider"),
-            serde_json::json!(params.provider_id),
-        )
-        .await?;
-        Ok(Some(InterpreterProviderSetResponse {}.into()))
-    }
-
-    pub(crate) async fn interpreter_model_list(
-        &self,
-        params: InterpreterModelListParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        let inspect_local = params
-            .model_provider
-            .as_deref()
-            .unwrap_or(&config.model_provider_id)
-            == codex_model_provider_info::LOCAL_OSS_PROVIDER_ID;
-        let response = self
-            .list_models_using_config(
-                ModelListParams {
-                    cursor: None,
-                    limit: None,
-                    include_hidden: params.include_hidden,
-                    model_provider: params.model_provider,
-                },
-                &config,
-            )
-            .await?;
-        let mut local_downloads = Vec::new();
-        if inspect_local {
-            for spec in codex_llamacpp::LOCAL_MODEL_SPECS {
-                local_downloads.push(InterpreterLocalModelDownload {
-                    model: spec.id.to_string(),
-                    size_label: spec.size_label.to_string(),
-                    downloaded: codex_llamacpp::local_model_cached(spec.id)
-                        .await
-                        .map_err(internal_error)?,
-                });
-            }
-        }
-        Ok(Some(
-            InterpreterModelListResponse {
-                data: response.data,
-                local_downloads: inspect_local.then_some(local_downloads),
-            }
-            .into(),
-        ))
-    }
-
-    pub(crate) async fn interpreter_model_acquire(
-        &self,
-        params: InterpreterModelAcquireParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let spec = codex_llamacpp::local_model_spec(&params.model)
-            .ok_or_else(|| invalid_params(format!("unsupported Local model `{}`", params.model)))?;
-        codex_llamacpp::download_local_model(&params.model)
-            .await
-            .map_err(invalid_params)?;
-        Ok(Some(
-            InterpreterModelAcquireResponse {
-                model: spec.id.to_string(),
-                size_bytes: spec.expected_bytes,
-            }
-            .into(),
-        ))
-    }
-
-    pub(crate) async fn interpreter_model_set(
-        &self,
-        params: InterpreterModelSetParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        // The app-server does not run the TUI/exec OSS startup path. Prepare the
-        // selected local engine before persisting its model so a failed launch
-        // never leaves the active configuration pointing at an unreachable port.
-        if params.profile.is_none() {
-            let mut config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-            if config.model_provider_id == codex_model_provider_info::LOCAL_OSS_PROVIDER_ID {
-                config.model = Some(params.model.clone());
-                codex_llamacpp::ensure_oss_ready(&config)
-                    .await
-                    .map_err(invalid_params)?;
-            }
-        }
-        let mut edits = vec![config_replace_edit(
-            scoped_config_key(params.profile.as_deref(), "model"),
-            serde_json::json!(params.model),
-        )];
-        if let Some(reasoning_effort) = params.reasoning_effort {
-            edits.push(config_replace_edit(
-                scoped_config_key(params.profile.as_deref(), "model_reasoning_effort"),
-                serde_json::to_value(reasoning_effort).map_err(|err| {
-                    internal_error(format!("failed to serialize reasoning effort: {err}"))
-                })?,
-            ));
-        }
-        self.write_interpreter_config_edits(edits).await?;
-        Ok(Some(InterpreterModelSetResponse {}.into()))
-    }
-
-    pub(crate) async fn interpreter_harness_list(
-        &self,
-        params: InterpreterHarnessListParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        Ok(Some(
-            crate::interpreter_catalog::harness_list(&config, params).into(),
-        ))
-    }
-
-    pub(crate) async fn interpreter_harness_arguments_inspect(
-        &self,
-        params: InterpreterHarnessArgumentsInspectParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let config = self.load_latest_config(/*fallback_cwd*/ None).await?;
-        if !config.model_providers.contains_key(&params.provider_id) {
-            return Err(invalid_params(format!(
-                "unknown provider `{}`",
-                params.provider_id
-            )));
-        }
-        let selected = params
-            .harness
-            .as_deref()
-            .unwrap_or(config.harness.as_deref().unwrap_or(""))
-            .to_string();
-        let available = crate::interpreter_catalog::harness_list(
-            &config,
-            InterpreterHarnessListParams {
-                provider_id: params.provider_id.clone(),
-                model: Some(params.model.clone()),
-            },
-        );
-        if !available
-            .data
-            .iter()
-            .any(|entry| entry.id.as_deref().unwrap_or("") == selected)
-        {
-            return Err(invalid_params(format!(
-                "unsupported harness `{selected}` for this provider"
-            )));
-        }
-        let mut arguments = serde_json::json!({"guidance": config.harness_guidance});
-        if params.provider_id == codex_model_provider_info::LOCAL_OSS_PROVIDER_ID {
-            let spec = codex_llamacpp::local_model_spec(&params.model).ok_or_else(|| {
-                invalid_params(format!("unsupported Local model `{}`", params.model))
-            })?;
-            arguments["contextWindow"] = serde_json::json!(spec.context_window);
-            arguments["serverPort"] =
-                serde_json::json!(codex_model_provider_info::DEFAULT_LOCAL_PORT);
-            arguments["modelBytes"] = serde_json::json!(spec.expected_bytes);
-            arguments["modelSha256"] = serde_json::json!(spec.sha256);
-        }
-        Ok(Some(
-            InterpreterHarnessArgumentsInspectResponse {
-                provider_id: params.provider_id,
-                model: params.model,
-                harness: selected,
-                arguments,
-            }
-            .into(),
-        ))
-    }
-
-    pub(crate) async fn interpreter_harness_set(
-        &self,
-        params: InterpreterHarnessSetParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let key = scoped_config_key(params.profile.as_deref(), "harness");
-        let value = params
-            .harness
-            .map_or(serde_json::Value::Null, serde_json::Value::String);
-        self.write_interpreter_config_value(key, value).await?;
-        Ok(Some(InterpreterHarnessSetResponse {}.into()))
     }
 
     pub(crate) async fn experimental_feature_list(
@@ -440,43 +302,25 @@ impl CatalogRequestProcessor {
     async fn list_models(
         &self,
         params: ModelListParams,
-    ) -> Result<ModelListResponse, JSONRPCErrorError> {
-        self.list_models_using_config(params, self.config.as_ref())
-            .await
-    }
-
-    async fn list_models_using_config(
-        &self,
-        params: ModelListParams,
-        config: &Config,
+        config: Arc<Config>,
+        models_manager: codex_models_manager::manager::SharedModelsManager,
     ) -> Result<ModelListResponse, JSONRPCErrorError> {
         let ModelListParams {
             limit,
             cursor,
             include_hidden,
-            model_provider,
+            model_provider: _,
         } = params;
-        let include_hidden = include_hidden.unwrap_or(false);
-        let models = match model_provider {
-            Some(provider_id) => {
-                crate::models::supported_models_for_provider(
-                    config,
-                    self.auth_manager.clone(),
-                    provider_id.as_str(),
-                    include_hidden,
-                    config.http_client_factory(),
-                )
-                .await
-            }
-            None => {
-                let presets = self
-                    .model_catalog
-                    .list_models(codex_models_manager::manager::RefreshStrategy::OnlineIfUncached)
-                    .await
-                    .map_err(|err| config_load_error(&err))?;
-                supported_models(presets, include_hidden)
-            }
-        };
+        let presets = self
+            .model_catalog
+            .list_models_from_snapshot(
+                config,
+                models_manager,
+                codex_models_manager::manager::RefreshStrategy::OnlineIfUncached,
+            )
+            .await
+            .map_err(|err| config_load_error(&err))?;
+        let models = supported_models(presets, include_hidden.unwrap_or(false));
         let total = models.len();
 
         if total == 0 {
@@ -512,31 +356,6 @@ impl CatalogRequestProcessor {
             data: items,
             next_cursor,
         })
-    }
-
-    async fn write_interpreter_config_value(
-        &self,
-        key_path: String,
-        value: serde_json::Value,
-    ) -> Result<(), JSONRPCErrorError> {
-        self.write_interpreter_config_edits(vec![config_replace_edit(key_path, value)])
-            .await
-    }
-
-    async fn write_interpreter_config_edits(
-        &self,
-        edits: Vec<codex_app_server_protocol::ConfigEdit>,
-    ) -> Result<(), JSONRPCErrorError> {
-        self.config_manager
-            .batch_write(ConfigBatchWriteParams {
-                edits,
-                file_path: None,
-                expected_version: None,
-                reload_user_config: true,
-            })
-            .await
-            .map_err(|err| internal_error(format!("failed to update interpreter config: {err}")))?;
-        Ok(())
     }
 
     async fn list_collaboration_modes(
@@ -778,12 +597,27 @@ impl CatalogRequestProcessor {
                         config.config_layer_stack,
                     )
                     .with_plugin_skill_snapshots(plugin_skill_snapshots);
+                    let skills_input = match self
+                        .thread_manager
+                        .environment_manager()
+                        .default_environment_id()
+                    {
+                        Some(environment_id) => skills_input.with_environment_id(environment_id),
+                        None => skills_input,
+                    };
                     let snapshot = skills_request
                         .snapshot_for_cwd(&skills_input, force_reload, fs)
                         .await;
                     let outcome = snapshot.outcome();
                     let errors = errors_to_info(&outcome.errors);
-                    let skills = skills_to_info(&outcome.skills, &outcome.disabled_paths);
+                    let mut skills = skills_to_info(&outcome.skills, &outcome.disabled_paths);
+                    // The bundled directory is shared by projects with different features.
+                    if !config.features.enabled(Feature::ConfigTools) {
+                        skills.retain(|skill| {
+                            skill.scope != codex_app_server_protocol::SkillScope::System
+                                || skill.name != codex_skills::SETTINGS_SKILL_NAME
+                        });
+                    }
                     (
                         index,
                         codex_app_server_protocol::SkillsListEntry {
@@ -820,12 +654,35 @@ impl CatalogRequestProcessor {
         Ok(SkillsExtraRootsSetResponse {})
     }
 
-    /// Handle `hooks/list` by resolving hooks for each requested cwd.
+    /// Resolve a loaded thread's hook inventory, or inspect configuration for each requested cwd.
     async fn hooks_list_response(
         &self,
         params: HooksListParams,
     ) -> Result<HooksListResponse, JSONRPCErrorError> {
-        let HooksListParams { cwds } = params;
+        let HooksListParams { cwds, thread_id } = params;
+        if let Some(thread_id) = thread_id {
+            if !cwds.is_empty() {
+                return Err(invalid_request("specify either threadId or cwds"));
+            }
+            let thread_id = ThreadId::from_string(&thread_id)
+                .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
+            let thread = self
+                .thread_manager
+                .get_thread(thread_id)
+                .await
+                .map_err(|_| invalid_request(format!("thread not found: {thread_id}")))?;
+            let cwd = thread.config_snapshot().await.cwd().to_path_buf();
+            let hooks = thread.list_hooks();
+            return Ok(HooksListResponse {
+                data: vec![codex_app_server_protocol::HooksListEntry {
+                    cwd,
+                    hooks: hooks_to_info(&hooks.hooks),
+                    warnings: hooks.warnings,
+                    errors: Vec::new(),
+                }],
+            });
+        }
+
         let cwds = if cwds.is_empty() {
             vec![self.config.cwd.to_path_buf()]
         } else {
@@ -870,14 +727,17 @@ impl CatalogRequestProcessor {
             } else {
                 codex_core_plugins::PluginHookLoadOutcome::default()
             };
-            let hooks = codex_hooks::list_hooks(codex_hooks::HooksConfig {
+            let hooks_config = codex_hooks::HooksConfig {
                 feature_enabled: hooks_enabled,
                 bypass_hook_trust: config.bypass_hook_trust,
                 config_layer_stack: Some(config.config_layer_stack),
                 plugin_hook_sources: plugin_hooks.hook_sources,
                 plugin_hook_load_warnings: plugin_hooks.hook_load_warnings,
                 ..Default::default()
-            });
+            };
+            let hooks = tokio::task::spawn_blocking(move || codex_hooks::list_hooks(hooks_config))
+                .await
+                .map_err(|err| internal_error(format!("hook discovery task failed: {err}")))?;
             data.push(codex_app_server_protocol::HooksListEntry {
                 cwd,
                 hooks: hooks_to_info(&hooks.hooks),
@@ -924,23 +784,5 @@ impl CatalogRequestProcessor {
                 }
             })
             .map_err(|err| internal_error(format!("failed to update skill settings: {err}")))
-    }
-}
-
-fn scoped_config_key(profile: Option<&str>, key: &str) -> String {
-    match profile {
-        Some(profile) => format!("profiles.{profile}.{key}"),
-        None => key.to_string(),
-    }
-}
-
-fn config_replace_edit(
-    key_path: String,
-    value: serde_json::Value,
-) -> codex_app_server_protocol::ConfigEdit {
-    codex_app_server_protocol::ConfigEdit {
-        key_path,
-        value,
-        merge_strategy: MergeStrategy::Replace,
     }
 }

@@ -1,5 +1,4 @@
 use anyhow::Context;
-use codex_apply_patch::CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR;
 use codex_utils_cargo_bin::find_resource;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
@@ -49,7 +48,6 @@ fn run_apply_patch_scenario(dir: &Path) -> anyhow::Result<()> {
     // final filesystem state, which we compare below.
     Command::new(codex_utils_cargo_bin::cargo_bin("apply_patch")?)
         .arg(patch)
-        .env(CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR, "1")
         .current_dir(tmp.path())
         .output()
         .with_context(|| format!("failed to run scenario {}", dir.display()))?;
@@ -126,7 +124,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&path, &dest_path)?;
+            // Scenario inputs must be writable even when Bazel runfiles are read-only.
+            fs::write(&dest_path, fs::read(&path)?)?;
         }
     }
     Ok(())

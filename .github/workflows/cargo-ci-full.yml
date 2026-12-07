@@ -1,0 +1,81 @@
+name: cargo-ci-full
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-voice-inputs:
+    name: Linux native voice test inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: ./third_party/voice/cargo-ci/produce
+        with:
+          target: x86_64-unknown-linux-gnu
+
+  full-workspace-nextest:
+    name: Full workspace Nextest (manual)
+    needs: linux-voice-inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    defaults:
+      run:
+        working-directory: codex-rs
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_CI_TEST_DEBUG: "0"
+      CODEX_CI_TARGET: x86_64-unknown-linux-gnu
+      CODEX_BUNDLED_STATSIG_CLIENT_KEY: client-launch-fixture
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_CACHE_SIZE: 10G
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Prepare space and native build dependencies
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift /usr/local/julia*
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libcap-dev libasound2-dev bubblewrap
+      - uses: ./.github/actions/setup-ci
+      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696
+      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+        with:
+          workspaces: codex-rs
+          shared-key: codex-rs
+      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
+        with:
+          tool: nextest
+          version: 0.9.103
+      - uses: ./third_party/voice/cargo-ci/setup
+        with:
+          target: x86_64-unknown-linux-gnu
+      - uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Refresh cached V8 build output from the verified archive
+        run: |
+          find "${CARGO_TARGET_DIR:?}" -type d \( -path '*/build/v8-*' -o -path '*/.fingerprint/v8-*' \) -prune -exec rm -rf {} +
+      - name: Build workspace and Linux helper
+        run: cargo build --workspace --target "$CODEX_CI_TARGET" --profile ci-test --locked
+      - name: Run full workspace Nextest
+        env:
+          RUST_BACKTRACE: "1"
+          RUST_LIB_BACKTRACE: "0"
+          RUST_MIN_STACK: "8388608"
+        run: |
+          set -euo pipefail
+          helper="$CARGO_TARGET_DIR/$CODEX_CI_TARGET/ci-test/codex-linux-sandbox"
+          test -x "$helper"
+          test -d "${CODEX_TEST_VOICE_RUNTIME:?}"
+          env "CARGO_BIN_EXE_codex-linux-sandbox=$helper" "CARGO_BIN_EXE_codex_linux_sandbox=$helper" \
+            cargo nextest run --workspace --locked --target "$CODEX_CI_TARGET" \
+              --cargo-profile ci-test --no-fail-fast --no-tests=fail

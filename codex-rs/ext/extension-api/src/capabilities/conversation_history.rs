@@ -1,3 +1,4 @@
+use codex_guardian_context::AudioTranscript;
 use codex_history::CompactionCheckpoint;
 use codex_history::RetainedContext;
 
@@ -15,8 +16,34 @@ pub trait ConversationHistorySnapshot: Send + Sync {
     /// history resets, but stays unchanged for compaction and internal context.
     fn user_message_revision(&self) -> u64;
 
+    /// Changes when host-confirmed assistant evidence can change how Guardian interprets input.
+    /// Hosts without out-of-band assistant evidence may retain the default.
+    fn guardian_review_context_revision(&self) -> u64 {
+        0
+    }
+
     /// Returns the snapshot's response items in conversation order.
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_>;
+
+    /// Returns response items with the host metadata captured by this snapshot.
+    fn items_with_metadata(
+        &self,
+    ) -> Box<
+        dyn Iterator<Item = (&ResponseItem, Option<&codex_history::CodexHarnessMetadata>)>
+            + Send
+            + '_,
+    > {
+        Box::new(self.items().map(|item| (item, None)))
+    }
+
+    /// Returns completed file-audio transcripts captured with this history item.
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        _item: &'a ResponseItem,
+        _metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
+        Box::new(std::iter::empty())
+    }
 
     /// Host-owned retained facts captured atomically with the parent model window.
     /// These facts may be available while review still uses a legacy transcript.
@@ -28,6 +55,12 @@ pub trait ConversationHistorySnapshot: Send + Sync {
     /// Checkpoint compatibility is independent of access to retained user evidence.
     fn uses_parent_context_for_review(&self) -> bool {
         self.retained_context().is_some()
+    }
+
+    /// Whether the host retains a bounded review transcript independently of parent compaction.
+    /// Such snapshots must never seed reviewers with the parent's opaque checkpoint.
+    fn uses_independent_review_history(&self) -> bool {
+        false
     }
 
     /// Latest opaque checkpoint, including unusable items, with its recorded producer.
@@ -42,6 +75,14 @@ pub trait ConversationHistorySnapshot: Send + Sync {
     /// Hosts without separate retention provide their current history.
     fn review_items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
         self.items()
+    }
+
+    /// Original source metadata stays attached to the exact unshortened history item.
+    /// Legacy providers cannot establish completeness from a message ID alone.
+    fn review_items_with_sources(
+        &self,
+    ) -> Box<dyn Iterator<Item = codex_guardian_context::SectionHistoryItem<'_>> + Send + '_> {
+        Box::new(self.review_items().map(|item| (item, None, None)))
     }
 
     /// Changes whenever offsets into the retained review evidence become invalid.

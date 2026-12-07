@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
-use codex_core::path_utils::write_atomically;
+use codex_utils_path::write_atomically;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -19,6 +19,9 @@ pub struct RecoverySnapshot {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct InterruptedTurn {
     pub turn_id: String,
+    /// Caller-assigned ID recorded on the interrupted turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_turn_id: Option<String>,
     pub output_schema: Option<serde_json::Value>,
     pub service_tier: Option<String>,
     pub cyber_access_program: Option<codex_protocol::turn_input::CyberAccessProgram>,

@@ -1,5 +1,8 @@
+#![cfg(test)]
+
 use super::PersistedResumeSettings;
 use super::latest_persisted_resume_settings;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
@@ -8,7 +11,6 @@ use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_protocol::protocol::TurnContextItem;
@@ -22,20 +24,24 @@ fn cwd() -> AbsolutePathBuf {
 }
 
 fn settings_item(
+    thread_id: Option<ThreadId>,
     approval_policy: AskForApproval,
     approvals_reviewer: ApprovalsReviewer,
     active_permission_profile: Option<ActivePermissionProfile>,
 ) -> RolloutItem {
     RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(
         ThreadSettingsAppliedEvent {
-            thread_id: None,
+            thread_id,
             thread_settings: ThreadSettingsSnapshot {
+                spawn_service_tier_override: None,
                 disabled_plugin_ids: Vec::new(),
+                guardian_retention: None,
                 model: "gpt-5".to_string(),
                 model_provider_id: "openai".to_string(),
                 service_tier: None,
                 approval_policy,
                 approvals_reviewer,
+                requested_approvals_reviewer: None,
                 permission_profile: PermissionProfile::read_only(),
                 active_permission_profile,
                 cwd: cwd(),
@@ -65,28 +71,21 @@ fn turn_context_item(
     RolloutItem::TurnContext(TurnContextItem {
         turn_id: Some(turn_id.to_string()),
         root_turn_id: None,
+        direct_only_tool_namespaces: None,
         disabled_plugin_ids: None,
         cwd: cwd(),
-        workspace_roots: Some(vec![cwd()]),
-        current_date: None,
-        timezone: None,
         approval_policy,
         approvals_reviewer,
-        sandbox_policy: SandboxPolicy::new_read_only_policy(),
-        permission_profile: Some(PermissionProfile::read_only()),
+        permission_profile: PermissionProfile::read_only(),
         active_permission_profile,
-        network: None,
-        file_system_sandbox_policy: None,
         model: "gpt-5".to_string(),
         comp_hash: None,
-        personality: None,
         collaboration_mode: None,
         multi_agent_version: None,
-        multi_agent_mode: None,
         realtime_active: None,
         cyber_access_program: None,
         effort: None,
-        summary: codex_protocol::config_types::ReasoningSummary::Auto,
+        summary: Some(codex_protocol::config_types::ReasoningSummary::Auto),
     })
 }
 
@@ -96,14 +95,17 @@ fn latest_settings_snapshot_wins() {
         approval_policy: AskForApproval::OnRequest,
         approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
         active_permission_profile: Some(ActivePermissionProfile::new("dev")),
+        unnamed_permission_profile: None,
     };
     let history = vec![
         settings_item(
+            /*thread_id*/ None,
             AskForApproval::Never,
             ApprovalsReviewer::User,
             /*active_permission_profile*/ None,
         ),
         settings_item(
+            /*thread_id*/ None,
             AskForApproval::OnRequest,
             ApprovalsReviewer::AutoReview,
             Some(ActivePermissionProfile::new("dev")),
@@ -119,9 +121,11 @@ fn latest_turn_context_wins_over_earlier_settings_update() {
         approval_policy: AskForApproval::UnlessTrusted,
         approvals_reviewer: Some(ApprovalsReviewer::User),
         active_permission_profile: Some(ActivePermissionProfile::read_only()),
+        unnamed_permission_profile: None,
     };
     let history = vec![
         settings_item(
+            /*thread_id*/ None,
             AskForApproval::Never,
             ApprovalsReviewer::AutoReview,
             Some(ActivePermissionProfile::new("dev")),
@@ -135,6 +139,69 @@ fn latest_turn_context_wins_over_earlier_settings_update() {
     ];
 
     assert_eq!(latest_persisted_resume_settings(&history), Some(expected));
+}
+
+#[test]
+fn newer_legacy_permissions_only_supersede_their_own_threads_checkpoint() {
+    let thread_id = ThreadId::new();
+    let other_thread_id = ThreadId::new();
+    let workspace = ActivePermissionProfile::new(":workspace");
+    let read_only = ActivePermissionProfile::read_only();
+    let owned = settings_item(
+        Some(thread_id),
+        AskForApproval::Never,
+        ApprovalsReviewer::AutoReview,
+        Some(workspace.clone()),
+    );
+    let legacy = settings_item(
+        /*thread_id*/ None,
+        AskForApproval::OnRequest,
+        ApprovalsReviewer::User,
+        Some(read_only.clone()),
+    );
+    let stale_turn = turn_context_item(
+        "turn",
+        AskForApproval::Never,
+        Some(ApprovalsReviewer::AutoReview),
+        Some(workspace.clone()),
+    );
+    let foreign = settings_item(
+        Some(other_thread_id),
+        AskForApproval::Never,
+        ApprovalsReviewer::AutoReview,
+        Some(workspace.clone()),
+    );
+    let foreign_legacy = settings_item(
+        /*thread_id*/ None,
+        AskForApproval::Never,
+        ApprovalsReviewer::AutoReview,
+        Some(workspace.clone()),
+    );
+    let mut history = vec![owned.clone(), legacy.clone(), stale_turn.clone()];
+    let expected = Some(PersistedResumeSettings {
+        approval_policy: AskForApproval::OnRequest,
+        approvals_reviewer: Some(ApprovalsReviewer::User),
+        active_permission_profile: Some(read_only),
+        unnamed_permission_profile: None,
+    });
+    assert_eq!(
+        PersistedResumeSettings::from_history(&history, thread_id),
+        expected
+    );
+    history.extend([foreign.clone(), foreign_legacy]);
+    assert_eq!(
+        PersistedResumeSettings::from_history(&history, thread_id),
+        expected
+    );
+    assert_eq!(
+        PersistedResumeSettings::from_history(&[owned, foreign, legacy, stale_turn], thread_id),
+        Some(PersistedResumeSettings {
+            approval_policy: AskForApproval::Never,
+            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            active_permission_profile: Some(workspace),
+            unnamed_permission_profile: None,
+        })
+    );
 }
 
 #[test]
@@ -160,6 +227,39 @@ fn older_reviewer_is_used_when_latest_turn_context_omits_it() {
             approval_policy: AskForApproval::OnRequest,
             approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
             active_permission_profile: None,
+            unnamed_permission_profile: Some(PermissionProfile::read_only()),
         })
     );
+}
+
+#[test]
+fn an_unattributed_snapshot_restores_only_portable_read_only_permissions() {
+    let mut item = settings_item(
+        /*thread_id*/ None,
+        AskForApproval::OnRequest,
+        ApprovalsReviewer::User,
+        /*active_permission_profile*/ None,
+    );
+    let thread_id = ThreadId::new();
+    let expected = PersistedResumeSettings {
+        approval_policy: AskForApproval::OnRequest,
+        approvals_reviewer: Some(ApprovalsReviewer::User),
+        active_permission_profile: None,
+        unnamed_permission_profile: Some(PermissionProfile::read_only()),
+    };
+    assert_eq!(
+        PersistedResumeSettings::from_history(std::slice::from_ref(&item), thread_id),
+        Some(expected)
+    );
+    let RolloutItem::EventMsg {
+        event: EventMsg::ThreadSettingsApplied(event),
+        ..
+    } = &mut item
+    else {
+        unreachable!("fixture must be a settings update");
+    };
+    event.thread_settings.permission_profile = PermissionProfile::Disabled;
+    let settings =
+        PersistedResumeSettings::from_history(&[item], thread_id).expect("legacy settings");
+    assert_eq!(settings.unnamed_permission_profile, None);
 }

@@ -2,63 +2,46 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
 use codex_protocol::permissions::FileSystemSpecialPath;
-use codex_protocol::protocol::NetworkAccess;
-use codex_protocol::protocol::SandboxPolicy;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 
-pub fn summarize_sandbox_policy(sandbox_policy: &SandboxPolicy) -> String {
-    match sandbox_policy {
-        SandboxPolicy::DangerFullAccess => "danger-full-access".to_string(),
-        SandboxPolicy::ReadOnly { network_access, .. } => {
-            let mut summary = "read-only".to_string();
-            if *network_access {
-                summary.push_str(" (network access enabled)");
-            }
-            summary
-        }
-        SandboxPolicy::ExternalSandbox { network_access } => {
-            let mut summary = "external-sandbox".to_string();
-            if matches!(network_access, NetworkAccess::Enabled) {
-                summary.push_str(" (network access enabled)");
-            }
-            summary
-        }
-        SandboxPolicy::WorkspaceWrite {
-            writable_roots,
-            network_access,
-            exclude_tmpdir_env_var,
-            exclude_slash_tmp,
-        } => {
-            let mut summary = "workspace-write".to_string();
-
-            let mut writable_entries = Vec::<String>::new();
-            writable_entries.push("workdir".to_string());
-            if !*exclude_slash_tmp {
-                writable_entries.push("/tmp".to_string());
-            }
-            if !*exclude_tmpdir_env_var {
-                writable_entries.push("$TMPDIR".to_string());
-            }
-            writable_entries.extend(
-                writable_roots
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string()),
-            );
-
-            summary.push_str(&format!(" [{}]", writable_entries.join(", ")));
-            if *network_access {
-                summary.push_str(" (network access enabled)");
-            }
-            summary
-        }
-    }
+enum SummaryDetail {
+    CategoryOnly,
+    IncludeWritableRoots,
 }
 
 pub fn summarize_permission_profile(
     permission_profile: &PermissionProfile,
     cwd: &PathUri,
     workspace_roots: &[PathUri],
+) -> String {
+    summarize_with_detail(
+        permission_profile,
+        cwd,
+        workspace_roots,
+        SummaryDetail::IncludeWritableRoots,
+    )
+}
+
+/// Summarizes the permission category and network access without listing writable roots.
+pub fn summarize_permission_profile_category(
+    permission_profile: &PermissionProfile,
+    cwd: &PathUri,
+    workspace_roots: &[PathUri],
+) -> String {
+    summarize_with_detail(
+        permission_profile,
+        cwd,
+        workspace_roots,
+        SummaryDetail::CategoryOnly,
+    )
+}
+
+fn summarize_with_detail(
+    permission_profile: &PermissionProfile,
+    cwd: &PathUri,
+    workspace_roots: &[PathUri],
+    detail: SummaryDetail,
 ) -> String {
     let network_access = permission_profile.network_sandbox_policy().is_enabled();
     let mut summary = match permission_profile {
@@ -115,22 +98,29 @@ pub fn summarize_permission_profile(
                 }
             }
 
-            if workspace_writable {
-                let mut writable_entries = vec!["workdir".to_string()];
-                if slash_tmp_writable {
-                    writable_entries.push("/tmp".to_string());
+            if workspace_writable && (cwd.is_opaque() || policy.can_write_path(cwd, &context)) {
+                match detail {
+                    SummaryDetail::CategoryOnly => "workspace-write".to_string(),
+                    SummaryDetail::IncludeWritableRoots => {
+                        let mut writable_entries = vec!["workdir".to_string()];
+                        if slash_tmp_writable {
+                            writable_entries.push("/tmp".to_string());
+                        }
+                        if tmpdir_writable {
+                            writable_entries.push("$TMPDIR".to_string());
+                        }
+                        writable_entries.extend(
+                            workspace_roots
+                                .iter()
+                                .filter(|root| root.to_string() != cwd.to_string())
+                                .filter(|root| policy.can_write_path(root, &context))
+                                .map(PathUri::inferred_native_path_string),
+                        );
+                        format!("workspace-write [{}]", writable_entries.join(", "))
+                    }
                 }
-                if tmpdir_writable {
-                    writable_entries.push("$TMPDIR".to_string());
-                }
-                writable_entries.extend(
-                    workspace_roots
-                        .iter()
-                        .filter(|root| root.to_string() != cwd.to_string())
-                        .map(PathUri::inferred_native_path_string),
-                );
-                format!("workspace-write [{}]", writable_entries.join(", "))
-            } else if other_writes
+            } else if workspace_writable
+                || other_writes
                 || tmpdir_writable
                 || (cwd.infer_path_convention() == Some(PathConvention::Posix)
                     && slash_tmp_writable)
@@ -160,25 +150,25 @@ mod tests {
 
     #[test]
     fn summarizes_external_sandbox_without_network_access_suffix() {
-        let summary = summarize_sandbox_policy(&SandboxPolicy::ExternalSandbox {
-            network_access: NetworkAccess::Restricted,
-        });
+        let cwd = PathUri::parse("file:///repo").unwrap();
+        let summary = summarize_permission_profile(
+            &PermissionProfile::External {
+                network: NetworkSandboxPolicy::Restricted,
+            },
+            &cwd,
+            std::slice::from_ref(&cwd),
+        );
         assert_eq!(summary, "external-sandbox");
     }
 
     #[test]
-    fn summarizes_external_sandbox_with_enabled_network() {
-        let summary = summarize_sandbox_policy(&SandboxPolicy::ExternalSandbox {
-            network_access: NetworkAccess::Enabled,
-        });
-        assert_eq!(summary, "external-sandbox (network access enabled)");
-    }
-
-    #[test]
     fn summarizes_read_only_with_enabled_network() {
-        let summary = summarize_sandbox_policy(&SandboxPolicy::ReadOnly {
-            network_access: true,
-        });
+        let cwd = PathUri::parse("file:///repo").unwrap();
+        let profile = PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::read_only(),
+            NetworkSandboxPolicy::Enabled,
+        );
+        let summary = summarize_permission_profile(&profile, &cwd, std::slice::from_ref(&cwd));
         assert_eq!(summary, "read-only (network access enabled)");
     }
 
@@ -186,18 +176,25 @@ mod tests {
     fn workspace_write_summary_still_includes_network_access() {
         let root = if cfg!(windows) { "C:\\repo" } else { "/repo" };
         let writable_root = AbsolutePathBuf::try_from(root).unwrap();
-        let summary = summarize_sandbox_policy(&SandboxPolicy::WorkspaceWrite {
-            writable_roots: vec![writable_root.clone()],
-            network_access: true,
-            exclude_tmpdir_env_var: true,
-            exclude_slash_tmp: true,
-        });
+        let cwd = PathUri::from_abs_path(&writable_root.join("workdir"));
+        let workspace_roots = [cwd.clone(), PathUri::from_abs_path(&writable_root)];
+        let profile = PermissionProfile::workspace_write_with(
+            &[],
+            NetworkSandboxPolicy::Enabled,
+            /*exclude_tmpdir_env_var*/ true,
+            /*exclude_slash_tmp*/ true,
+        );
+        let summary = summarize_permission_profile(&profile, &cwd, &workspace_roots);
         assert_eq!(
             summary,
             format!(
                 "workspace-write [workdir, {}] (network access enabled)",
                 writable_root.to_string_lossy()
             )
+        );
+        assert_eq!(
+            summarize_permission_profile_category(&profile, &cwd, &workspace_roots),
+            "workspace-write (network access enabled)"
         );
     }
 
@@ -278,6 +275,10 @@ mod tests {
                 summarize_permission_profile(&profile, &cwd, &roots),
                 expected
             );
+            assert_eq!(
+                summarize_permission_profile_category(&profile, &cwd, &roots),
+                "workspace-write"
+            );
 
             let profile = PermissionProfile::from_runtime_permissions(
                 &FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry::new(
@@ -288,6 +289,10 @@ mod tests {
             );
             assert_eq!(
                 summarize_permission_profile(&profile, &cwd, &roots),
+                "custom permissions"
+            );
+            assert_eq!(
+                summarize_permission_profile_category(&profile, &cwd, &roots),
                 "custom permissions"
             );
         }

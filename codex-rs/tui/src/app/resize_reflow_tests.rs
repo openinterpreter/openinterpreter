@@ -27,7 +27,11 @@ async fn resize_reflow_preserves_configured_scrollback_beyond_the_visible_viewpo
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(32);
     app.transcript_cells = plain_history_cells(/*count*/ 64);
     let screen_size = Size::new(/*width*/ 80, /*height*/ 24);
-    let chat_height = app.with_chat_widget_frame(screen_size.width, |height, _| height);
+    let chat_height = app.with_chat_widget_frame(
+        screen_size.width,
+        app.inline_backdrop_width(screen_size.width),
+        |height, _| height,
+    );
     let visible_history_rows = screen_size
         .height
         .saturating_sub(chat_height)
@@ -164,8 +168,8 @@ async fn capped_resize_reflow_prepends_transcript_notice_without_changing_transc
             .map(rendered_line_text)
             .collect::<Vec<_>>()
             .join("\n"),
-        @r"
-    Earlier messages are available — press ctrl+t to view the full transcript
+        @"
+    Earlier messages are available — press ⌃t to view the full transcript
     cell 8
 
     cell 9
@@ -195,8 +199,8 @@ async fn capped_resize_reflow_counts_wrapped_notice_rows() {
             .join("\n"),
         @"
     Earlier messages are
-    available — press ctrl+t to
-    view the full transcript
+    available — press ⌃t to view
+    the full transcript
     cell 9
 
     cell 10
@@ -243,8 +247,8 @@ async fn paginated_resize_reflow_prepends_transcript_notice_for_unloaded_history
             .map(rendered_line_text)
             .collect::<Vec<_>>()
             .join("\n"),
-        @r"
-    Earlier messages are available — press ctrl+t to view the full transcript
+        @"
+    Earlier messages are available — press ⌃t to view the full transcript
     cell 0
 
     cell 1

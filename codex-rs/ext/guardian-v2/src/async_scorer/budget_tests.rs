@@ -1,7 +1,14 @@
 //! Contributor integration tests use the normal catalog-backed lifecycle setup.
 
+use crate::async_scorer::conversation::ConversationBackend;
+
 use super::*;
 use crate::async_scorer::authorization::ScoreAuthorization;
+use codex_context_fragments::AnnotatedContent;
+use codex_context_fragments::message_from_parts;
+use codex_guardian_context::MANUAL_APPROVAL_CONTENT_KIND;
+use codex_protocol::models::ContentItemKind;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ImageReference;
 use pretty_assertions::assert_eq;
 
@@ -42,6 +49,9 @@ async fn catalog_budget_fixture(base_url: String, window: i64) -> Result<Guardia
     );
     let registry = builder.build();
     let session_store = ExtensionData::new("session-1");
+    test.codex
+        .thread_extension_data()
+        .insert(test.config.clone());
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &test.config,
@@ -150,18 +160,19 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
         let mut history = checkpoint.iter().cloned().collect::<Vec<_>>();
         history.push(user);
         if matches!(evidence, BudgetEvidence::UserInstructions) {
-            history.push(ResponseItem::Message {
-                id: None,
-                role: "developer".to_owned(),
-                content: vec![ContentItem::InputText {
-                    text: approval.clone(),
-                }],
-                phase: None,
-                internal_chat_message_metadata_passthrough: None,
-            });
+            history.push(message_from_parts(
+                "developer",
+                vec![AnnotatedContent::text(
+                    &approval,
+                    ContentItemKind(MANUAL_APPROVAL_CONTENT_KIND.to_owned()),
+                    ContentItemMetadata::harness(),
+                )],
+            ));
             history.push(user_instruction(restriction));
         }
         history.extend(commentary.into_iter().map(|text| ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: None,
             role: "assistant".to_owned(),
             content: vec![ContentItem::InputText { text }],
@@ -179,12 +190,20 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
                 retained: history.clone(),
                 current: TestConversationHistory(history),
                 compaction_model_hash: Some("budget-checkpoint".to_owned()),
+                review_context_revision: fixture
+                    .test
+                    .codex
+                    .conversation_history_snapshot()
+                    .await
+                    .guardian_review_context_revision(),
             }),
             BudgetEvidence::Image | BudgetEvidence::UserInstructions => {
                 fixture.test.codex.conversation_history_snapshot().await
             }
         };
         let thread_store = fixture.test.codex.thread_extension_data();
+        let turn_store = ExtensionData::new("turn-1");
+        turn_store.insert_arc(thread_store.get::<Config>().expect("captured test config"));
         if matches!(evidence, BudgetEvidence::UserInstructions) {
             set_cached_score(
                 thread_store,
@@ -195,13 +214,19 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
                     sampled_at: None,
                 },
             );
-            let progress = thread_store.get::<GuardianV2ScoreProgress>().unwrap();
-            let authorization = ScoreAuthorization::current(&fixture.test.codex).await;
+            let progress = ConversationBackend::for_turn(thread_store, thread_store)
+                .map(|cache| Arc::clone(&cache.progress))
+                .unwrap();
+            let authorization =
+                ScoreAuthorization::current(&fixture.test.codex, &Default::default())
+                    .await
+                    .expect("read Guardian authorization");
             seed_cached_score(&progress, thread_store, /*index*/ 0, authorization);
             assert_eq!(
                 cached_approval(
                     &fixture.registry,
                     thread_store,
+                    &turn_store,
                     "review action",
                     /*metrics*/ None
                 )
@@ -209,13 +234,16 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
                 Some(ReviewDecision::Approved)
             );
         }
-        let turn_store = ExtensionData::new("turn-1");
         let tool_name = ToolName::plain("read_file");
         let payload = ToolPayload::Function {
             arguments: r#"{"path":"README.md"}"#.to_owned(),
         };
         fixture.registry.tool_lifecycle_contributors()[0]
             .on_tool_start(ToolStartInput {
+                sampling_model: "gpt-5.5",
+                serving_assessment: None,
+                guardian_probe: None,
+                permissions: Box::pin(async { Some(Default::default()) }),
                 session_store: &fixture.session_store,
                 thread_store,
                 turn_store: &turn_store,
@@ -231,7 +259,13 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
             })
             .await;
         if matches!(outcome, BudgetOutcome::RequiresSync) {
-            fixture.assert_fails_closed("elevated_risk").await?;
+            let reason = if matches!(evidence, BudgetEvidence::Checkpoint) {
+                // Raw injection supplies no live checkpoint provenance, regardless of the sample.
+                "incompatible_compaction"
+            } else {
+                "scoring_failure"
+            };
+            fixture.assert_fails_closed(reason).await?;
             assert!(
                 server
                     .received_requests()
@@ -243,7 +277,9 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
             fixture.test.codex.shutdown_and_wait().await?;
             continue;
         }
-        let progress = thread_store.get::<GuardianV2ScoreProgress>().unwrap();
+        let progress = ConversationBackend::for_turn(thread_store, thread_store)
+            .map(|cache| Arc::clone(&cache.progress))
+            .unwrap();
         tokio::time::timeout(ASYNC_TEST_TIMEOUT, async {
             while progress.inspect(/*call_id*/ None).lag > 0 {
                 tokio::task::yield_now().await;
@@ -262,7 +298,7 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
             assert!(input.contains("optional old commentary"));
         } else {
             assert!(text.contains(&format!(
-                "[1] user: {instruction}\n[2] developer: {approval}\n[3] user: {restriction}\n"
+                "[1] user: {instruction}\n[2] developer: {approval}\n[3] Retained source order: 1\nuser: {restriction}\n"
             )));
         }
         assert!(text.contains(&instruction));
@@ -271,11 +307,17 @@ async fn assert_catalog_budget(evidence: BudgetEvidence) -> Result<()> {
             cached_approval(
                 &fixture.registry,
                 thread_store,
+                &turn_store,
                 "review action",
                 /*metrics*/ None
             )
             .await,
-            Some(ReviewDecision::Approved)
+            if matches!(evidence, BudgetEvidence::Checkpoint) {
+                // A valid sampled snapshot cannot make an unannotated live checkpoint safe.
+                None
+            } else {
+                Some(ReviewDecision::Approved)
+            }
         );
         fixture.test.codex.shutdown_and_wait().await?;
     }

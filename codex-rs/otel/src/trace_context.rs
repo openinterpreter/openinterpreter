@@ -9,6 +9,7 @@ use std::sync::RwLock;
 use codex_protocol::protocol::W3cTraceContext;
 use opentelemetry::Context;
 use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::SpanContext;
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry::trace::TraceState;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -26,18 +27,73 @@ static TRACEPARENT_CONTEXT: OnceLock<Option<Context>> = OnceLock::new();
 static TRACESTATE_ENTRIES: OnceLock<RwLock<BTreeMap<String, BTreeMap<String, String>>>> =
     OnceLock::new();
 
+/// A native OpenTelemetry link target that can outlive the source span.
+#[derive(Clone)]
+pub struct SpanLink(SpanContext);
+
+impl SpanLink {
+    /// Trust only the callback's span ID, and only within the captured trace.
+    pub fn verified_callback_parent(&self, traceparent: &str) -> Option<Context> {
+        // OpenTelemetry parses IDs as numbers and silently zero-pads short IDs.
+        // Check the wire format before letting it interpret the parent.
+        let mut fields = traceparent.split('-');
+        for width in [2, 32, 16, 2] {
+            let field = fields.next()?;
+            if field.len() != width
+                || !field
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return None;
+            }
+        }
+        if traceparent.starts_with("00-") && fields.next().is_some() {
+            return None;
+        }
+        let callback = context_from_trace_headers(Some(traceparent), /*tracestate*/ None)?;
+        let span = callback.span();
+        let parent = span.span_context();
+        (self.0.trace_id() == parent.trace_id()).then(|| {
+            Context::new().with_remote_span_context(SpanContext::new(
+                self.0.trace_id(),
+                parent.span_id(),
+                self.0.trace_flags(),
+                /*is_remote*/ true,
+                self.0.trace_state().clone(),
+            ))
+        })
+    }
+
+    /// Captures the span's own context if OpenTelemetry assigned it valid IDs.
+    pub fn capture(span: &Span) -> Option<Self> {
+        let context = span.context();
+        let span = context.span();
+        let span_context = span.span_context();
+        span_context.is_valid().then(|| Self(span_context.clone()))
+    }
+
+    /// Adds the link to the destination span without changing its parent.
+    pub fn add_to(self, span: &Span) {
+        span.add_link(self.0);
+    }
+}
+
 pub fn current_span_w3c_trace_context() -> Option<W3cTraceContext> {
     span_w3c_trace_context(&Span::current())
 }
 
 pub fn span_w3c_trace_context(span: &Span) -> Option<W3cTraceContext> {
-    let context = span.context();
+    w3c_trace_context_from_context(&span.context())
+}
+
+/// Serializes a valid OpenTelemetry context into a W3C trace carrier.
+pub fn w3c_trace_context_from_context(context: &Context) -> Option<W3cTraceContext> {
     if !context.span().span_context().is_valid() {
         return None;
     }
 
     let mut headers = HashMap::new();
-    TraceContextPropagator::new().inject_context(&context, &mut headers);
+    TraceContextPropagator::new().inject_context(context, &mut headers);
     let tracestate = headers.remove("tracestate");
     let configured_tracestate_guard = tracestate_entries()
         .read()
@@ -331,6 +387,10 @@ fn merge_tracestate_member_fields(
     );
     fields.join(";")
 }
+
+#[cfg(test)]
+#[path = "callback_parent_tests.rs"]
+mod callback_parent_tests;
 
 #[cfg(test)]
 mod tests {

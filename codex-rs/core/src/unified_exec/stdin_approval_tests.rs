@@ -4,6 +4,7 @@ use super::*;
 use crate::session::tests::make_session_and_context;
 use codex_network_proxy::NetworkMode;
 use codex_network_proxy::NetworkProxyConfig;
+use codex_network_proxy::environment_policy_from_config;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfileSnapshot;
 use codex_protocol::permissions::FileSystemAccessMode;
@@ -19,6 +20,9 @@ use std::sync::Arc;
 fn terminal_permissions(profile: &PermissionProfile) -> TerminalPermissions {
     TerminalPermissions {
         policy: TerminalPolicy {
+            has_denied_reads: profile
+                .file_system_sandbox_policy()
+                .has_denied_read_restrictions(),
             sandbox: FileSystemSandboxContext::from_permission_profile(
                 effective_permission_profile(profile, /*additional_permissions*/ None),
                 PathUri::from_host_native_path(std::env::temp_dir()).expect("local temporary cwd"),
@@ -29,6 +33,7 @@ fn terminal_permissions(profile: &PermissionProfile) -> TerminalPermissions {
         },
         sandbox_source: TerminalSandboxSource::Native,
         launch_permissions: SandboxPermissions::UseDefault,
+        filesystem_escalated: false,
         additional_permissions: None,
         internal_permissions: None,
     }
@@ -100,7 +105,7 @@ async fn captured_network_changes_require_review() -> anyhow::Result<()> {
     let (_session, mut turn) = make_session_and_context().await;
     let mut environment = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("environment")
         .clone();
     environment.config_mut().permission_profile =
@@ -144,7 +149,7 @@ async fn captured_network_changes_require_review() -> anyhow::Result<()> {
     );
     insta::assert_snapshot!("network_mode", permissions.approval_reason(expected)?);
 
-    environment.config_mut().network_policy = Some(EnvironmentNetworkPolicy::from_config(
+    environment.config_mut().network_policy = Some(environment_policy_from_config(
         &proxy, /*managed_allowed_domains_only*/ false,
     ));
     let current = TerminalPolicy::capture(
@@ -161,11 +166,11 @@ async fn captured_network_changes_require_review() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn internal_grants_require_review_without_exposing_paths() -> anyhow::Result<()> {
+async fn internal_grants_do_not_require_review_or_hide_agent_grants() -> anyhow::Result<()> {
     let (_session, turn) = make_session_and_context().await;
     let mut environment = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("environment")
         .clone();
     environment.config_mut().permission_profile =
@@ -176,27 +181,44 @@ async fn internal_grants_require_review_without_exposing_paths() -> anyhow::Resu
             "write": [turn.config.cwd.join("private-metrics")]
         }
     }))?;
-    let permissions = TerminalPermissions::for_launch(
-        &environment,
-        &turn,
-        TerminalSandboxSource::Native,
-        SandboxPermissions::UseDefault,
-        /*additional_permissions*/ None,
-        Some(&grants),
-    );
-    let current = TerminalPolicy::capture(
-        &environment,
-        &turn,
-        TerminalSandboxSource::Native,
-        Some(grants),
-    );
-    let expected = SandboxPermissions::WithAdditionalPermissions;
-    assert_eq!(
-        permissions.review_requirement(&current, environment.permission_profile()),
-        Ok(expected)
-    );
-    assert_eq!(permissions.additional_permissions, None);
-    insta::assert_snapshot!("internal_grant", permissions.approval_reason(expected)?);
+    for (additional_permissions, expected) in [
+        (None, SandboxPermissions::UseDefault),
+        (
+            Some(serde_json::from_value(json!({
+                "file_system": {"write": [turn.config.cwd.join("agent-output")]}
+            }))?),
+            SandboxPermissions::WithAdditionalPermissions,
+        ),
+        (
+            Some(serde_json::from_value(
+                json!({"network": {"enabled": true}}),
+            )?),
+            SandboxPermissions::WithAdditionalPermissions,
+        ),
+    ] {
+        let permissions = TerminalPermissions::for_launch(
+            &environment,
+            &turn,
+            TerminalSandboxSource::Native,
+            SandboxPermissions::UseDefault,
+            additional_permissions.as_ref(),
+            Some(&grants),
+        );
+        assert_eq!(
+            permissions.review_requirement(&permissions.policy, environment.permission_profile()),
+            Ok(expected)
+        );
+        if additional_permissions.is_none() {
+            // Strict review can still request this description for ordinary stdin.
+            insta::assert_snapshot!("internal_grant", permissions.approval_reason(expected)?);
+        }
+        let mut bypassed = permissions;
+        bypassed.launch_permissions = SandboxPermissions::RequireEscalated;
+        assert_eq!(
+            bypassed.review_requirement(&bypassed.policy, environment.permission_profile()),
+            Ok(SandboxPermissions::RequireEscalated)
+        );
+    }
     Ok(())
 }
 
@@ -205,7 +227,7 @@ async fn readable_snapshot_does_not_require_stdin_approval() -> anyhow::Result<(
     let (_session, turn) = make_session_and_context().await;
     let mut environment = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("environment")
         .clone();
     environment.config_mut().permission_profile =
@@ -244,7 +266,7 @@ async fn enabling_windows_sandbox_respects_the_launch_backend(
     let (_session, turn) = make_session_and_context().await;
     let mut environment = turn
         .initial_environments
-        .primary()
+        .resolve_env(/*target*/ None)
         .expect("environment")
         .clone();
     environment.selection.cwd = PathUri::parse("file:///C:/workspace")?;

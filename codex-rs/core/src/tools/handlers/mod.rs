@@ -1,19 +1,13 @@
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_spec;
+mod config;
 mod current_time;
 mod dynamic;
+mod environment_info;
 pub(crate) mod extension_tools;
 mod get_context_remaining;
 pub(crate) mod get_context_remaining_spec;
-mod harness_aliases;
-mod harness_fs;
-mod kimi_code_aliases;
-mod kimi_code_cron;
-mod kimi_code_extra;
-mod kimi_code_format;
-mod kimi_code_media;
-mod kimi_code_skill;
-mod kimi_code_video;
+pub(crate) mod list_agent_models;
 mod list_available_plugins_to_install;
 pub(crate) mod list_available_plugins_to_install_spec;
 mod mcp;
@@ -45,6 +39,9 @@ mod view_image;
 pub(crate) mod view_image_spec;
 mod wait_for_environment;
 
+use crate::tools::context::ToolEnvironments;
+use crate::tools::context::ToolInvocation;
+use crate::tools::context::ToolPayload;
 use codex_file_system::FileSystemSandboxContext;
 use codex_sandboxing::policy_transforms::materialize_additional_permissions_with_context;
 use codex_sandboxing::policy_transforms::merge_permission_profiles;
@@ -59,31 +56,27 @@ use serde_json::Value;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::function_tool::FunctionCallError;
 use crate::sandboxing::SandboxPermissions;
-use crate::session::session::Session;
+use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnEnvironment;
 pub(crate) use crate::tools::code_mode::CodeModeExecuteHandler;
 pub(crate) use crate::tools::code_mode::CodeModeWaitHandler;
 pub use apply_patch::ApplyPatchHandler;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::protocol::AskForApproval;
+pub(crate) use config::ConfigTool;
 pub use current_time::CurrentTimeHandler;
 pub use dynamic::DynamicToolHandler;
+pub(crate) use environment_info::EnvironmentInfoHandler;
 pub use get_context_remaining::GetContextRemainingHandler;
-pub(crate) use harness_aliases::HARNESS_NO_TRUNCATE_PREFIX;
-pub use harness_aliases::HarnessAliasHandler;
-pub(crate) use harness_aliases::deepseek_tui_checklist_markdown;
-pub(crate) use harness_aliases::take_claude_code_bare_completed_task_notification;
-pub(crate) use harness_aliases::zcode_todo_reminder_text;
-pub use kimi_code_aliases::KimiCodeAliasHandler;
-pub use kimi_code_cron::KimiCodeCronHandler;
-pub use kimi_code_extra::KimiCodeExtraHandler;
 pub use list_available_plugins_to_install::ListAvailablePluginsToInstallHandler;
 pub use mcp::McpHandler;
+pub(crate) use mcp::McpHandlerDefinition;
 pub use mcp_resource::ListMcpResourceTemplatesHandler;
 pub use mcp_resource::ListMcpResourcesHandler;
 pub use mcp_resource::ReadMcpResourceHandler;
 pub use new_context_window::NewContextWindowHandler;
 pub use plan::PlanHandler;
+pub(crate) use request_permissions::PreparedPermissionRequest;
 pub use request_permissions::RequestPermissionsHandler;
 pub use request_plugin_install::RequestPluginInstallHandler;
 pub use request_user_input::RequestUserInputHandler;
@@ -98,6 +91,19 @@ pub use unified_exec::WriteStdinHandler;
 pub use view_image::ViewImageHandler;
 pub(crate) use wait_for_environment::WaitForEnvironmentHandler;
 pub use wait_for_environment::WaitForEnvironmentToolConfig;
+
+/// The canonical namespaces for request tools that previously used plain function names.
+pub(crate) fn request_tool_namespace(name: &str) -> Option<&'static str> {
+    match name {
+        request_user_input_spec::REQUEST_USER_INPUT_TOOL_NAME
+        | request_user_input_spec::REQUEST_USER_INPUT_ASYNC_TOOL_NAME
+        | request_user_input_spec::SEND_MESSAGE_TO_USER_ASYNC_TOOL_NAME => {
+            Some(request_user_input_spec::MESSAGE_USER_NAMESPACE)
+        }
+        shell_spec::REQUEST_PERMISSIONS_TOOL_NAME => Some(shell_spec::PERMISSIONS_NAMESPACE),
+        _ => None,
+    }
+}
 
 pub(crate) fn parse_arguments<T>(arguments: &str) -> Result<T, FunctionCallError>
 where
@@ -173,24 +179,51 @@ where
     parse_arguments(arguments)
 }
 
-fn resolve_tool_environment<'a>(
-    environments: &'a TurnEnvironmentSnapshot,
-    environment_id: Option<&str>,
-) -> Result<Option<&'a TurnEnvironment>, FunctionCallError> {
-    environment_id.map_or_else(
-        || Ok(environments.primary()),
-        |environment_id| {
-            environments
-                .turn_environments()
-                .find(|environment| environment.selection.environment_id == environment_id)
-                .map(Some)
-                .ok_or_else(|| {
-                    FunctionCallError::RespondToModel(format!(
-                        "unknown turn environment id `{environment_id}`"
-                    ))
-                })
-        },
-    )
+pub(super) const LEGACY_ENVIRONMENT_ID_DESCRIPTION: &str =
+    "Environment id from <environment_context>. Omit to use the primary environment.";
+pub(super) const ENVIRONMENT_ID_DESCRIPTION: &str =
+    "ID from <environment_context>. Required when more than one environment is attached.";
+
+#[derive(Deserialize)]
+struct ToolEnvironmentArgs {
+    environment_id: Option<String>,
+}
+
+fn function_tool_environment<T: serde::de::DeserializeOwned>(
+    invocation: &ToolInvocation,
+    environment_id: impl FnOnce(T) -> Option<String>,
+) -> Result<ToolEnvironments, FunctionCallError> {
+    let ToolPayload::Function { arguments } = &invocation.payload else {
+        return Err(FunctionCallError::Fatal(
+            "expected function arguments for environment selection".to_string(),
+        ));
+    };
+    let environment_id = environment_id(parse_arguments(arguments)?);
+    let env = invocation
+        .step_context
+        .environments
+        .resolve_env(environment_id.as_deref())?;
+    Ok(ToolEnvironments::single_executor(env))
+}
+
+pub(crate) fn selected_executor<'a>(
+    environments: &'a ToolEnvironments,
+    snapshot: &'a TurnEnvironmentSnapshot,
+) -> Result<&'a TurnEnvironment, FunctionCallError> {
+    match environments {
+        ToolEnvironments::Arguments(args) if let [(_, env)] = args.as_slice() => Ok(env),
+        // Direct handler callers may supply only the step context.
+        ToolEnvironments::All => Ok(snapshot.resolve_env(/*target*/ None)?),
+        _ => Err(FunctionCallError::Fatal(
+            "expected one executor for this call".to_string(),
+        )),
+    }
+}
+
+impl From<crate::environment_selection::ResolveEnvError> for FunctionCallError {
+    fn from(error: crate::environment_selection::ResolveEnvError) -> Self {
+        Self::RespondToModel(error.to_string())
+    }
 }
 
 /// Validates feature/policy constraints for `with_additional_permissions` and
@@ -251,7 +284,8 @@ pub(crate) fn normalize_and_validate_additional_permissions(
     }
 }
 
-pub(super) struct EffectiveAdditionalPermissions {
+#[derive(Debug)]
+pub(crate) struct EffectiveAdditionalPermissions {
     pub sandbox_permissions: SandboxPermissions,
     pub additional_permissions: Option<AdditionalPermissionProfile>,
     pub permissions_preapproved: bool,
@@ -283,8 +317,8 @@ pub(super) fn implicit_granted_permissions(
     }
 }
 
-pub(super) async fn apply_granted_turn_permissions(
-    session: &Session,
+pub(super) fn apply_granted_turn_permissions(
+    step_context: &StepContext,
     environment: &TurnEnvironment,
     cwd: &PathUri,
     sandbox_permissions: SandboxPermissions,
@@ -299,12 +333,7 @@ pub(super) async fn apply_granted_turn_permissions(
     }
 
     let environment_id = &environment.selection.environment_id;
-    let granted_session_permissions = session.granted_session_permissions(environment_id).await;
-    let granted_turn_permissions = session.granted_turn_permissions(environment_id).await;
-    let granted_permissions = merge_permission_profiles(
-        granted_session_permissions.as_ref(),
-        granted_turn_permissions.as_ref(),
-    );
+    let granted_permissions = step_context.turn.granted_permissions(environment_id);
     let effective_permissions = merge_permission_profiles(
         additional_permissions.as_ref(),
         granted_permissions.as_ref(),

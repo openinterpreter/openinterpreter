@@ -1,0 +1,182 @@
+---
+source: core/tests/suite/scenarios_web_search.rs
+expression: "serde_json::to_string_pretty(&parameters)?"
+---
+{
+  "properties": {
+    "click": {
+      "description": "Open links from previously opened pages.",
+      "items": {
+        "properties": {
+          "id": {
+            "description": "Numbered link id to open.",
+            "type": "integer"
+          },
+          "ref_id": {
+            "description": "Reference id containing the numbered link.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "ref_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "find": {
+      "description": "Find text patterns in pages.",
+      "items": {
+        "properties": {
+          "pattern": {
+            "description": "Text pattern to find.",
+            "type": "string"
+          },
+          "ref_id": {
+            "description": "Reference id or URL to search within.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern",
+          "ref_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "image_query": {
+      "description": "Query the image search engine for a given list of queries.",
+      "items": {
+        "properties": {
+          "domains": {
+            "description": "Whether to filter by a specific list of domains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "q": {
+            "description": "Search query.",
+            "type": "string"
+          },
+          "recency": {
+            "description": "Whether to filter by recency, as a number of recent days.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "q"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "literature_search_query": {
+      "description": "Search for scientific papers. Open relevant papers and cite the primary sources you use.",
+      "items": {
+        "properties": {
+          "domains": {
+            "description": "Whether to filter by a specific list of domains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "q": {
+            "description": "Search query.",
+            "type": "string"
+          },
+          "recency": {
+            "description": "Whether to filter by recency, as a number of recent days.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "q"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "open": {
+      "description": "Open pages by reference id or URL.",
+      "items": {
+        "properties": {
+          "lineno": {
+            "description": "Line number to position the page at.",
+            "type": "integer"
+          },
+          "ref_id": {
+            "description": "Reference id or URL to open.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "response_length": {
+      "description": "Set the length of the response to be returned.",
+      "enum": [
+        "short",
+        "medium",
+        "long"
+      ],
+      "type": "string"
+    },
+    "screenshot": {
+      "description": "Take screenshots of PDF pages.",
+      "items": {
+        "properties": {
+          "pageno": {
+            "description": "Zero-indexed PDF page number.",
+            "type": "integer"
+          },
+          "ref_id": {
+            "description": "Reference id or URL to screenshot.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pageno",
+          "ref_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "search_query": {
+      "description": "Query the internet search engine for a given list of queries.",
+      "items": {
+        "properties": {
+          "domains": {
+            "description": "Whether to filter by a specific list of domains.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "q": {
+            "description": "Search query.",
+            "type": "string"
+          },
+          "recency": {
+            "description": "Whether to filter by recency, as a number of recent days.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "q"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "type": "object"
+}

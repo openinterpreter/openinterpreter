@@ -2,13 +2,22 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
 
 use codex_protocol::shell_environment::scrub_non_inheritable_env_vars;
 
 use crate::GitToolingError;
 
 const DISABLED_HOOKS_PATH: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+/// Decode one Git C-quoted path for a text-only command argument.
+/// Reject invalid UTF-8 instead of substituting a different filename.
+pub fn decode_git_path(line: &str) -> Option<String> {
+    let (bytes, consumed) = gix::quote::ansi_c::undo(line.into()).ok()?;
+    if consumed != line.len() {
+        return None;
+    }
+    std::str::from_utf8(bytes.as_ref()).ok().map(str::to_owned)
+}
 
 /// Encodes Git overrides without treating equals signs in keys as separators.
 pub fn git_config_override_env(
@@ -130,7 +139,7 @@ where
         args_vec.push(OsString::from(arg.as_ref()));
     }
     let command_string = build_command_string(&args_vec);
-    let mut command = Command::new("git");
+    let mut command = codex_utils_process::background_command("git");
     command.current_dir(dir);
     if let Some(envs) = env {
         for (key, value) in envs {

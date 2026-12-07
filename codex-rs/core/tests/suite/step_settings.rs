@@ -16,6 +16,9 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::PromptFragment;
 use codex_extension_api::ToolContributor;
+use codex_extension_api::ToolLifecycleContributor;
+use codex_extension_api::ToolLifecycleFuture;
+use codex_extension_api::ToolStartInput;
 use codex_extension_api::TurnContextContributionInput;
 use codex_features::Feature;
 use codex_history::RolloutItem;
@@ -35,10 +38,12 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::ApprovalMessages;
+use codex_protocol::openai_models::CodeModeToolMessages;
 use codex_protocol::openai_models::CollaborationModeMessages;
 use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::openai_models::ConfirmationPolicies;
 use codex_protocol::openai_models::InputModality;
+use codex_protocol::openai_models::McpResourceToolMessages;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelTokenBudgetConfig;
 use codex_protocol::openai_models::ModelsResponse;
@@ -82,6 +87,7 @@ use core_test_support::apps_test_server::recorded_apps_tool_calls;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_apply_patch_custom_tool_call;
 use core_test_support::responses::ev_completed;
+use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_custom_tool_call;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_function_call_with_namespace;
@@ -255,7 +261,7 @@ async fn submit_turn_settings(
     Ok(tokio::time::timeout(std::time::Duration::from_secs(/*secs*/ 10), outcome).await??)
 }
 
-async fn apply_turn_settings(
+pub(super) async fn apply_turn_settings(
     thread: &CodexThread,
     turn_id: &str,
     update: TurnSettingsUpdate,
@@ -326,6 +332,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
     let started = test
         .thread_manager
         .start_thread(StartThreadOptions {
+            history_mode: Some(ThreadHistoryMode::Legacy),
             dynamic_tools: vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
                 name: "diagnostics".to_string(),
                 description: "Returns diagnostic text and a screenshot.".to_string(),
@@ -488,6 +495,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
                     model: Some(model.to_string()),
                     ..Default::default()
                 },
+                reply: None,
             })
             .await?;
         test.submit_text_turn("review previous diagnostics").await?;
@@ -572,7 +580,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
         replay_config.model = Some(model.to_string());
         let resumed = test
             .thread_manager
-            .resume_thread_from_rollout(
+            .resume_legacy_thread_from_rollout(
                 replay_config.clone(),
                 rollout_path.clone(),
                 codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("dummy")),
@@ -583,7 +591,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
             .thread;
         let forked = test
             .thread_manager
-            .fork_thread(
+            .fork_legacy_thread(
                 ForkSnapshot::Interrupted,
                 StartThreadOptions::new(replay_config),
                 rollout_path.clone(),
@@ -598,6 +606,7 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
                         model: Some(model.to_string()),
                         ..Default::default()
                     },
+                    reply: None,
                 })
                 .await?;
             thread
@@ -705,7 +714,7 @@ async fn custom_tool_output_replay_preserves_originating_budget() -> Result<()> 
     replay_config.model = Some(MODEL_A.to_string());
     let resumed = test
         .thread_manager
-        .resume_thread_from_rollout(
+        .resume_legacy_thread_from_rollout(
             replay_config.clone(),
             rollout_path.clone(),
             codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("dummy")),
@@ -716,7 +725,7 @@ async fn custom_tool_output_replay_preserves_originating_budget() -> Result<()> 
         .thread;
     let forked = test
         .thread_manager
-        .fork_thread(
+        .fork_legacy_thread(
             ForkSnapshot::Interrupted,
             StartThreadOptions::new(replay_config),
             rollout_path,
@@ -746,19 +755,32 @@ enum SettingsTarget {
     Turn,
 }
 
-#[test_case(SettingsTarget::Thread; "thread updates stay next-turn-only with the feature enabled")]
-#[test_case(SettingsTarget::Turn; "turn updates leave future settings unchanged")]
+#[test_case(SettingsTarget::Thread, false; "thread updates stay next-turn-only with the feature enabled")]
+#[test_case(SettingsTarget::Turn, false; "turn updates leave future settings unchanged")]
+#[test_case(SettingsTarget::Turn, true; "incomplete response uses the switched model")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settings_updates_preserve_turn_identity_and_target(target: SettingsTarget) -> Result<()> {
+async fn settings_updates_preserve_turn_identity_and_target(
+    target: SettingsTarget,
+    incomplete: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
+    let mut second_response = ev_completed_with_tokens("resp-2", /*total_tokens*/ 40);
+    if incomplete {
+        second_response["type"] = json!("response.incomplete");
+        second_response["response"]["incomplete_details"] = json!({"reason": "max_output_tokens"});
+    }
     let server = start_mock_server().await;
     let response_mock = mount_response_sequence(
         &server,
         vec![
-            sse_response(paused_response("resp-1", "pause-turn"))
-                .insert_header(TURN_STATE_HEADER, "original-turn-state"),
-            sse_response(sse_completed("resp-2")),
+            sse_response(sse(vec![
+                ev_response_created("resp-1"),
+                pause_call("pause-turn"),
+                ev_completed_with_tokens("resp-1", /*total_tokens*/ 100),
+            ]))
+            .insert_header(TURN_STATE_HEADER, "original-turn-state"),
+            sse_response(sse(vec![ev_response_created("resp-2"), second_response])),
             sse_response(sse_completed("resp-3")),
         ],
     )
@@ -778,6 +800,7 @@ async fn settings_updates_preserve_turn_identity_and_target(target: SettingsTarg
                         service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
                         ..Default::default()
                     },
+                    reply: None,
                 })
                 .await?;
         }
@@ -802,6 +825,7 @@ async fn settings_updates_preserve_turn_identity_and_target(target: SettingsTarg
     answer_paused_turn(&test.codex, &request.turn_id).await?;
     let mut settings_events = Vec::new();
     let mut new_turns = Vec::new();
+    let mut saw_output_limit = false;
     let completion = wait_for_event(&test.codex, |event| match event {
         EventMsg::ThreadSettingsApplied(event) => {
             settings_events.push(event.thread_settings.clone());
@@ -809,6 +833,10 @@ async fn settings_updates_preserve_turn_identity_and_target(target: SettingsTarg
         }
         EventMsg::TurnStarted(event) => {
             new_turns.push(event.turn_id.clone());
+            false
+        }
+        EventMsg::Error(error) if incomplete && error.message.contains("max_output_tokens") => {
+            saw_output_limit = true;
             false
         }
         EventMsg::Error(error) => panic!("settings activation failed: {}", error.message),
@@ -819,6 +847,7 @@ async fn settings_updates_preserve_turn_identity_and_target(target: SettingsTarg
     let EventMsg::TurnComplete(completion) = completion else {
         unreachable!("waited for turn completion")
     };
+    assert_eq!(saw_output_limit, incomplete);
     assert_eq!(completion.turn_id, request.turn_id);
     assert_eq!(new_turns, Vec::<String>::new());
 
@@ -845,6 +874,28 @@ async fn settings_updates_preserve_turn_identity_and_target(target: SettingsTarg
     assert_eq!(
         test.codex.thread_settings_snapshot().await,
         expected_future_settings
+    );
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    let usage = history
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::TokenUsageRecord(record) => Some((
+                record.model.as_deref(),
+                record.usage.total_tokens,
+                record.turn_token_usage.total_tokens,
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let second_model = match target {
+        SettingsTarget::Thread => MODEL_A,
+        SettingsTarget::Turn => MODEL_B,
+    };
+    assert_eq!(
+        usage,
+        [(Some(MODEL_A), 100, 100), (Some(second_model), 40, 140)]
     );
     test.submit_text_turn("start the next turn").await?;
 
@@ -1076,28 +1127,30 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
                     model.max_context_window = None;
                 }
                 let messages = model.model_messages.as_mut().expect("model messages");
-                messages.instructions_template = Some(format!("Instructions for {slug}."));
-                messages.instructions_variables = None;
+                messages.instructions_template = Some(format!("Instructions for {slug}.").into());
                 messages.collaboration_modes = Some(CollaborationModeMessages {
-                    default: Some(format!("Default collaboration for {slug}.")),
-                    plan: None,
+                    initial: None,
+                    default: None,
+                    plan: Some(format!("Plan collaboration for {slug}.").into()),
                 });
                 messages.multi_agent = Some(MultiAgentMessages {
                     role: Some(MultiAgentRoleMessages {
-                        root: Some(format!("Root role for {slug}.")),
+                        root: Some(format!("Root role for {slug}.").into()),
                         subagent: None,
                     }),
                     mode: Some(MultiAgentModeMessages {
-                        explicit: Some(format!("Delegation policy for {slug}.")),
+                        explicit: Some(format!("Delegation policy for {slug}.").into()),
                         proactive: None,
                         hint_text: None,
                     }),
                 });
                 messages.approvals = Some(ApprovalMessages {
-                    on_request: Some(format!("Approval instructions for {slug}.")),
+                    on_request: Some(format!("Approval instructions for {slug}.").into()),
                     on_request_auto_review: None,
                     never: None,
                     unless_trusted: None,
+                    granular: None,
+                    ..Default::default()
                 });
                 messages.token_budget =
                     (initial_model || destination_has_guidance).then(|| ModelTokenBudgetConfig {
@@ -1106,9 +1159,9 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
                     reminder_threshold_tokens: if initial_model { 8_000 } else { 2_000 },
                     reminder_message_template: format!(
                         "Reminder for {slug}: {{n_remaining}} tokens remain."
-                    ),
-                    guidance_message: format!("Use {slug} token-budget guidance."),
-                    auto_compact_fallback_prompt: format!("Save {slug} state before rollover."),
+                    ).into(),
+                    guidance_message: format!("Use {slug} token-budget guidance.").into(),
+                    auto_compact_fallback_prompt: format!("Save {slug} state before rollover.").into(),
                     auto_compact_fallback_buffer_tokens: if initial_model {
                         16_000
                     } else {
@@ -1118,6 +1171,14 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
             }
         })
         .build_with_auto_env(&server)
+        .await?;
+    let mut collaboration_mode = test.codex.config_snapshot().await.collaboration_mode;
+    collaboration_mode.mode = codex_protocol::config_types::ModeKind::Plan;
+    test.codex
+        .update_thread_settings(ThreadSettingsOverrides {
+            collaboration_mode: Some(collaboration_mode),
+            ..Default::default()
+        })
         .await?;
     let request = start_paused_turn(&test.codex).await?;
 
@@ -1195,7 +1256,7 @@ async fn active_model_switch_updates_core_context_from_captured_settings(
             "model-switch instructions should not contain a personality update"
         );
         for text in [
-            format!("Default collaboration for {MODEL_B}."),
+            format!("Plan collaboration for {MODEL_B}."),
             format!("Approval instructions for {MODEL_B}."),
             format!("Root role for {MODEL_B}."),
             format!("Delegation policy for {MODEL_B}."),
@@ -1411,20 +1472,20 @@ async fn mcp_confirmation_policy_follows_step_model_changes() -> Result<()> {
                     .expect("bundled model messages");
                 messages.confirmation_policies = match model.slug.as_str() {
                     MODEL_A => Some(ConfirmationPolicies {
-                        browser_use: Some(BROWSER_POLICY_A.to_string()),
-                        computer_use: Some(COMPUTER_POLICY_A.to_string()),
+                        browser_use: Some(BROWSER_POLICY_A.into()),
+                        computer_use: Some(COMPUTER_POLICY_A.into()),
                     }),
                     MODEL_B => Some(ConfirmationPolicies {
-                        browser_use: Some(BROWSER_POLICY_B.to_string()),
-                        computer_use: Some(COMPUTER_POLICY_B.to_string()),
+                        browser_use: Some(BROWSER_POLICY_B.into()),
+                        computer_use: Some(COMPUTER_POLICY_B.into()),
                     }),
                     BROWSER_ONLY_MODEL => Some(ConfirmationPolicies {
-                        browser_use: Some(BROWSER_POLICY_B.to_string()),
+                        browser_use: Some(BROWSER_POLICY_B.into()),
                         computer_use: None,
                     }),
                     COMPUTER_ONLY_MODEL => Some(ConfirmationPolicies {
                         browser_use: None,
-                        computer_use: Some(COMPUTER_POLICY_B.to_string()),
+                        computer_use: Some(COMPUTER_POLICY_B.into()),
                     }),
                     MODEL_C => None,
                     _ => unreachable!("unexpected test model"),
@@ -1648,15 +1709,23 @@ async fn captured_model_replans_tools_and_retains_the_issuing_request_router() -
         requests
             .iter()
             .map(|request| {
-                core_test_support::responses::namespace_child_tool(
-                    &request["input"][0],
-                    "functions",
-                    "apply_patch",
-                )
-                .is_some()
+                let declaration = request["input"]
+                    .as_array()
+                    .expect("provider input")
+                    .iter()
+                    .rfind(|item| item["type"] == "additional_tools")
+                    .expect("latest tool declaration");
+                ["apply_patch", "exec_command", "write_stdin"]
+                    .into_iter()
+                    .filter(|name| namespace_child_tool(declaration, "functions", name).is_some())
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>(),
-        vec![false, true, false],
+        vec![
+            vec!["exec_command", "write_stdin"],
+            vec!["apply_patch"],
+            vec!["exec_command", "write_stdin"]
+        ],
     );
     let metadata = requests
         .iter()
@@ -1678,29 +1747,6 @@ async fn captured_model_replans_tools_and_retains_the_issuing_request_router() -
             })
             .collect::<Vec<_>>(),
         vec![false, true, false],
-    );
-    assert_eq!(
-        requests
-            .iter()
-            .map(|request| {
-                ["exec_command", "write_stdin"]
-                    .into_iter()
-                    .filter(|name| {
-                        core_test_support::responses::namespace_child_tool(
-                            &request["input"][0],
-                            "functions",
-                            name,
-                        )
-                        .is_some()
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>(),
-        vec![
-            vec!["exec_command", "write_stdin"],
-            vec![],
-            vec!["exec_command", "write_stdin"]
-        ],
     );
     assert!(
         requests[2]["input"]
@@ -1942,6 +1988,7 @@ async fn sparse_updates_preserve_divergent_active_and_future_models() -> Result<
     .await;
     let test = step_settings_test().build_with_auto_env(&server).await?;
     let request = start_paused_turn(&test.codex).await?;
+    assert_eq!(test.codex.current_turn_model("other-turn").await, None);
 
     core_test_support::submit_thread_settings(
         &test.codex,
@@ -1951,6 +1998,10 @@ async fn sparse_updates_preserve_divergent_active_and_future_models() -> Result<
         },
     )
     .await?;
+    assert_eq!(
+        test.codex.current_turn_model(&request.turn_id).await,
+        Some(MODEL_A.to_string())
+    );
     apply_turn_settings(
         &test.codex,
         &request.turn_id,
@@ -1961,6 +2012,10 @@ async fn sparse_updates_preserve_divergent_active_and_future_models() -> Result<
         },
     )
     .await?;
+    assert_eq!(
+        test.codex.current_turn_model(&request.turn_id).await,
+        Some(MODEL_C.to_string())
+    );
     answer_paused_turn(&test.codex, &request.turn_id).await?;
     let second_request = wait_for_event_match(&test.codex, |event| match event {
         EventMsg::RequestUserInput(request) => Some(request.clone()),
@@ -1976,6 +2031,7 @@ async fn sparse_updates_preserve_divergent_active_and_future_models() -> Result<
                 service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
                 ..Default::default()
             },
+            reply: None,
         })
         .await?;
     apply_turn_settings(
@@ -2006,6 +2062,7 @@ async fn sparse_updates_preserve_divergent_active_and_future_models() -> Result<
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    assert_eq!(test.codex.current_turn_model(&request.turn_id).await, None);
     test.submit_text_turn("start the next turn").await?;
 
     let requests = response_mock.requests();
@@ -2158,8 +2215,7 @@ async fn model_activation_uses_destination_metadata_defaults(
                         .model_messages
                         .as_mut()
                         .expect("model instruction metadata")
-                        .instructions_template =
-                        Some("Destination model instructions.".to_string());
+                        .instructions_template = Some("Destination model instructions.".into());
                 }
             }
         })
@@ -2254,6 +2310,32 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
             "additionalProperties": false,
         })
     };
+    let wait_parameters = |model: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "cell_id": {"type": "string", "description": format!("Cell on {model}.")},
+            },
+            "required": ["cell_id"],
+            "additionalProperties": false,
+        })
+    };
+    let async_parameters = |model: &str| {
+        json!({
+            "type": "object",
+            "properties": {"questions": {
+                "type": "array",
+                "description": format!("Questions for {model}."),
+                "items": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}},
+                    "required": ["title"],
+                },
+            }},
+            "required": ["questions"],
+            "additionalProperties": false,
+        })
+    };
     let server = start_mock_server().await;
     let response_mock = mount_sse_sequence(
         &server,
@@ -2269,20 +2351,31 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                 .features
                 .enable(Feature::MultiAgentV2)
                 .expect("test config should allow feature update");
+            config
+                .features
+                .enable(Feature::AgentMessageBoard)
+                .expect("test config should allow channel tools");
+            config.ephemeral = false;
             config.multi_agent_v2.expose_spawn_agent_model_overrides = false;
+            config.multi_agent_v2.non_code_mode_only = true;
+            config.code_mode.disable_in_process_fallback = true;
             for model in &mut config
                 .model_catalog
                 .as_mut()
                 .expect("controlled model catalog")
                 .models
             {
+                model.tool_mode = Some(ToolMode::CodeMode);
+                model.use_responses_lite = false;
+                model.supports_search_tool = false;
+                model.deferred_message_user_tools = true;
                 model
                     .experimental_supported_tools
                     .push("send_user_message_async".to_string());
                 let tool_message = |name| {
                     Some(ToolMessage {
-                        description: Some(format!("{name} description for {}.", model.slug)),
-                        parameters: Some(parameters(&model.slug).to_string()),
+                        description: Some(format!("{name} description for {}.", model.slug).into()),
+                        parameters: Some(parameters(&model.slug).to_string().into()),
                     })
                 };
                 model
@@ -2291,8 +2384,10 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                     .expect("model instruction metadata")
                     .tools = Some(ToolMessages {
                     send_user_message_async: Some(ToolMessage {
-                        description: Some(format!("Async message description for {}.", model.slug)),
-                        ..Default::default()
+                        description: Some(
+                            format!("Async message description for {}.", model.slug).into(),
+                        ),
+                        parameters: Some(async_parameters(&model.slug).to_string().into()),
                     }),
                     multi_agent: Some(MultiAgentToolMessages {
                         spawn_agent: tool_message("spawn_agent"),
@@ -2301,7 +2396,25 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                         wait_agent: tool_message("wait_agent"),
                         interrupt_agent: tool_message("interrupt_agent"),
                         list_agents: tool_message("list_agents"),
+                        post: tool_message("post"),
+                        ..Default::default()
                     }),
+                    code_mode: Some(CodeModeToolMessages {
+                        exec: Some(ToolMessage {
+                            description: Some(
+                                format!("Exec description for {}.", model.slug).into(),
+                            ),
+                            ..Default::default()
+                        }),
+                        wait: Some(ToolMessage {
+                            description: Some(
+                                format!("Wait description for {}.", model.slug).into(),
+                            ),
+                            parameters: Some(wait_parameters(&model.slug).to_string().into()),
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
                 });
             }
         })
@@ -2331,12 +2444,10 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
             .iter()
             .map(|request| {
                 let body = request.body_json();
-                let tool = body["tools"]
-                    .as_array()
-                    .expect("request tools")
-                    .iter()
-                    .find(|tool| tool["name"] == "request_user_input_async")
-                    .expect("async message tool");
+                let tool = |name: &str| {
+                    body["tools"].as_array().expect("request tools")
+                        .iter().find(|tool| tool["name"] == name).expect(name)
+                };
                 let multi_agent_messages = MULTI_AGENT_TOOLS.map(|name| {
                     let tool = namespace_child_tool(&body, "collaboration", name).expect(name);
                     (name.to_string(), json!({
@@ -2344,10 +2455,19 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                         "parameters": tool["parameters"],
                     }))
                 }).into_iter().collect::<serde_json::Map<String, Value>>();
+                let channel_post = namespace_child_tool(&body, "collaboration", "post").expect("post");
+                let async_question = namespace_child_tool(&body, "message_user", "request_user_input_async")
+                    .expect("async question tool");
                 json!({
                     "model": body["model"],
-                    "async_description": tool["description"],
+                    "async_description": async_question["description"],
+                    "async_parameters": async_question["parameters"],
                     "multi_agent_messages": multi_agent_messages,
+                    "channel_post_description": channel_post["description"].as_str().expect("post description").lines().next(),
+                    "channel_post_required": channel_post["parameters"]["required"],
+                    "exec_description": tool("exec")["description"],
+                    "wait_description": tool("wait")["description"],
+                    "wait_parameters": tool("wait")["parameters"],
                 })
             })
             .collect::<Vec<_>>(),
@@ -2355,6 +2475,7 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
             .map(|model| json!({
                 "model": model,
                 "async_description": format!("Async message description for {model}."),
+                "async_parameters": async_parameters(model),
                 "multi_agent_messages": MULTI_AGENT_TOOLS
                     .map(|name| (name.to_string(), json!({
                         "description": format!("{name} description for {model}."),
@@ -2362,6 +2483,11 @@ async fn tool_messages_follow_mid_turn_model_changes() -> Result<()> {
                     })))
                     .into_iter()
                     .collect::<serde_json::Map<String, Value>>(),
+                "channel_post_description": format!("post description for {model}."),
+                "channel_post_required": ["text"],
+                "exec_description": format!("Exec description for {model}.\n\nSome deferred nested tools may be omitted from this description. They are still available on the global `tools` object and listed in `ALL_TOOLS`.\nTo find one, filter `ALL_TOOLS` by `name` and `description`.\n\nTool availability can change between calls."),
+                "wait_description": format!("Wait description for {model}."),
+                "wait_parameters": wait_parameters(model),
             }))
             .to_vec(),
     );
@@ -2402,7 +2528,7 @@ async fn persistent_instructions_follow_mid_turn_model_changes() -> Result<()> {
                     .as_mut()
                     .expect("model instruction metadata")
                     .persistent_instructions =
-                    Some(format!("Persistent instructions for {}.", model.slug));
+                    Some(format!("Persistent instructions for {}.", model.slug).into());
             }
         })
         .build_with_auto_env(&server)
@@ -2738,8 +2864,6 @@ async fn captured_step_controls_exec_completion_and_write_stdin_output() -> Resu
     .await;
     let end = end.expect("exec completion");
 
-    use codex_utils_output_truncation::TruncationPolicy;
-    use codex_utils_output_truncation::formatted_truncate_text;
     let requests = responses.requests();
     let exec = requests[2]
         .function_call_output_text("exec-b")
@@ -2759,13 +2883,7 @@ async fn captured_step_controls_exec_completion_and_write_stdin_output() -> Resu
         "{stdin}"
     );
     assert_eq!(end.exit_code, 7);
-    // The formatting check needs an untruncated chunk, independent of how the executor
-    // aggregates output across the initial command and later stdin interactions.
     assert!(end.aggregated_output.contains(&output));
-    assert_eq!(
-        end.formatted_output,
-        formatted_truncate_text(&end.aggregated_output, TruncationPolicy::Bytes(400))
-    );
     Ok(())
 }
 
@@ -2903,19 +3021,35 @@ async fn captured_step_controls_mcp_output_limit(supports_images: bool) -> Resul
 }
 
 #[derive(Clone)]
-struct SettingsEcho(Arc<Mutex<Option<ConversationHistory>>>);
+struct SettingsEcho {
+    history: Arc<Mutex<Option<ConversationHistory>>>,
+    sampling_model: Arc<Mutex<Option<String>>>,
+}
+
+impl ToolLifecycleContributor for SettingsEcho {
+    fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
+        Box::pin(async move {
+            if input.tool_name.is_default_namespace()
+                && input.tool_name.name == "extension_settings"
+            {
+                *self.sampling_model.lock().expect("sampling model lock") =
+                    Some(input.sampling_model.to_owned());
+            }
+        })
+    }
+}
 
 impl ToolContributor for SettingsEcho {
     fn tools(
         &self,
         _session_store: &ExtensionData,
         _thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         vec![Arc::new(self.clone())]
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for SettingsEcho {
+impl ToolExecutor for SettingsEcho {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("extension_settings")
     }
@@ -2931,12 +3065,9 @@ impl<'call> ToolExecutor<ToolCall<'call>> for SettingsEcho {
         })
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
-            *self.0.lock().expect("history lock") = Some(call.conversation_history);
+            *self.history.lock().expect("history lock") = Some(call.conversation_history);
             let metadata: Value = serde_json::from_str(
                 call.codex_turn_metadata
                     .as_deref()
@@ -2945,6 +3076,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for SettingsEcho {
             .expect("metadata JSON");
             Ok(Box::new(JsonToolOutput::new(json!({
                 "model": call.model,
+                "sampling_model": self.sampling_model.lock().expect("sampling model lock").clone(),
                 "metadata_model": metadata["model"],
                 "effort": metadata["reasoning_effort"],
                 "output_bytes": call.truncation_policy.byte_budget(),
@@ -2956,7 +3088,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for SettingsEcho {
 #[test_case(ThreadHistoryMode::Legacy; "legacy")]
 #[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn captured_step_settings_and_history_reach_extension_executor(
+async fn captured_step_settings_and_history_reach_extensions(
     history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -2977,7 +3109,12 @@ async fn captured_step_settings_and_history_reach_extension_executor(
     .await;
     let history = Arc::default();
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-    extensions.tool_contributor(Arc::new(SettingsEcho(Arc::clone(&history))));
+    let extension = Arc::new(SettingsEcho {
+        history: Arc::clone(&history),
+        sampling_model: Arc::default(),
+    });
+    extensions.tool_contributor(extension.clone());
+    extensions.tool_lifecycle_contributor(extension);
     let test = direct_tool_settings_test()
         .with_history_mode(history_mode)
         .with_extensions(Arc::new(extensions.build()))
@@ -3012,6 +3149,7 @@ async fn captured_step_settings_and_history_reach_extension_executor(
         serde_json::from_str::<Value>(&output)?,
         json!({
             "model": MODEL_B,
+            "sampling_model": MODEL_B,
             "metadata_model": MODEL_B,
             "effort": "high",
             "output_bytes": 512,
@@ -3046,6 +3184,17 @@ async fn captured_step_settings_and_history_reach_extension_executor(
 async fn captured_step_controls_mcp_resource_output() -> Result<()> {
     skip_if_no_network!(Ok(()));
     core_test_support::skip_if_wine_exec!(Ok(()), "requires a Windows test_stdio_server binary");
+    let parameters = |model: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "server": {"type": "string"},
+                "uri": {"type": "string", "description": format!("Resource URI for {model}.")},
+            },
+            "required": ["server", "uri"],
+            "additionalProperties": false,
+        })
+    };
     let server = start_mock_server().await;
     let responses = mount_sse_sequence(
         &server,
@@ -3073,6 +3222,19 @@ async fn captured_step_controls_mcp_resource_output() -> Result<()> {
             for model in &mut config.model_catalog.as_mut().expect("models").models {
                 model.truncation_policy =
                     TruncationPolicyConfig::bytes(if model.slug == MODEL_B { 80 } else { 8_000 });
+                model
+                    .model_messages
+                    .as_mut()
+                    .expect("model messages")
+                    .tools
+                    .get_or_insert_with(Default::default)
+                    .mcp_resources = Some(McpResourceToolMessages {
+                    read_mcp_resource: Some(ToolMessage {
+                        description: Some(format!("Read resource for {}.", model.slug).into()),
+                        parameters: Some(parameters(&model.slug).to_string().into()),
+                    }),
+                    ..Default::default()
+                });
             }
             config
                 .mcp_servers
@@ -3105,7 +3267,35 @@ async fn captured_step_controls_mcp_resource_output() -> Result<()> {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
-    let output = responses.requests()[2]
+    let requests = responses.requests();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| {
+                let body = request.body_json();
+                let tool = body["tools"]
+                    .as_array()
+                    .expect("request tools")
+                    .iter()
+                    .find(|tool| tool["name"] == "read_mcp_resource")
+                    .expect("resource tool");
+                (body["model"].clone(), tool.clone())
+            })
+            .collect::<Vec<_>>(),
+        [MODEL_A, MODEL_B, MODEL_B]
+            .map(|model| (
+                json!(model),
+                json!({
+                    "type": "function",
+                    "name": "read_mcp_resource",
+                    "description": format!("Read resource for {model}."),
+                    "parameters": parameters(model),
+                    "strict": false,
+                })
+            ))
+            .to_vec(),
+    );
+    let output = requests[2]
         .function_call_output_text("resource-b")
         .expect("resource output");
     assert!(output.starts_with("{\"server\":\"resources\""), "{output}");

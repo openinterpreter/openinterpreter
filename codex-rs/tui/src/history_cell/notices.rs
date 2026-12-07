@@ -30,7 +30,6 @@ impl HistoryCell for UpdateAvailableHistoryCell {
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
         use ratatui_macros::line;
         use ratatui_macros::text;
-        let product = codex_product_info::Product::current();
         let update_instruction = if let Some(update_action) = self.update_action {
             line![
                 "Run ",
@@ -40,7 +39,9 @@ impl HistoryCell for UpdateAvailableHistoryCell {
         } else {
             line![
                 "See ",
-                product.release_notes_url().fg(accent_color()).underlined(),
+                "https://github.com/openai/codex"
+                    .fg(accent_color())
+                    .underlined(),
                 " for installation options."
             ]
         };
@@ -55,7 +56,9 @@ impl HistoryCell for UpdateAvailableHistoryCell {
             update_instruction,
             "",
             "See full release notes:",
-            product.release_notes_url().fg(accent_color()).underlined(),
+            "https://github.com/openai/codex/releases/latest"
+                .fg(accent_color())
+                .underlined(),
         ];
 
         let inner_width = content
@@ -67,14 +70,10 @@ impl HistoryCell for UpdateAvailableHistoryCell {
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
-        let product = codex_product_info::Product::current();
         let update_instruction = if let Some(update_action) = self.update_action {
             format!("Run {} to update.", update_action.command_str())
         } else {
-            format!(
-                "See {} for installation options.",
-                product.release_notes_url()
-            )
+            "See https://github.com/openai/codex for installation options.".to_string()
         };
         vec![
             Line::from("Update available!"),
@@ -82,7 +81,7 @@ impl HistoryCell for UpdateAvailableHistoryCell {
             Line::from(update_instruction),
             Line::from(""),
             Line::from("See full release notes:"),
-            Line::from(product.release_notes_url()),
+            Line::from("https://github.com/openai/codex/releases/latest"),
         ]
     }
 
@@ -109,7 +108,7 @@ pub(crate) fn new_warning_event(message: String) -> WarningHistoryCell {
     }
 }
 
-pub(crate) fn new_usage_warning_event(message: String) -> WarningHistoryCell {
+pub(crate) fn new_visible_warning_event(message: String) -> WarningHistoryCell {
     WarningHistoryCell {
         visible_in_transcript: true,
         ..new_warning_event(message)
@@ -146,6 +145,7 @@ pub(crate) fn new_server_version_warning(
 #[derive(Debug)]
 pub(crate) struct SafetyAccessBlockCell {
     title: &'static str,
+    pub(crate) explanation: Option<String>,
     body: &'static str,
     actions: &'static [(&'static str, &'static str)],
 }
@@ -155,7 +155,8 @@ const SAFETY_ACCESS_BLOCK_LEARN_MORE_URL: &str = "https://help.openai.com/en/art
 pub(crate) fn new_safety_access_block_event() -> SafetyAccessBlockCell {
     SafetyAccessBlockCell {
         title: "This content can't be shown",
-        body: "We take extra caution with requests involving biological research and applications that could pose safety risks. Eligible researchers can apply for Trusted Access.",
+        explanation: Some("We take extra caution with requests involving biological research and applications that could pose safety risks.".into()),
+        body: "Eligible researchers can apply for Trusted Access.",
         actions: &[
             (
                 "Trusted Access",
@@ -172,28 +173,46 @@ pub(crate) fn new_cyber_policy_error_event(
     use crate::daybreak::Notice;
     let (body, actions): (_, &'static [(&str, &str)]) = match notice {
         Notice::Apply => (
-            "We take extra care with some cybersecurity requests. If you’re doing authorized security work, apply for Daybreak to get broader access.",
+            "If you’re doing authorized security work, apply for Daybreak to get broader access.",
             &[
                 ("Learn more", SAFETY_ACCESS_BLOCK_LEARN_MORE_URL),
                 (
                     "Apply for Daybreak",
-                    "https://openai.com/form/enterprise-trusted-access-for-cyber/",
+                    "https://chatgpt.com/admin/status-and-access",
                 ),
             ],
         ),
-        Notice::Astra => (
-            "Daybreak isn’t available for Astra. Some cybersecurity requests may still be limited.",
+        Notice::Disabled => (
+            "Daybreak is currently off. If you’re doing authorized security work, turn it on and try your request again.",
             &[("Learn more", SAFETY_ACCESS_BLOCK_LEARN_MORE_URL)],
         ),
-        Notice::Limited => (
-            "We take extra care with some cybersecurity requests.",
+        Notice::Astra => (
+            "Daybreak isn’t available for Astra. Some cybersecurity requests may still be limited.",
+            &[(
+                "Learn more",
+                "https://help.openai.com/en/articles/20001258-openai-daybreak-trusted-access-for-cyber-overview#reduced-refusals-behavior-by-model",
+            )],
+        ),
+        Notice::Enabled => (
+            "Some cybersecurity requests are still limited, even when Daybreak is on.",
             &[("Learn more", SAFETY_ACCESS_BLOCK_LEARN_MORE_URL)],
         ),
     };
     SafetyAccessBlockCell {
         title: "This content can’t be shown",
+        explanation: (notice == Notice::Apply)
+            .then(|| "We take extra care with some cybersecurity requests.".into()),
         body,
         actions,
+    }
+}
+
+impl SafetyAccessBlockCell {
+    fn message(&self) -> String {
+        match &self.explanation {
+            Some(explanation) => format!("{explanation} {}", self.body),
+            None => self.body.to_owned(),
+        }
     }
 }
 
@@ -206,7 +225,7 @@ impl HistoryCell for SafetyAccessBlockCell {
         let mut lines = vec![HyperlinkLine::new(
             vec!["ⓘ ".fg(accent_color()), self.title.bold()].into(),
         )];
-        let body = Line::from(vec!["  ".into(), self.body.dim()]);
+        let body = Line::from(vec!["  ".into(), self.message().dim()]);
         let wrap_width = width.saturating_sub(2).max(1) as usize;
         let wrapped = adaptive_wrap_line(
             &body,
@@ -239,7 +258,7 @@ impl HistoryCell for SafetyAccessBlockCell {
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::from(self.title), Line::from(self.body)];
+        let mut lines = vec![Line::from(self.title), Line::from(self.message())];
         lines.extend(
             self.actions
                 .iter()
@@ -253,7 +272,7 @@ impl HistoryCell for SafetyAccessBlockCell {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct DeprecationNoticeCell {
     summary: String,
     details: Option<String>,
@@ -323,6 +342,22 @@ pub(crate) fn new_info_event(message: String, hint: Option<String>) -> PlainHist
     }
     let lines: Vec<Line<'static>> = vec![line.into()];
     PlainHistoryCell { lines }
+}
+
+#[derive(Debug)]
+pub(crate) struct InterruptionNotice(pub(crate) Option<String>);
+
+impl HistoryCell for InterruptionNotice {
+    fn display_lines(&self, _width: u16) -> Vec<Line<'static>> {
+        vec![
+            Line::from("■ Conversation interrupted - use /feedback if something went wrong")
+                .style(crate::style::secondary_text_style()),
+        ]
+    }
+
+    fn raw_lines(&self) -> Vec<Line<'static>> {
+        plain_lines(self.display_lines(/*width*/ u16::MAX))
+    }
 }
 
 pub(crate) fn new_error_event(message: String) -> PlainHistoryCell {

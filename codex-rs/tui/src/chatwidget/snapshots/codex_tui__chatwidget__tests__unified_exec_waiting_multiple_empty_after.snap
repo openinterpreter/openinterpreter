@@ -3,8 +3,11 @@ source: tui/src/chatwidget/tests/exec_flow.rs
 expression: combined
 ---
 Chat:
-  [completion time]
+• Running just fix
+  Worked for [duration] • [completion time]
 
 Transcript:
+$ just fix
+
 • Waited for background terminal · just fix
-  [completion time]
+  Worked for [duration] • [completion time]

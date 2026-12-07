@@ -1,7 +1,10 @@
 name: python-sdk-release
 
 on:
-  workflow_dispatch:
+  push:
+    tags:
+      - "python-v*"
+
 concurrency:
   group: ${{ github.workflow }}
   cancel-in-progress: false
@@ -64,6 +67,7 @@ jobs:
           PY
 
   prepare-python-runtime:
+    if: github.repository == 'openai/codex'
     name: prepare-python-runtime
     needs: resolve-python-release
     permissions:
@@ -73,6 +77,7 @@ jobs:
       runtime_version: ${{ needs.resolve-python-release.outputs.runtime_version }}
 
   build-python-sdk:
+    if: github.repository == 'openai/codex'
     name: build-python-sdk
     needs: resolve-python-release
     permissions:
@@ -117,9 +122,9 @@ jobs:
           skip-existing: true
 
       - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
-          version: "0.11.3"
+          version: "0.13.5"
 
       - name: Verify Python runtime wheels are available on PyPI
         env:
@@ -129,6 +134,7 @@ jobs:
             openai-codex-cli-bin "$PYTHON_RUNTIME_VERSION"
 
   publish-python-sdk:
+    if: github.repository == 'openai/codex'
     name: publish-python-sdk
     needs:
       - build-python-sdk
@@ -159,9 +165,9 @@ jobs:
           skip-existing: true
 
       - name: Install uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
         with:
-          version: "0.11.3"
+          version: "0.13.5"
 
       - name: Verify Python SDK is available on PyPI
         env:

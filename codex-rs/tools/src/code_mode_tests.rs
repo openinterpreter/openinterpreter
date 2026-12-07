@@ -1,4 +1,4 @@
-use super::augment_tool_spec_for_code_mode;
+use super::augment_tool_spec_for_code_mode as augment_tool_spec_with_budget;
 use super::code_mode_name_for_tool_name;
 use super::tool_spec_to_code_mode_tool_definition;
 use crate::AdditionalProperties;
@@ -14,6 +14,27 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+fn augment_tool_spec_for_code_mode(spec: ToolSpec) -> ToolSpec {
+    augment_tool_spec_with_budget(spec, Default::default())
+}
+
+#[test]
+fn code_mode_input_schema_uses_the_larger_budget() {
+    let default_code_mode = codex_code_mode::DEFAULT_INPUT_SCHEMA_MAX_BYTES;
+    for (mcp, code_mode, expected) in [
+        (None, None, default_code_mode),
+        (Some(5_000), Some(1_000), default_code_mode),
+        (None, Some(1_000), default_code_mode),
+        (Some(30_000), Some(20_000), 30_000),
+        (Some(20_000), Some(30_000), 30_000),
+    ] {
+        assert_eq!(
+            super::effective_input_schema_max_bytes(mcp, code_mode),
+            expected
+        );
+    }
+}
+
 #[test]
 fn code_mode_materializes_mcp_output_schemas() {
     let output = json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
@@ -23,16 +44,129 @@ fn code_mode_materializes_mcp_output_schemas() {
         std::sync::Arc::new(rmcp::model::object(json!({"type": "object"}))),
     );
     tool.output_schema = Some(std::sync::Arc::new(rmcp::model::object(output.clone())));
-    let parsed =
-        crate::mcp_tool_to_responses_api_tool(&ToolName::plain("lookup_order"), &tool).unwrap();
+    let parsed = crate::mcp_tool_to_responses_api_tool(
+        &ToolName::plain("lookup_order"),
+        &tool,
+        /*schema_max_bytes*/ None,
+    )
+    .unwrap();
     let eager = ResponsesApiTool {
         output_schema: Some(crate::mcp_call_tool_result_output_schema(output).into()),
         ..parsed.clone()
     };
     assert_eq!(
-        super::collect_code_mode_tool_definitions([&ToolSpec::Function(parsed)]),
-        super::collect_code_mode_tool_definitions([&ToolSpec::Function(eager)]),
+        super::collect_code_mode_tool_definitions(
+            [&ToolSpec::Function(parsed)],
+            Default::default(),
+            codex_code_mode::ToolCatalogFormat::Legacy,
+        ),
+        super::collect_code_mode_tool_definitions(
+            [&ToolSpec::Function(eager)],
+            Default::default(),
+            codex_code_mode::ToolCatalogFormat::Legacy,
+        ),
     );
+}
+
+#[test]
+fn code_mode_restores_only_omitted_mcp_types_that_survive_compaction() {
+    use codex_code_mode::SchemaComposition;
+
+    let source = json!({
+        "type": "object",
+        "properties": {"a/~": {"allOf": [{"properties": {}}, {"type": "object", "properties": {}}]}}
+    });
+    let options = super::CodeModeSchemaOptions {
+        composition: SchemaComposition::IntersectSiblings,
+        ..Default::default()
+    };
+    let parse =
+        |budget| crate::json_schema::parse_external_tool_input_schema(&source, budget).unwrap();
+    let schema = parse(/*budget*/ None);
+    assert_eq!(options.input_schema(&schema), Some(source.clone()));
+
+    let dynamic =
+        crate::parse_dynamic_tool(&codex_protocol::dynamic_tools::DynamicToolFunctionSpec {
+            name: "sample".into(),
+            description: "Read sample data.".into(),
+            input_schema: source.clone(),
+            defer_loading: true,
+        })
+        .unwrap();
+    assert_eq!(
+        options.input_schema(&dynamic.input_schema),
+        Some(source.clone())
+    );
+
+    // Responses and flag-off Code Mode still get the normalized schema.
+    let responses = serde_json::to_value(crate::parse_tool_input_schema(&source).unwrap()).unwrap();
+    assert_eq!(serde_json::to_value(&schema).unwrap(), responses);
+    assert_eq!(
+        super::CodeModeSchemaOptions::default().input_schema(&schema),
+        Some(responses)
+    );
+
+    let compacted = parse(Some(1));
+    assert!(compacted.inferred_type_paths.is_empty());
+}
+
+#[test]
+fn code_mode_catalog_formats_render_the_same_composed_arguments() {
+    use codex_code_mode::SchemaComposition;
+    use codex_code_mode::ToolCatalogFormat;
+
+    let parameters = crate::json_schema::parse_external_tool_input_schema(
+        &json!({
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+            "anyOf": [
+                {"properties": {"email": {"type": "string"}}, "required": ["email"]},
+                {"properties": {"phone": {"type": "string"}}, "required": ["phone"]}
+            ]
+        }),
+        /*max_bytes*/ None,
+    )
+    .unwrap();
+    let spec = ToolSpec::Function(ResponsesApiTool {
+        name: "signup".into(),
+        description: "Sign up.".into(),
+        strict: false,
+        parameters,
+        output_schema: None,
+        defer_loading: None,
+    });
+
+    for (composition, args) in [
+        (
+            SchemaComposition::Legacy,
+            "{ email: string; } | { phone: string; }",
+        ),
+        (
+            SchemaComposition::IntersectSiblings,
+            "{ name: string; } & ({ email: string; } | { phone: string; })",
+        ),
+    ] {
+        let options = super::CodeModeSchemaOptions {
+            composition,
+            ..Default::default()
+        };
+        let legacy =
+            super::collect_code_mode_tool_definitions([&spec], options, ToolCatalogFormat::Legacy);
+        let structured = super::collect_code_mode_tool_definitions(
+            [&spec],
+            options,
+            ToolCatalogFormat::Structured,
+        );
+        let signature = format!("signup(args: {args}): Promise<unknown>;");
+        assert_eq!(structured[0].signature.as_deref(), Some(signature.as_str()));
+        assert_eq!(
+            legacy[0].description,
+            format!(
+                "Sign up.\n\nexec tool declaration:\n```ts\ndeclare const tools: {{ {signature} }};\n```"
+            ),
+        );
+    }
 }
 
 #[test]
@@ -163,6 +297,8 @@ declare const tools: { apply_patch(input: string): Promise<unknown>; };
                 .to_string(),
             kind: codex_code_mode::CodeModeToolKind::Freeform,
             input_schema: None,
+            signature: None,
+            input_schema_max_bytes: None,
             output_schema: None,
         })
     );
@@ -199,23 +335,58 @@ declare const tools: { editor__apply_patch(input: string): Promise<unknown>; };
                 .to_string(),
             kind: codex_code_mode::CodeModeToolKind::Freeform,
             input_schema: None,
+            signature: None,
+            input_schema_max_bytes: None,
             output_schema: None,
         })
     );
 }
 
 #[test]
-fn tool_spec_to_code_mode_tool_definition_skips_unsupported_variants() {
+fn tool_search_spec_converts_to_a_callable_code_mode_definition() {
+    let definition = tool_spec_to_code_mode_tool_definition(&ToolSpec::ToolSearch {
+        execution: "client".to_string(),
+        description: "Native tool discovery".to_string(),
+        parameters: JsonSchema::object(
+            BTreeMap::from([(
+                "query".to_string(),
+                JsonSchema::string(/*description*/ None),
+            )]),
+            Some(vec!["query".to_string()]),
+            Some(AdditionalProperties::Boolean(false)),
+        ),
+    })
+    .expect("tool search should be callable from Code Mode");
     assert_eq!(
-        tool_spec_to_code_mode_tool_definition(&ToolSpec::ToolSearch {
-            execution: "sync".to_string(),
-            description: "Search".to_string(),
-            parameters: JsonSchema::object(
-                BTreeMap::new(),
-                /*required*/ None,
-                /*additional_properties*/ None
-            ),
-        }),
-        None
+        (
+            &definition.name,
+            &definition.tool_name,
+            &definition.input_schema,
+            definition.input_schema_max_bytes,
+        ),
+        (
+            &"tool_search".to_string(),
+            &ToolName::plain("tool_search"),
+            &Some(json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                },
+                "required": ["query"],
+                "additionalProperties": false,
+            })),
+            Some(codex_code_mode::DEFAULT_INPUT_SCHEMA_MAX_BYTES),
+        ),
     );
+    assert!(
+        definition
+            .description
+            .contains("tool_search(args: { query: string; })")
+    );
+    assert!(
+        definition
+            .description
+            .contains("tools[result.name](arguments)")
+    );
+    assert!(!definition.description.contains("Native tool discovery"));
 }

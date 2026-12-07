@@ -14,7 +14,6 @@ use crate::render::renderable::RenderableItem;
 use crate::tui::FrameRequester;
 use crate::tui::Tui;
 use crate::tui::TuiEvent;
-use codex_product_info::Product;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -89,9 +88,8 @@ pub(crate) fn migration_copy_for_models(
         };
     }
 
-    let product_name = Product::current().short_display_name();
     let heading_text = Span::from(format!(
-        "{product_name} just got an upgrade. Introducing {target_display_name}."
+        "Codex just got an upgrade. Introducing {target_display_name}."
     ))
     .bold();
     let description_line: Line<'static>;
@@ -153,7 +151,7 @@ pub(crate) async fn run_model_migration_prompt(
     })?;
 
     alt.tui.discard_pending_input_before_interactive_screen()?;
-    let events = alt.tui.event_stream();
+    let events = alt.tui.prompt_event_stream();
     tokio::pin!(events);
 
     while !screen.is_done() {
@@ -483,60 +481,6 @@ mod tests {
         }
         terminal.flush().expect("flush");
         assert_snapshot!("model_migration_prompt_gpt5_family", terminal.backend());
-    }
-
-    #[test]
-    fn prompt_snapshot_gpt5_codex() {
-        let backend = VT100Backend::new(/*width*/ 60, /*height*/ 22);
-        let mut terminal = Terminal::with_options(backend).expect("terminal");
-        terminal.set_viewport_area(Rect::new(0, 0, 60, 22));
-
-        let screen = ModelMigrationScreen::new(
-            FrameRequester::test_dummy(),
-            migration_copy_for_models(
-                "gpt-5-codex",
-                "gpt-5.1-codex-max",
-                Some("https://www.codex.com/models/gpt-5.1-codex-max".to_string()),
-                /*migration_copy*/ None,
-                /*migration_markdown*/ None,
-                "gpt-5.1-codex-max".to_string(),
-                Some("Codex-optimized flagship for deep and fast reasoning.".to_string()),
-                /*can_opt_out*/ false,
-            ),
-        );
-        {
-            let mut frame = terminal.get_frame();
-            frame.render_widget_ref(&screen, frame.area());
-        }
-        terminal.flush().expect("flush");
-        assert_snapshot!("model_migration_prompt_gpt5_codex", terminal.backend());
-    }
-
-    #[test]
-    fn prompt_snapshot_gpt5_codex_mini() {
-        let backend = VT100Backend::new(/*width*/ 60, /*height*/ 22);
-        let mut terminal = Terminal::with_options(backend).expect("terminal");
-        terminal.set_viewport_area(Rect::new(0, 0, 60, 22));
-
-        let screen = ModelMigrationScreen::new(
-            FrameRequester::test_dummy(),
-            migration_copy_for_models(
-                "gpt-5-codex-mini",
-                "gpt-5.1-codex-mini",
-                Some("https://www.codex.com/models/gpt-5.1-codex-mini".to_string()),
-                /*migration_copy*/ None,
-                /*migration_markdown*/ None,
-                "gpt-5.1-codex-mini".to_string(),
-                Some("Optimized for codex. Cheaper, faster, but less capable.".to_string()),
-                /*can_opt_out*/ false,
-            ),
-        );
-        {
-            let mut frame = terminal.get_frame();
-            frame.render_widget_ref(&screen, frame.area());
-        }
-        terminal.flush().expect("flush");
-        assert_snapshot!("model_migration_prompt_gpt5_codex_mini", terminal.backend());
     }
 
     #[test]

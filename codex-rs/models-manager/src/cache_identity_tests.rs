@@ -24,11 +24,12 @@ async fn mismatched_and_legacy_cache_entries_fetch_the_current_catalog() {
             )),
         );
         assert_eq!(
+            crate::lookup::observe(manager.ensure_initialized(DEFAULT_HTTP_CLIENT_FACTORY)).await,
+            vec![("miss", "endpoint", "foreground")]
+        );
+        assert_eq!(
             manager
-                .raw_model_catalog(
-                    RefreshStrategy::OnlineIfUncached,
-                    DEFAULT_HTTP_CLIENT_FACTORY
-                )
+                .raw_model_catalog(RefreshStrategy::InMemory, DEFAULT_HTTP_CLIENT_FACTORY)
                 .await
                 .models,
             vec![current.clone()]

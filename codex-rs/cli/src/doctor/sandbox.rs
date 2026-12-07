@@ -42,7 +42,7 @@ use super::DoctorIssue;
 use super::push_path_detail;
 
 #[cfg(target_os = "windows")]
-const WINDOWS_SETUP_REMEDIATION: &str = "run the sandbox setup command with --elevated --user <end-user> --codex-home <authoritative-home> from an elevated shell";
+const WINDOWS_SETUP_REMEDIATION: &str = "run codex sandbox setup --elevated --user <end-user> --codex-home <authoritative-home> from an elevated shell";
 
 pub(super) fn sandbox_check(config: &Config, arg0_paths: &Arg0DispatchPaths) -> DoctorCheck {
     let mut details = Vec::new();
@@ -100,11 +100,6 @@ pub(super) fn sandbox_check(config: &Config, arg0_paths: &Arg0DispatchPaths) -> 
         "codex-linux-sandbox helper",
         arg0_paths.codex_linux_sandbox_exe.as_deref(),
     );
-    push_path_detail(
-        &mut details,
-        "execve wrapper helper",
-        arg0_paths.main_execve_wrapper_exe.as_deref(),
-    );
 
     let mut status = CheckStatus::Ok;
     let mut summary = "sandbox configuration is readable".to_string();
@@ -123,7 +118,7 @@ pub(super) fn sandbox_check(config: &Config, arg0_paths: &Arg0DispatchPaths) -> 
     #[cfg(target_os = "windows")]
     {
         let configured_level = WindowsSandboxLevel::from_config(config);
-        let mxc = config.permissions.windows_sandbox_type
+        let mxc = config.effective_local_windows_sandbox_type()
             == codex_protocol::sandbox::SandboxType::WindowsMxc;
         let elevated = !mxc
             && configured_level != WindowsSandboxLevel::Disabled
@@ -285,7 +280,7 @@ pub(super) fn sandbox_check(config: &Config, arg0_paths: &Arg0DispatchPaths) -> 
                         | SetupErrorCode::OrchestratorHelperReportReadFailed
                         | SetupErrorCode::OrchestratorHelperIncomplete
                         | SetupErrorCode::HelperReadAclHelperSpawnFailed => {
-                            "repair the installed agent helpers or ask IT to allow their execution"
+                            "repair the installed Codex helpers or ask IT to allow their execution"
                         }
                         SetupErrorCode::HelperUserProvisionFailed
                         | SetupErrorCode::HelperUsersGroupCreateFailed
@@ -301,19 +296,23 @@ pub(super) fn sandbox_check(config: &Config, arg0_paths: &Arg0DispatchPaths) -> 
                         | SetupErrorCode::HelperUsersFileWriteFailed
                         | SetupErrorCode::HelperSetupMarkerWriteFailed
                         | SetupErrorCode::HelperSandboxLockFailed => {
-                            "rerun elevated setup for the authoritative agent home or ask IT"
+                            "rerun elevated setup for the authoritative Codex home or ask IT"
                         }
                         SetupErrorCode::HelperFirewallComInitFailed
                         | SetupErrorCode::HelperFirewallPolicyAccessFailed
                         | SetupErrorCode::HelperFirewallPolicyIneffective
                         | SetupErrorCode::HelperFirewallRuleCreateOrAddFailed
                         | SetupErrorCode::HelperFirewallRuleVerifyFailed => {
-                            "ask IT to allow the agent sandbox rules in managed Windows Firewall policy"
+                            "ask IT to allow Codex sandbox rules in managed Windows Firewall policy"
+                        }
+                        SetupErrorCode::RegisteredServiceTimedOut
+                        | SetupErrorCode::RegisteredServicePipeClosed => {
+                            "check that the Codex sandbox service is running and let pending setup finish before retrying"
                         }
                         SetupErrorCode::OrchestratorPayloadSerializeFailed
                         | SetupErrorCode::HelperRequestArgsFailed
                         | SetupErrorCode::HelperUnknownError => {
-                            "repair or reinstall the agent CLI from an approved distribution"
+                            "repair or reinstall the Codex CLI from an approved distribution"
                         }
                     };
                     check

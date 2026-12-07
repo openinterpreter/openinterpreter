@@ -24,8 +24,9 @@ fn stadium_declarations_and_references() {
 fn stadiums_with_other_shapes_in_every_direction() {
     let mut cases = Vec::new();
     for direction in ["TD", "BT", "LR", "RL"] {
-        let source =
-            format!("flowchart {direction}; A([请求]) --> B[Work] --> C{{Done?}}; C --> A");
+        let source = format!(
+            "flowchart {direction}; A([\"请求<br>Ready\"]) -- go --> B[Work<br/>next] & C{{\"Done?<br />Retry?\"}}; B -. no .-> C; C <--> A; B --- A; C -.- B; A <-.-> B"
+        );
         let output = render(&source, /*max_width*/ 100).unwrap();
         let width = output.lines().map(UnicodeWidthStr::width).max().unwrap();
         assert_eq!(render(&source, width), Ok(output.clone()));
@@ -36,18 +37,333 @@ fn stadiums_with_other_shapes_in_every_direction() {
 }
 
 #[test]
+fn multiline_edge_labels_in_every_direction() {
+    let mut cases = Vec::new();
+    for direction in ["TD", "BT", "LR", "RL"] {
+        let source = format!(
+            "flowchart {direction}; A[Source] -->|\"one<br/>two\"| B[Target]; A -. retry<br />later .-> C[Other]; C -->|x<br>y| A"
+        );
+        let output = render(&source, /*max_width*/ 100).unwrap();
+        let width = output.lines().map(UnicodeWidthStr::width).max().unwrap();
+        assert_eq!(render(&source, width), Ok(output.clone()));
+        assert_eq!(render(&source, width - 1), Err(RenderError::TooWide));
+        cases.push(format!("{direction}\n{output}"));
+    }
+    for (with_spaces, empty) in [
+        ("one<br> <br>two", "one<br><br>two"),
+        ("   <br>go", "<br>go"),
+    ] {
+        assert_eq!(
+            render(
+                &format!("flowchart TD; A -->|{with_spaces}| B"),
+                /*max_width*/ 100
+            )
+            .unwrap(),
+            render(
+                &format!("flowchart TD; A -->|{empty}| B"),
+                /*max_width*/ 100
+            )
+            .unwrap(),
+        );
+    }
+    assert_snapshot!(cases.join("\n\n"));
+}
+
+#[test]
+fn equivalent_flowchart_forms_preserve_graph() {
+    let quoted = r#"A["Review & confirm;"] -->|"Yes & continue"| B{"Ready?"}
+B --> C(["Checkout"])
+A[Review & confirm;]"#;
+    let unquoted = quoted.replace('"', "");
+    assert_eq!(
+        super::parse::parse("flowchart TD", &quoted.lines().collect::<Vec<_>>()).unwrap(),
+        super::parse::parse("flowchart TD", &unquoted.lines().collect::<Vec<_>>()).unwrap(),
+    );
+    for (infix, pipe) in [
+        ("-- Yes -->", "-->|Yes|"),
+        ("-- \"Yes & continue\" -->", "-->|\"Yes & continue\"|"),
+        ("-. retry .->", "-.->|retry|"),
+    ] {
+        assert_eq!(
+            super::parse::parse("flowchart", &[&format!("A {infix} B --> C")]).unwrap(),
+            super::parse::parse("graph TB", &[&format!("A {pipe} B --> C")]).unwrap(),
+        );
+    }
+    assert_eq!(
+        super::parse::parse("graph", &["A[Input & config] & B -- send --> C & D -.-> E"]).unwrap(),
+        super::parse::parse(
+            "flowchart TD",
+            &[
+                "A[Input & config]",
+                "B",
+                "C",
+                "D",
+                "E",
+                "A -->|send| C",
+                "A -->|send| D",
+                "B -->|send| C",
+                "B -->|send| D",
+                "C -.-> E",
+                "D -.-> E",
+            ]
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        super::parse::parse("flowchart", &["A--- oB", "A-.- xB"])
+            .unwrap()
+            .nodes,
+        super::parse::parse("flowchart", &["A", "oB", "xB"])
+            .unwrap()
+            .nodes,
+    );
+    assert_eq!(
+        super::parse::parse("flowchart", &["A --> B & B"]).unwrap(),
+        super::parse::parse("flowchart TD", &["A --> B", "A --> B"]).unwrap(),
+    );
+    assert_eq!(
+        render(&format!("graph TD; {quoted}"), /*max_width*/ 180).unwrap(),
+        render(&format!("graph TD; {unquoted}"), /*max_width*/ 180).unwrap(),
+    );
+    let source = r#"graph TD;A["chimpansen hoppar ()[]"] -->|"x | y; z"| B{"x < 3?"};"#;
+    let statements = super::syntax::statements(source).unwrap();
+    assert_eq!(
+        super::parse::parse(statements[0], &statements[1..]).unwrap(),
+        super::Graph {
+            nodes: vec![
+                super::Node {
+                    id: "A".into(),
+                    label: "chimpansen hoppar ()[]".into(),
+                    shape: super::Shape::Rectangle,
+                    declared: true,
+                    members: Vec::new(),
+                },
+                super::Node {
+                    id: "B".into(),
+                    label: "x < 3?".into(),
+                    shape: super::Shape::Decision,
+                    declared: true,
+                    members: Vec::new(),
+                },
+            ],
+            edges: vec![super::Edge::directed(
+                /*from*/ 0,
+                /*to*/ 1,
+                "x | y; z".into()
+            )],
+            ..super::Graph::default()
+        }
+    );
+    for (quoted, label) in [
+        (r#"A["(Database)"]"#, "(Database)"),
+        (r#"A["/Input/"]"#, "/Input/"),
+    ] {
+        let graph = super::parse::parse("flowchart TD", &[quoted]).unwrap();
+        assert_eq!(
+            graph.nodes,
+            vec![super::Node {
+                id: "A".to_owned(),
+                label: label.to_owned(),
+                shape: super::Shape::Rectangle,
+                declared: true,
+                members: Vec::new(),
+            }]
+        );
+    }
+}
+
+#[test]
+fn entity_labels_keep_source_fallback() {
+    for entity in ["&amp;", "&#38;", "&#x26;", "#9829;", "#semi;"] {
+        for source in [
+            format!("sequenceDiagram\nA->>B: {entity}"),
+            format!("classDiagram\nclass A {{\n{entity}\n}}"),
+            format!("stateDiagram-v2; A-->B: {entity}"),
+            format!("erDiagram\nA {{\nstring value \"{entity}\"\n}}"),
+            format!("flowchart TD; A[\"{entity}\"]"),
+            format!("flowchart TD; A -->|\"{entity}\"| B"),
+        ] {
+            assert_eq!(
+                render(&source, /*max_width*/ 100),
+                Err(RenderError::Unsupported),
+                "{source:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn flowchart_ampersands_preserve_statement_separators() {
+    let source = "flowchart TD; A[R&D] -->|R&D| B[Review & confirm]; B --> C";
+    assert_eq!(
+        render(&format!("%% &amp;\n{source}"), /*max_width*/ 100),
+        render(&source.replace(';', "\n"), /*max_width*/ 100),
+    );
+    assert!(
+        render(source, /*max_width*/ 100)
+            .unwrap()
+            .contains("Review & confirm")
+    );
+}
+
+#[test]
+fn quoted_flowchart_labels_reject_malformed_and_unsafe_text() {
+    for label in [
+        "\"unfinished",
+        "unfinished\"",
+        "\"embedded\"quote\"",
+        "\"\"",
+        "\"<b>HTML</b>\"",
+        "\"before <b\"",
+        "\"one<br/><b>two</b>\"",
+        "\"one<br class='x'>two\"",
+        "\"one<br/>\t<br/>two\"",
+        "\"\u{1b}\"",
+    ] {
+        for source in [
+            format!("flowchart TD; A[{label}]"),
+            format!("flowchart TD; A -->|{label}| B"),
+            format!("flowchart TD; A -- {label} --> B"),
+        ] {
+            assert_eq!(
+                render(&source, /*max_width*/ 100),
+                Err(RenderError::Unsupported),
+                "{source:?}",
+            );
+        }
+    }
+}
+
+#[test]
 fn branches_merges_and_retry_loop() {
-    let source = "flowchart TD\nA[Checkout] --> B{In stock?}\nB -->|yes| C[Reserve]\nB -->|no| D[Waitlist]\nC --> E{Paid?}\nE -->|yes| F[Ship]\nE -->|no| G[Retry payment]\nG --> E\nD --> H[Notify buyer]\nF --> H";
+    let source = "flowchart TD\nA[\"Go []; &\"] --> B{\"x < 3?\"}\nB -->|\"y|n\"| C[Reserve]\nB -->|no| D[Waitlist]\nC --> E{Paid?}\nE -->|yes| F[Ship]\nE -->|no| G[Retry payment]\nG --> E\nD --> H[Notify buyer]\nF --> H";
     assert_snapshot!(render(source, /*max_width*/ 100).unwrap());
+}
+
+#[test]
+fn flat_subgraphs_and_cross_group_edges() {
+    let body = r#"
+  Z --> A
+  subgraph Old["Old approach"]
+    A[Input] --> B[Output]
+  end
+  subgraph New["New approach"]
+    C[Input] --> D[Output]
+  end
+  B -->|compare| C
+"#;
+    for direction in ["TB", "BT", "LR", "RL"] {
+        let source = format!("flowchart {direction}\n{body}");
+        let output = render(&source, /*max_width*/ 200).unwrap();
+        let width = output.lines().map(UnicodeWidthStr::width).max().unwrap();
+        assert_eq!(render(&source, width - 1), Err(RenderError::TooWide));
+        if direction == "TB" {
+            assert_snapshot!(output);
+        }
+    }
+    assert_eq!(
+        render(
+            "graph; subgraph\tSimple title; A; end",
+            /*max_width*/ 100
+        ),
+        render(
+            r#"graph; subgraph "Simple title"; A; end"#,
+            /*max_width*/ 100
+        ),
+    );
+    assert!(
+        render(
+            r#"graph; subgraph "Old [deprecated]"; A; end"#,
+            /*max_width*/ 100
+        )
+        .unwrap()
+        .contains("Old [deprecated]")
+    );
+    assert!(
+        render(
+            r#"graph; subgraph "G --> H"; A; end"#,
+            /*max_width*/ 100
+        )
+        .unwrap()
+        .contains("G --> H")
+    );
+    let graph = super::parse::parse(
+        "graph",
+        &[
+            "subgraph Old",
+            "A --> C",
+            "end",
+            "subgraph New",
+            "C[Input] --> D",
+            "end",
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        graph
+            .subgraphs
+            .iter()
+            .map(|group| group.nodes.clone())
+            .collect::<Vec<_>>(),
+        vec![vec![0, 1], vec![2]]
+    );
+}
+
+#[test]
+fn invalid_or_unsupported_subgraphs_keep_source() {
+    for source in [
+        "graph; end",
+        "graph; subgraph X; A",
+        "graph; subgraph X; end",
+        "graph; subgraph X; subgraph Y; A; end; end",
+        "graph; subgraph X; A; end; subgraph X; B; end",
+        "graph; subgraph X; A[First]; end; subgraph Y; A[Second]; end",
+        "graph; subgraph X; A; end; X --> A",
+        "graph; subgraph X; direction LR; A; end",
+        "graph; subgraph G --> H; A; end",
+        "graph; subgraph G -.-> H; A; end",
+        "graph; subgraph G ==> H; A; end",
+        "graph; subgraph G ~~~ H; A; end",
+        r#"graph; subgraph "`**Old**`"; A; end"#,
+        "graph; subgraph Old approach; A; end; subGraph0 --> B",
+    ] {
+        assert_eq!(
+            render(source, /*max_width*/ 100),
+            Err(RenderError::Unsupported),
+            "{source}"
+        );
+    }
 }
 
 #[test]
 fn rejects_partial_or_unsupported_input() {
     for source in [
-        "flowchart TD; subgraph X; A; end",
+        "flowchart TD; P --> Q; A[(Database)]",
+        "flowchart TD; P --> Q; A[/Input/]",
+        r"flowchart TD; P --> Q; A[\Output\]",
+        r"flowchart TD; P --> Q; A[/Trapezoid\]",
+        r"flowchart TD; P --> Q; A[\Inverse/]",
+        "flowchart TD; P --> Q; A[[Subroutine]]",
+        "flowchart TD; P --> Q; A{{Hexagon}}",
+        r#"flowchart TD; P --> Q; A["`hello **world**`"]"#,
+        r#"flowchart TD; P --> Q; A{"`Decision`"}"#,
+        r#"flowchart TD; P --> Q; A(["`Stadium`"])"#,
+        r#"flowchart TD; P --> Q; A -->|"`Caption`"| B"#,
         "flowchart TD; A --> B; garbage syntax",
-        "flowchart TD; A -.-> B",
-        "flowchart TD; A & B --> C",
+        "flowchart TD; A --> B &",
+        "flowchart TD; A && B",
+        "flowchart TD; A -- Yes B",
+        "flowchart TD; A -. retry --> B",
+        "flowchart TD; A ==> B",
+        "flowchart TD; A -- hello --- B --> C",
+        "flowchart TD; A -. hello .- B -.-> C",
+        "flowchart TD; A -- hello ----> B",
+        "flowchart TD; A -. hello ..-> B",
+        "flowchart TD; A -- hello o--> B",
+        "flowchart TD; A --oB --> C",
+        "flowchart TD; A -. hello -.-> B",
+        "flowchart TD; A---oB",
+        "flowchart TD; A-.-xB",
         "flowchart TD; A[one]; A[two]",
         "flowchart TD; A[<b>HTML</b>]",
         "flowchart TD; A[&#27;]",
@@ -72,10 +388,9 @@ fn rejects_partial_or_unsupported_input() {
         "flowchart TD; A([same]); A[same]",
         "flowchart TD; A{same}; A([same])",
         "flowchart TD; A -->|unclosed B",
-        "flowchart TD; A[\"quoted\"]",
-        "flowchart TD; A[foo;bar]",
         "flowchart TD; A[لا]",
         "flowchart TD; A -->|yes┐| B",
+        "flowchart TD; A[<br/><br />]",
     ] {
         assert_eq!(
             render(source, /*max_width*/ 100),
@@ -87,10 +402,19 @@ fn rejects_partial_or_unsupported_input() {
 
 #[test]
 fn source_graph_and_width_limits() {
+    let grouped = "A & B & C & D --> E & F & G & H & I & J";
+    assert!(render(&format!("graph; {grouped}"), /*max_width*/ 200).is_ok());
     for source in [
         " ".repeat(16 * 1024 + 1),
         format!("graph TD; A[{}]", "x".repeat(41)),
+        format!("graph; A -- {} --> B", "x".repeat(41)),
+        format!("graph; A --> E; {grouped}"),
+        format!("graph; {} --> B", ["A"; 25].join(" & ")),
+        format!("graph TD; A[\"{}\"]", "[]".repeat(21)),
         format!("graph TD; A([{}])", "x".repeat(41)),
+        format!("graph TD; A[\"ok<br />{}\"]", "界".repeat(21)),
+        format!("graph TD; A -->|\"ok<br />{}\"| B", "界".repeat(21)),
+        format!("graph TD; A -->|\"one<br>{}<br>two\"| B", " ".repeat(41)),
         format!(
             "graph TD; {}",
             (0..17).map(|n| format!("N{n};")).collect::<String>()
@@ -99,13 +423,23 @@ fn source_graph_and_width_limits() {
     ] {
         assert_eq!(render(&source, /*max_width*/ 200), Err(RenderError::Limit));
     }
-    let output = render("graph TD; A --> B", /*max_width*/ 100).unwrap();
-    let width = output.lines().map(UnicodeWidthStr::width).max().unwrap();
-    assert_eq!(render("graph TD; A --> B", width), Ok(output));
-    assert_eq!(
-        render("graph TD; A --> B", width - 1),
-        Err(RenderError::TooWide)
-    );
+    for source in [
+        format!(
+            "graph LR; A[\"{}<br/>{}\"] --> B[Done]",
+            "界".repeat(20),
+            "x".repeat(40)
+        ),
+        format!(
+            "graph LR; A -->|\"{}<br/>{}\"| B",
+            "界".repeat(20),
+            "x".repeat(40)
+        ),
+    ] {
+        let output = render(&source, /*max_width*/ 100).unwrap();
+        let width = output.lines().map(UnicodeWidthStr::width).max().unwrap();
+        assert_eq!(render(&source, width), Ok(output));
+        assert_eq!(render(&source, width - 1), Err(RenderError::TooWide));
+    }
     assert_eq!(
         render("graph TD; A", /*max_width*/ 0),
         Err(RenderError::TooWide)
@@ -250,3 +584,6 @@ fn semantic_spans_distinguish_labels_from_matching_endpoint_glyphs() {
         assert_eq!(ports, vec![Role::Node, Role::Node]);
     }
 }
+
+#[path = "families_tests.rs"]
+mod families_tests;

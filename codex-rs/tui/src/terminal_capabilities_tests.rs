@@ -1,0 +1,110 @@
+#![cfg(test)]
+
+use super::images::tests::terminal_info_for_test;
+use super::live_palette_supported;
+use codex_terminal_detection::Multiplexer;
+use codex_terminal_detection::TerminalName;
+use pretty_assertions::assert_eq;
+
+#[test]
+fn live_palette_requires_a_supported_direct_local_terminal() {
+    let term = "xterm-256color";
+    let tmux = Some(Multiplexer::Tmux { version: None });
+    let zellij = Some(Multiplexer::Zellij { version: None });
+    for (name, multiplexer, term, ssh, expected) in [
+        (TerminalName::Ghostty, None, term, false, true),
+        (TerminalName::Rex, None, term, false, true),
+        (TerminalName::Kitty, None, term, false, true),
+        (TerminalName::Iterm2, None, term, false, false),
+        (TerminalName::Unknown, None, term, false, false),
+        (TerminalName::Ghostty, None, term, true, false),
+        (TerminalName::Ghostty, tmux, term, false, false),
+        (TerminalName::Ghostty, zellij, term, false, false),
+        (TerminalName::Ghostty, None, "screen-256color", false, false),
+        (TerminalName::Ghostty, None, "tmux-256color", false, false),
+        (TerminalName::Ghostty, None, "dumb", false, false),
+    ] {
+        let terminal =
+            terminal_info_for_test(name, multiplexer, /*term_program*/ None, Some(term));
+        assert_eq!(
+            live_palette_supported(&terminal, Some(term), ssh),
+            expected,
+            "{terminal:?}, ssh={ssh}"
+        );
+    }
+}
+
+#[test]
+fn wsl_image_hint_avoids_altgr_when_the_terminal_probe_is_inconclusive() {
+    use super::keyboard_modes::VscodeDetection;
+    use crate::key_hint;
+    use crossterm::event::KeyCode;
+
+    let key = KeyCode::Char('v');
+    for (host, hint) in [
+        (None, key_hint::ctrl(key)),
+        (Some(VscodeDetection::Other), key_hint::ctrl_alt(key)),
+        (Some(VscodeDetection::VsCode), key_hint::alt(key)),
+        (Some(VscodeDetection::Unknown), key_hint::alt(key)),
+    ] {
+        assert_eq!(super::image_paste_shortcut_for(host), hint, "{host:?}");
+    }
+}
+
+#[test]
+fn hc_clipboard_routing() {
+    use super::ClipboardCopyMode::ClientBuffer;
+    use super::ClipboardCopyMode::FallbackOsc52;
+    use super::ClipboardCopyMode::Osc52;
+    use super::ClipboardCopyMode::PreferTerminal;
+
+    const CHILD: &str = "CODEX_TEST_HC_CLIPBOARD_CASE";
+    let hc = ("HC_TERMINAL_ID", "local");
+    let empty = ("HC_TERMINAL_ID", "");
+    let cases = [
+        (&[][..], FallbackOsc52, false),
+        (&[empty], FallbackOsc52, false),
+        (&[hc], Osc52, false),
+        (&[empty, ("HERDR_ENV", "1")], Osc52, false),
+        (&[empty, ("TERM_PROGRAM", "rex")], Osc52, false),
+        (&[hc, ("SSH_CONNECTION", "test")], Osc52, true),
+        (&[hc, ("TMUX", "test")], ClientBuffer, false),
+        (
+            &[
+                hc,
+                ("TERM_PROGRAM", "vscode"),
+                ("REMOTE_CONTAINERS", "true"),
+            ],
+            PreferTerminal {
+                native_for_large_copies: false,
+                client_buffer: false,
+            },
+            false,
+        ),
+    ];
+
+    if let Ok(index) = std::env::var(CHILD) {
+        let (_, mode, ssh) = cases[index.parse::<usize>().unwrap()];
+        let capabilities = super::ClipboardCapabilities::detect();
+        assert_eq!(capabilities.copy_mode, mode);
+        assert_eq!(capabilities.forwarded_x11, ssh);
+        assert_eq!(super::is_ssh_session(), ssh);
+        return;
+    }
+
+    // Terminal identity is cached per process.
+    for (index, (env, _, _)) in cases.into_iter().enumerate() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal_capabilities::tests::hc_clipboard_routing",
+            ])
+            .env_clear()
+            .env("DISPLAY", ":synthetic")
+            .env(CHILD, index.to_string())
+            .envs(env.iter().copied())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{env:?}");
+    }
+}

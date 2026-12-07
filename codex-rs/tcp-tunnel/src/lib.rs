@@ -1,10 +1,7 @@
-//! Loopback TCP forwarding through an HTTP/3 CONNECT proxy.
-//! Bearer credentials and optional proxy-specific metadata enter only via stdin.
-//! The listener survives transport loss; individual TCP streams are never replayed.
-use std::io::BufRead;
-use std::io::Write;
-use std::net::IpAddr;
+//! One SSH-owned, authenticated tunnel to a verified Cloud Portals gateway.
+use std::fmt;
 use std::net::SocketAddr;
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,7 +9,6 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
-use anyhow::bail;
 use anyhow::ensure;
 use bytes::Buf;
 use bytes::Bytes;
@@ -21,50 +17,95 @@ use http::HeaderMap;
 use http::HeaderValue;
 use http::Method;
 use http::Request;
+use http::StatusCode;
 use http::Uri;
 use http::header;
 use http::uri::Authority;
-use quinn::crypto::rustls::QuicClientConfig;
+use tokio::io::AsyncRead;
 use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
-use tokio::net::TcpStream;
-use tokio::sync::mpsc;
-use tokio::sync::oneshot;
-use tokio::sync::watch;
 use url::Host;
 use url::Url;
 
-mod control;
+mod http2;
+mod ssh;
+mod tcp;
+mod transport;
+mod websocket;
 
-use control::read_auth_token;
-use control::read_connect_headers;
+pub use ssh::run_ssh_proxy;
+pub use ssh::run_ssh_proxy_from_file;
 
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_FIELD_SECTION_SIZE: u64 = 64 * 1024;
+const MAX_TOKEN_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, ClapArgs)]
 pub struct Args {
-    /// HTTPS origin of the HTTP/3 proxy.
+    /// Verified HTTPS gateway origin.
+    #[arg(long, default_value = ssh::PUBLIC_GATEWAY)]
+    pub proxy_url: Url,
+    /// Canonical Cloud environment ID.
+    #[arg(long, required_unless_present = "target", conflicts_with = "target")]
+    environment_id: Option<String>,
+    /// Published SSH port.
+    #[arg(long, requires = "environment_id")]
+    port: Option<NonZeroU16>,
+    /// ERS-issued legacy CONNECT authority; requires a private token file.
+    #[arg(long, requires = "token_file", conflicts_with = "environment_id")]
+    target: Option<SocketAddr>,
+    /// One-use bearer in a private file, supplied by Desktop. Never read from SSH stdin.
     #[arg(long)]
-    proxy_url: Url,
-    /// File containing one exact approved HTTPS proxy origin per line.
-    #[arg(long)]
-    proxy_origins_file: PathBuf,
-    /// CONNECT target authority, including a nonzero port.
-    #[arg(long)]
-    target: String,
-    #[arg(long, default_value = "127.0.0.1:0")]
-    listen_addr: SocketAddr,
-    /// Read the initial bearer from stdin.
-    #[arg(long, default_value_t = false)]
-    auth_token_stdin: bool,
-    /// Read replacement bearers from stdin and stop when the controlling pipe closes.
-    #[arg(long, requires = "auth_token_stdin")]
-    auth_token_updates_stdin: bool,
-    /// Read a JSON list of extension-header name/value pairs before the first bearer.
-    #[arg(long, requires = "auth_token_stdin")]
-    connect_headers_stdin: bool,
+    pub token_file: Option<PathBuf>,
+    /// Select the tunnel transport. WebSocket requires native OAuth.
+    #[arg(long, value_enum, default_value_t = transport::Mode::Auto)]
+    transport: transport::Mode,
 }
+
+#[derive(Debug)]
+enum SetupError {
+    Timeout,
+    Rejected(StatusCode),
+    ConnectBlocked(StatusCode),
+    UpgradeRejected(StatusCode),
+}
+impl SetupError {
+    fn connect_rejection<B>(response: &http::Response<B>) -> Self {
+        let status = response.status();
+        // An ordinary 403 is an admission decision. Only retry an unsupported
+        // method or the recognizable intermediary block response.
+        if matches!(
+            status,
+            StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) || (status == StatusCode::FORBIDDEN
+            && response
+                .headers()
+                .get(header::SERVER)
+                .is_some_and(|v| v.as_bytes().starts_with(b"Zscaler/")))
+        {
+            Self::ConnectBlocked(status)
+        } else {
+            Self::Rejected(status)
+        }
+    }
+}
+impl fmt::Display for SetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("SSH tunnel setup timed out"),
+            Self::UpgradeRejected(status) => write!(
+                f,
+                "WebSocket upgrade rejected with status {}",
+                status.as_u16()
+            ),
+            Self::Rejected(status) | Self::ConnectBlocked(status) => {
+                write!(f, "CONNECT rejected with status {}", status.as_u16())
+            }
+        }
+    }
+}
+impl std::error::Error for SetupError {}
 
 #[derive(Debug, PartialEq, Eq)]
 struct ProxyTarget {
@@ -72,26 +113,25 @@ struct ProxyTarget {
     port: u16,
     authority: String,
 }
-
-struct TunnelHeaders {
-    auth: watch::Receiver<HeaderValue>,
-    connect: HeaderMap,
-}
-
 struct ProxyConnection {
-    endpoint: quinn::Endpoint,
-    quic: quinn::Connection,
+    _endpoint: quinn::Endpoint,
+    _quic: quinn::Connection,
     connection: h3::client::Connection<h3_quinn::Connection, Bytes>,
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
 }
 
-enum ProxyClosure {
-    Draining,
-    Closed(anyhow::Error),
-}
-
 impl ProxyTarget {
-    fn parse(proxy_url: &Url, trusted_origins: &[String], target: &str) -> Result<Self> {
+    fn request(&self, mut headers: HeaderMap, bearer: HeaderValue) -> Result<Request<()>> {
+        let mut request = Request::builder()
+            .method(Method::CONNECT)
+            .uri(Uri::builder().authority(self.authority.as_str()).build()?)
+            .body(())?;
+        headers.insert(header::AUTHORIZATION, bearer);
+        *request.headers_mut() = headers;
+        Ok(request)
+    }
+
+    fn parse(proxy_url: &Url, trusted_origins: &[impl AsRef<str>], target: &str) -> Result<Self> {
         ensure!(proxy_url.scheme() == "https", "proxy URL must use HTTPS");
         ensure!(
             proxy_url.username().is_empty()
@@ -101,8 +141,11 @@ impl ProxyTarget {
                 && proxy_url.path() == "/",
             "proxy URL must be an HTTPS origin"
         );
+        let origin = proxy_url.origin().ascii_serialization();
         ensure!(
-            trusted_origins.contains(&proxy_url.origin().ascii_serialization()),
+            trusted_origins
+                .iter()
+                .any(|trusted| trusted.as_ref() == origin),
             "proxy URL origin is not trusted"
         );
         let host = match proxy_url.host().context("proxy URL has no host")? {
@@ -127,60 +170,7 @@ impl ProxyTarget {
     }
 }
 
-fn parse_trusted_origins(origins: &str) -> Result<Vec<String>> {
-    let trusted_origins = origins
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let origin = Url::parse(line).context("invalid trusted proxy origin")?;
-            ensure!(
-                origin.scheme() == "https"
-                    && origin.username().is_empty()
-                    && origin.password().is_none()
-                    && origin.query().is_none()
-                    && origin.fragment().is_none()
-                    && origin.path() == "/"
-                    && line == origin.origin().ascii_serialization(),
-                "trusted proxy origins must be exact HTTPS origins"
-            );
-            Ok(line.to_owned())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    ensure!(!trusted_origins.is_empty(), "no trusted proxy origins");
-    Ok(trusted_origins)
-}
-
-#[cfg(test)]
-#[path = "lib_tests.rs"]
-mod tests;
-
-pub async fn run(args: Args) -> Result<()> {
-    ensure!(args.auth_token_stdin, "--auth-token-stdin is required");
-    ensure!(
-        args.listen_addr.ip().is_loopback(),
-        "listener must be loopback"
-    );
-    let origins = std::fs::read_to_string(&args.proxy_origins_file)
-        .context("reading trusted proxy origins")?;
-    let trusted_origins = parse_trusted_origins(&origins)?;
-    let target = ProxyTarget::parse(&args.proxy_url, &trusted_origins, &args.target)?;
-    let (metadata, mut tokens) = control_input(
-        std::io::BufReader::new(std::io::stdin()),
-        args.connect_headers_stdin,
-    )?;
-    let connect = metadata.await.context("CONNECT metadata input closed")??;
-    let initial_auth = tokens
-        .recv()
-        .await
-        .context("MASQUE credential input closed")??
-        .context("empty MASQUE token")?;
-    let (updates, auth) = watch::channel(initial_auth);
-    let headers = TunnelHeaders { auth, connect };
-
-    let listener = TcpListener::bind(args.listen_addr)
-        .await
-        .context("binding loopback listener")?;
+fn tls_config() -> Result<rustls::ClientConfig> {
     let native = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(native.certs);
@@ -189,272 +179,65 @@ pub async fn run(args: Args) -> Result<()> {
         "no native TLS roots: {:?}",
         native.errors
     );
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+    Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
-    .with_no_client_auth();
-    tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    config.transport_config(Arc::new(transport));
-    let (ready, readiness) = oneshot::channel();
-    let tunnel = async move {
-        let connected = ProxyConnection::connect(&target, &config).await?;
-        // The line is the caller readiness contract, including the assigned port.
-        writeln!(std::io::stdout(), "LISTENING {}", listener.local_addr()?)?;
-        std::io::stdout().flush()?;
-        let _ = ready.send(());
-        serve(listener, target, config, headers, connected).await
-    };
-    if args.auth_token_updates_stdin {
-        tokio::select! {
-            result = tunnel => result,
-            result = update_auth_tokens(&mut tokens, updates, readiness, std::io::stdout()) => result,
-        }
-    } else {
-        tunnel.await
-    }
-}
-
-type TokenStream = mpsc::Receiver<Result<Option<HeaderValue>>>;
-
-async fn update_auth_tokens(
-    tokens: &mut TokenStream,
-    updates: watch::Sender<HeaderValue>,
-    readiness: oneshot::Receiver<()>,
-    mut output: impl Write,
-) -> Result<()> {
-    let mut readiness = Some(readiness);
-    while let Some(result) = tokens.recv().await {
-        let Some(token) = result? else {
-            break;
-        };
-        updates.send_replace(token);
-        if let Some(readiness) = readiness.take() {
-            readiness.await.context("MASQUE tunnel did not start")?;
-        }
-        writeln!(output, "AUTH_UPDATED")?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
-fn control_input(
-    mut reader: impl BufRead + Send + 'static,
-    connect_headers_stdin: bool,
-) -> Result<(oneshot::Receiver<Result<HeaderMap>>, TokenStream)> {
-    let (metadata, initial_metadata) = oneshot::channel();
-    let (send, tokens) = mpsc::channel(1);
-    // Tokio's blocking stdin can prevent runtime shutdown after a proxy startup failure.
-    std::thread::Builder::new()
-        .name("masque-credentials".to_owned())
-        .spawn(move || {
-            let headers = if connect_headers_stdin {
-                read_connect_headers(&mut reader)
-            } else {
-                Ok(HeaderMap::new())
-            };
-            let valid = headers.is_ok();
-            let _ = metadata.send(headers);
-            if !valid {
-                return;
-            }
-            loop {
-                let token = read_auth_token(&mut reader);
-                let finished = !matches!(&token, Ok(Some(_)));
-                if send.blocking_send(token).is_err() || finished {
-                    break;
-                }
-            }
-        })
-        .context("starting MASQUE credential input")?;
-    Ok((initial_metadata, tokens))
+    .with_no_client_auth())
 }
 
 impl ProxyConnection {
     async fn connect(target: &ProxyTarget, config: &quinn::ClientConfig) -> Result<Self> {
-        tokio::time::timeout(PROXY_CONNECT_TIMEOUT, async {
-            let mut last_error = "MASQUE proxy resolved to no addresses".to_owned();
-            for peer in tokio::net::lookup_host((target.host.as_str(), target.port)).await? {
-                let bind = match peer.ip() {
-                    IpAddr::V4(_) => "0.0.0.0:0",
-                    IpAddr::V6(_) => "[::]:0",
+        for peer in tokio::net::lookup_host((target.host.as_str(), target.port)).await? {
+            let attempt = async {
+                let bind = if peer.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
                 };
-                let mut endpoint = match quinn::Endpoint::client(bind.parse()?) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        last_error = error.to_string();
-                        continue;
-                    }
-                };
+                let mut endpoint = quinn::Endpoint::client(bind.parse()?)?;
                 endpoint.set_default_client_config(config.clone());
-                let connecting = match endpoint.connect(peer, &target.host) {
-                    Ok(connecting) => connecting,
-                    Err(error) => {
-                        last_error = error.to_string();
-                        continue;
-                    }
-                };
-                let quic = match tokio::time::timeout(Duration::from_secs(5), connecting).await {
-                    Ok(Ok(quic)) => quic,
-                    Ok(Err(error)) => {
-                        last_error = error.to_string();
-                        continue;
-                    }
-                    Err(_) => {
-                        last_error = "QUIC handshake timed out".to_owned();
-                        continue;
-                    }
-                };
-                let (connection, sender) = match h3::client::builder()
-                    .enable_extended_connect(true)
+                let quic = endpoint.connect(peer, &target.host)?.await?;
+                let (connection, sender) = h3::client::builder()
+                    .max_field_section_size(MAX_FIELD_SECTION_SIZE)
                     .build(h3_quinn::Connection::new(quic.clone()))
-                    .await
-                {
-                    Ok(connection) => connection,
-                    Err(error) => {
-                        last_error = error.to_string();
-                        continue;
-                    }
-                };
-                return Ok(Self {
-                    endpoint,
-                    quic,
+                    .await?;
+                Ok::<_, anyhow::Error>(Self {
+                    _endpoint: endpoint,
+                    _quic: quic,
                     connection,
                     sender,
-                });
-            }
-            bail!("QUIC handshake failed: {last_error}");
-        })
-        .await
-        .context("connecting to MASQUE proxy timed out")?
-    }
-}
-
-async fn serve(
-    listener: TcpListener,
-    target: ProxyTarget,
-    config: quinn::ClientConfig,
-    headers: TunnelHeaders,
-    mut connected: ProxyConnection,
-) -> Result<()> {
-    loop {
-        let ProxyConnection {
-            endpoint,
-            quic,
-            mut connection,
-            sender,
-        } = connected;
-        let mut driver = tokio::spawn(async move { connection.wait_idle().await });
-        let (draining, mut drain_started) = mpsc::channel(1);
-        let failure = loop {
-            tokio::select! {
-                incoming = listener.accept() => {
-                    let (socket, _) = incoming?;
-                    let mut sender = sender.clone();
-                    let draining = draining.clone();
-                    let mut request = Request::builder().method(Method::CONNECT)
-                        .uri(Uri::builder().authority(target.authority.as_str()).build()?)
-                        .body(())?;
-                    *request.headers_mut() = headers.connect.clone();
-                    request.headers_mut().insert(header::AUTHORIZATION, headers.auth.borrow().clone());
-                    tokio::spawn(async move {
-                        if let Err(error) = bridge(socket, &mut sender, request, draining).await {
-                            eprintln!("MASQUE TCP connection failed: {error:#}");
-                        }
-                    });
-                }
-                _ = drain_started.recv() => break ProxyClosure::Draining,
-                closed = &mut driver => break ProxyClosure::Closed(match closed {
-                    Ok(error) => anyhow!("MASQUE HTTP/3 connection closed: {error}"),
-                    Err(error) => anyhow!("MASQUE HTTP/3 driver stopped: {error}"),
-                }),
-                closed = quic.closed() => break ProxyClosure::Closed(anyhow!(closed).context("MASQUE QUIC connection closed")),
-            }
-        };
-        drop(sender);
-        match failure {
-            ProxyClosure::Draining => {
-                eprintln!("MASQUE HTTP/3 proxy is draining; reconnecting");
-                // A refused new CONNECT is not replayed. Accepted streams keep their old transport.
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = &mut driver => {},
-                        _ = quic.closed() => driver.abort(),
-                    }
-                    drop(endpoint);
-                });
-            }
-            ProxyClosure::Closed(error) => {
-                driver.abort();
-                quic.close(/*error_code*/ 0_u8.into(), b"reconnecting");
-                drop(endpoint);
-                eprintln!("MASQUE proxy connection lost; reconnecting: {error:#}");
-            }
-        }
-
-        let mut retry_delay = Duration::from_secs(1);
-        loop {
-            let result = {
-                let attempt = async {
-                    tokio::time::sleep(rand::random_range(retry_delay / 2..=retry_delay)).await;
-                    ProxyConnection::connect(&target, &config).await
-                };
-                tokio::pin!(attempt);
-                loop {
-                    tokio::select! {
-                        incoming = listener.accept() => {
-                            // Offline local connections fail promptly; their traffic is never queued or replayed.
-                            let (socket, _) = incoming?;
-                            drop(socket);
-                        }
-                        result = &mut attempt => break result,
-                    }
-                }
+                })
             };
-            match result {
-                Ok(reconnected) => {
-                    connected = reconnected;
-                    break;
-                }
-                Err(error) => {
-                    eprintln!("MASQUE proxy reconnect failed: {error:#}");
-                    retry_delay = (retry_delay * 2).min(Duration::from_secs(15));
-                }
+            if let Ok(Ok(connection)) = tokio::time::timeout(Duration::from_secs(5), attempt).await
+            {
+                return Ok(connection);
             }
         }
+        Err(anyhow!("HTTP/3 proxy connection failed"))
     }
 }
 
-async fn bridge(
-    mut socket: TcpStream,
-    sender: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    request: Request<()>,
-    draining: mpsc::Sender<()>,
-) -> Result<()> {
-    let mut stream = match sender.send_request(request).await {
-        Ok(stream) => stream,
-        Err(error) => {
-            if matches!(error, h3::error::StreamError::RemoteClosing { .. }) {
-                let _ = draining.try_send(());
-            }
-            return Err(error).context("sending CONNECT");
-        }
-    };
-    let status = stream
+type H3Stream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+
+async fn check_h3_response(stream: &mut H3Stream) -> Result<()> {
+    let response = stream
         .recv_response()
         .await
-        .context("receiving CONNECT response")?
-        .status();
-    if !status.is_success() {
-        bail!("MASQUE CONNECT rejected with status {}", status.as_u16());
+        .context("receiving CONNECT response")?;
+    if !response.status().is_success() {
+        return Err(SetupError::connect_rejection(&response).into());
     }
+    Ok(())
+}
+
+async fn bridge_h3_stream(
+    mut local_read: impl AsyncRead + Unpin,
+    mut local_write: impl AsyncWrite + Unpin,
+    stream: H3Stream,
+) -> Result<()> {
     let (mut send, mut recv) = stream.split();
-    let (mut local_read, mut local_write) = socket.split();
     let upload = async {
         let mut buffer = vec![0; 64 * 1024];
         loop {
@@ -474,10 +257,17 @@ async fn bridge(
                 local_write.write_all(chunk).await?;
                 data.advance(chunk.len());
             }
+            local_write.flush().await?;
         }
         local_write.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    tokio::pin!(upload, download);
+    tokio::select! {
+        result = &mut upload => { result?; download.await }
+        result = &mut download => {
+            result?;
+            Ok(())
+        }
+    }
 }

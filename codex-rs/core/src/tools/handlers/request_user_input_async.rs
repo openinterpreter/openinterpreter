@@ -1,3 +1,5 @@
+use super::request_user_input_spec::AsyncUserToolNamespace;
+use super::request_user_input_spec::REQUEST_USER_INPUT_ASYNC_TOOL_NAME as TOOL_NAME;
 use crate::function_tool::FunctionCallError;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -19,10 +21,10 @@ use codex_tools::ToolSpec;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-const TOOL_NAME: &str = "request_user_input_async";
-
 pub struct RequestUserInputAsyncHandler {
+    pub(in crate::tools) namespace: AsyncUserToolNamespace,
     pub description: String,
+    pub parameters: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +35,7 @@ struct RequestUserInputAsyncArgs {
 
 impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
     fn tool_name(&self) -> ToolName {
-        ToolName::plain(TOOL_NAME)
+        self.namespace.tool_name(TOOL_NAME)
     }
 
     fn spec(&self) -> ToolSpec {
@@ -59,25 +61,33 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
         );
         questions.min_items = Some(1);
         let properties = BTreeMap::from([("questions".to_string(), questions)]);
+        let mut parameters = JsonSchema::object(
+            properties,
+            Some(vec!["questions".to_string()]),
+            /*additional_properties*/ Some(false.into()),
+        );
+        if let Some(parameters_override) = &self.parameters {
+            match codex_tools::parse_catalog_tool_parameters(parameters_override) {
+                Ok(schema) => parameters = schema,
+                Err(reason) => tracing::warn!(
+                    tool = TOOL_NAME,
+                    reason,
+                    "Invalid catalog tool parameters; using bundled parameters"
+                ),
+            }
+        }
 
-        ToolSpec::Function(ResponsesApiTool {
+        self.namespace.spec(ResponsesApiTool {
             name: TOOL_NAME.to_string(),
             description: self.description.clone(),
             strict: false,
             defer_loading: None,
-            parameters: JsonSchema::object(
-                properties,
-                Some(vec!["questions".to_string()]),
-                /*additional_properties*/ Some(false.into()),
-            ),
+            parameters,
             output_schema: None,
         })
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolInvocation {
                 session,
@@ -117,7 +127,8 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputAsyncHandler {
             }
 
             let item = TurnItem::AgentMessage(AgentMessageItem {
-                id: call_id,
+                moderation: None,
+                id: call_id.into(),
                 content: vec![AgentMessageContent::Text {
                     text: messages.join("\n\n"),
                 }],

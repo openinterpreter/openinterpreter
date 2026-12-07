@@ -1,80 +1,77 @@
-//! Owns sync reviewer checkpoint and invalidation policy for both context modes.
-//! Legacy may keep its existing transcript; thread-owned mode requires current parent context.
+//! Selects authoritative root evidence and its reviewer reuse version.
 
-use codex_features::Feature;
-use codex_protocol::models::ResponseItem;
+use crate::GuardianRootSnapshot;
+use crate::agent::host::AgentRuntimeServices;
+use codex_guardian_reviewer::ReviewContextPolicy;
+use codex_guardian_reviewer::ReviewDeadline;
+use codex_protocol::SessionId;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result;
 
 use crate::codex_thread::GuardianAuthorizationVersion;
-use crate::config::ManagedFeatures;
-use crate::context::GuardianContextMode;
-use crate::context_manager::ContextManager;
 use crate::session::session::Session;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReviewContextPolicy {
-    Legacy,
-    LegacyWithCheckpointReuse,
-    ThreadOwned,
-}
-
-impl ReviewContextPolicy {
-    pub(super) fn for_context(mode: GuardianContextMode, features: &ManagedFeatures) -> Self {
-        match mode {
-            GuardianContextMode::ThreadOwned => Self::ThreadOwned,
-            GuardianContextMode::Legacy
-                if features.enabled(Feature::GuardianReuseParentCompaction) =>
-            {
-                Self::LegacyWithCheckpointReuse
-            }
-            GuardianContextMode::Legacy => Self::Legacy,
+impl Session {
+    pub(crate) fn host_guardian_context(&self) -> Option<&dyn crate::AgentGuardianContext> {
+        if let AgentRuntimeServices::Host(services) = &self.agent_runtime
+            && self.session_id() != SessionId::from(self.thread_id)
+        {
+            services.guardian_context.as_deref()
+        } else {
+            None
         }
     }
 
-    pub(super) async fn root_authorization_version(
-        self,
-        session: &Session,
-    ) -> Option<GuardianAuthorizationVersion> {
-        if self != Self::ThreadOwned {
-            return None;
+    pub(crate) async fn guardian_root_snapshot(&self) -> Result<Option<GuardianRootSnapshot>> {
+        if let Some(provider) = self.host_guardian_context() {
+            let (deadline, cancel) = match codex_guardian_reviewer::root_evidence_limits() {
+                Some(limits) => limits,
+                // Background scoring and prewarm can run outside an approval.
+                None => (
+                    ReviewDeadline::from_timeout(self.get_config().await.guardian_review_timeout),
+                    self.history_reset().await.1,
+                ),
+            };
+            let snapshot = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CodexErr::TurnAborted),
+                _ = deadline.wait() => return Err(CodexErr::Timeout),
+                result = provider.root_snapshot() => result
+                    .map_err(|_| CodexErr::Fatal("Guardian root evidence unavailable".to_owned()))?,
+            };
+            if SessionId::from(snapshot.root_thread_id) != self.session_id()
+                || snapshot.authorization_version.root_runtime_id.is_none()
+                || snapshot.request_candidates.is_none()
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "Guardian evidence requires the session root ID, root runtime ID and request candidates"
+                        .into(),
+                ));
+            }
+            return Ok(Some(snapshot));
         }
-        session
+        Ok(self
             .services
             .agent_control
-            .root_user_authorization(session.thread_id)
-            .await
-            .map(|snapshot| snapshot.authorization_version)
+            .get_guardian_package(self.thread_id)
+            .await)
     }
+}
 
-    pub(super) fn parent_compaction(
-        self,
-        history: &ContextManager,
-        reviewer_compaction_hash: Option<&str>,
-    ) -> anyhow::Result<Option<ResponseItem>> {
-        let strict = self == Self::ThreadOwned;
-        if self == Self::Legacy {
-            return Ok(None);
-        }
-        let Some(checkpoint) =
-            codex_history::CompactionCheckpoint::latest(history.annotated_items())
-        else {
-            return Ok(None);
-        };
-        let valid = checkpoint.is_usable();
-        if !valid && !strict {
-            return Ok(None);
-        }
-        anyhow::ensure!(
-            valid,
-            "parent compaction checkpoint is unusable for Guardian review"
-        );
-        if strict {
-            // A resumed parent may now use a different model. Compare the actual
-            // checkpoint producer with the selected reviewer, not the live parent model.
-            anyhow::ensure!(
-                checkpoint.is_compatible_with(reviewer_compaction_hash),
-                "parent compaction checkpoint is incompatible with the Guardian review model or its compatibility is unknown"
-            );
-        }
-        Ok(Some(checkpoint.item.clone()))
+pub(super) async fn root_review_version(
+    policy: ReviewContextPolicy,
+    session: &Session,
+) -> Result<Option<(GuardianAuthorizationVersion, u64)>> {
+    if matches!(
+        policy,
+        ReviewContextPolicy::Legacy | ReviewContextPolicy::LegacyWithCheckpointReuse
+    ) {
+        return Ok(None);
     }
+    Ok(session.guardian_root_snapshot().await?.map(|snapshot| {
+        (
+            snapshot.authorization_version,
+            snapshot.review_context_revision,
+        )
+    }))
 }

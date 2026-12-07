@@ -41,6 +41,8 @@ impl McpServerContributor<Config> for AppsServer {
             vec![McpServerContribution::HostedApps {
                 config: Box::new(config),
                 protocol_mode: None,
+                request_hook: None,
+                auth_provider: None,
             }]
         })
     }
@@ -221,7 +223,7 @@ pub(super) async fn connector_exposure_requests(
         .unwrap_or_default();
     assert_eq!(
         exec_description.contains(&format!("{namespace}__lookup(")),
-        case.expect_exec && case.mode == ToolMode::CodeModeOnly
+        case.expect_exec && !case.expect_direct
     );
     assert!(!exec_description.contains("mcp__codex_apps__notes__read("));
     if calls_tool {
@@ -230,3 +232,6 @@ pub(super) async fn connector_exposure_requests(
     test.codex.shutdown_and_wait().await?;
     Ok(requests)
 }
+
+#[path = "app_tool_exposure_strict_tests.rs"]
+mod strict_third_party;

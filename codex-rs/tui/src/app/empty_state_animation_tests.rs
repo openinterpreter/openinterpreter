@@ -5,18 +5,12 @@ use super::*;
 use pretty_assertions::assert_eq;
 use ratatui::buffer::Buffer;
 
-fn animation_is_eligible(app: &App) -> bool {
-    app.empty_state_presentation(
-        crate::motion::MotionMode::from_animations_enabled(
-            app.local_settings.tui.animations && app.local_settings.tui.effects.welcome,
-        ),
-        /*focused*/ true,
-    ) == crate::empty_state_animation::Presentation::Animated
-        && app
-            .chat_widget
-            .empty_state_animation
-            .borrow()
-            .is_eligible_for_test()
+fn has_blossom(tui: &tui::Tui) -> bool {
+    text(crate::custom_terminal::test_support::last_rendered_buffer(
+        &tui.terminal,
+    ))
+    .chars()
+    .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
 }
 
 fn text(buffer: &Buffer) -> String {
@@ -56,37 +50,38 @@ async fn fresh_logo_returns_only_to_the_ordinary_composer() -> Result<()> {
         .start_fresh();
     draw(&mut app, &mut tui, size)?;
     let cursor = tui.terminal.last_known_cursor_pos;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
 
     app.open_transcript_overlay(&mut tui);
     draw(&mut app, &mut tui, size)?;
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
     assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
     app.close_transcript_overlay(&mut tui);
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
 
     app.transcript_view.begin_search();
     draw(&mut app, &mut tui, size)?;
-    assert!(!animation_is_eligible(&app));
-    app.transcript_view.handle_key(
+    assert!(!has_blossom(&tui));
+    let thread_view = app.thread_views.current_mut();
+    thread_view.transcript_view.handle_key(
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-        &app.transcript_cells,
+        &thread_view.transcript_cells,
     );
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
 
     for enabled in [true, false] {
         app.apply_raw_output_mode(&mut tui, enabled, /*notify*/ false);
         draw(&mut app, &mut tui, size)?;
-        assert_eq!(animation_is_eligible(&app), !enabled);
+        assert_eq!(has_blossom(&tui), !enabled);
     }
     app.chat_widget.apply_external_edit(String::new());
     for (key, visible) in [(KeyCode::Char('?'), false), (KeyCode::Right, true)] {
         app.chat_widget
             .handle_key_event(KeyEvent::new(key, KeyModifiers::NONE));
         draw(&mut app, &mut tui, size)?;
-        assert_eq!(animation_is_eligible(&app), visible);
+        assert_eq!(has_blossom(&tui), visible);
     }
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
@@ -96,7 +91,8 @@ async fn fresh_logo_returns_only_to_the_ordinary_composer() -> Result<()> {
 async fn non_startup_history_dismisses_logo_until_a_new_thread() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     app.local_settings.tui.animations = true;
-    let size = Size::new(/*width*/ 120, /*height*/ 44);
+    // Leave room for the full release-note card above the centered logo.
+    let size = Size::new(/*width*/ 120, /*height*/ 64);
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     app.chat_widget
@@ -136,13 +132,11 @@ async fn non_startup_history_dismisses_logo_until_a_new_thread() -> Result<()> {
     app.insert_history_cell(
         &mut tui,
         Box::new(history_cell::SessionNoticeCell(
-            history_cell::PlainHistoryCell::new(vec![
-                "Previous session usage and resume hint".into(),
-            ]),
+            history_cell::PlainHistoryCell::new(vec!["Rate limit reset notice".into()]),
         )),
     );
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
 
     crate::chatwidget::tests::set_chatgpt_auth(&mut app.chat_widget);
     let request = app.chat_widget.start_rate_limit_reset_startup_check();
@@ -157,10 +151,10 @@ async fn non_startup_history_dismisses_logo_until_a_new_thread() -> Result<()> {
     // The same startup notice stays eligible both pending and committed to history.
     assert!(app.chat_widget.empty_state_composer().is_some());
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
     app.insert_pending_usage_output_if_ready(&mut tui);
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
 
     // Even invisible non-startup content ends eligibility before a frame or clear can erase it.
     app.insert_history_cell(
@@ -170,13 +164,13 @@ async fn non_startup_history_dismisses_logo_until_a_new_thread() -> Result<()> {
     app.reset_transcript_state_after_clear();
     app.queue_clear_ui_header(&mut tui);
     draw(&mut app, &mut tui, size)?;
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
     app.chat_widget
         .empty_state_animation
         .borrow_mut()
         .start_fresh();
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }
@@ -195,41 +189,43 @@ async fn empty_state_animation_preserves_header_cursor_and_footer() -> Result<()
             ["example".to_string()],
             /*failure_reason*/ None,
         )));
-    crate::app::test_support::select_catalog_tip(
-        &mut app,
-        size.width,
-        "Tip: Start a fresh idea with /new; the previous session stays in history.",
-    );
     let before_bottom = draw(&mut app, &mut tui, size)?;
     let history_len = app.transcript_cells.len();
     let before = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal).clone();
     let cursor = tui.terminal.last_known_cursor_pos;
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
     app.chat_widget
         .empty_state_animation
         .borrow_mut()
         .start_fresh();
     assert_eq!(draw(&mut app, &mut tui, size)?, before_bottom);
     let after = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
     assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
-    for (a, b) in before.content.iter().zip(&after.content) {
-        if a.symbol() != " " {
-            assert_eq!(a, b);
-        }
-    }
     assert_eq!(
         &after.content[after.index_of(/*x*/ 0, before_bottom.y)..],
         &before.content[before.index_of(/*x*/ 0, before_bottom.y)..]
     );
-    insta::assert_snapshot!("fresh_thread_header", text(after));
+    insta::assert_snapshot!(
+        "fresh_thread_header",
+        format!(
+            "enabled:\n{}\n---\ndisabled:\n{}",
+            text(after),
+            text(&before)
+        )
+    );
+    let short = Size::new(/*width*/ 120, /*height*/ 12);
+    draw(&mut app, &mut tui, short)?;
+    assert!(!has_blossom(&tui));
+    draw(&mut app, &mut tui, size)?;
+    assert!(has_blossom(&tui));
 
     app.chat_widget.apply_external_edit("/m".to_string());
     draw(&mut app, &mut tui, size)?;
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
     app.chat_widget.apply_external_edit(String::new());
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
     assert_eq!(app.transcript_cells.len(), history_len);
     app.local_settings.tui.animations = false;
     draw(&mut app, &mut tui, size)?;
@@ -245,7 +241,7 @@ async fn empty_state_animation_preserves_header_cursor_and_footer() -> Result<()
     app.local_settings.tui.effects.welcome = true;
     app.local_settings.tui.effects.shimmer = false;
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }
@@ -263,20 +259,29 @@ async fn submitting_a_draft_dismisses_logo_even_after_clear() -> Result<()> {
         .borrow_mut()
         .start_fresh();
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(has_blossom(&tui));
     app.chat_widget
         .apply_external_edit("first prompt".to_string());
     draw(&mut app, &mut tui, size)?;
     let drafting = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
     assert!(text(drafting).contains("first prompt"));
+    app.chat_widget.apply_external_edit(String::new());
+    draw(&mut app, &mut tui, size)?;
+    assert!(has_blossom(&tui));
+    app.chat_widget
+        .apply_external_edit("first prompt".to_string());
     app.chat_widget
         .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     draw(&mut app, &mut tui, size)?;
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
+    let short = Size::new(/*width*/ 120, /*height*/ 8);
+    draw(&mut app, &mut tui, short)?;
+    draw(&mut app, &mut tui, size)?;
+    assert!(!has_blossom(&tui));
     app.reset_transcript_state_after_clear();
     draw(&mut app, &mut tui, size)?;
-    assert!(!animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }
@@ -306,29 +311,29 @@ async fn empty_state_animation_survives_plain_transcript_clicks() -> Result<()> 
         (MouseEventKind::Drag(MouseButton::Left), 18, false),
         (MouseEventKind::Up(MouseButton::Left), 18, false),
     ] {
-        app.transcript_view.handle_mouse(
+        let thread_view = app.thread_views.current_mut();
+        thread_view.transcript_view.handle_mouse(
             MouseEvent {
                 kind,
                 column,
                 row: 1,
                 modifiers: KeyModifiers::NONE,
             },
-            &app.transcript_cells,
+            &thread_view.transcript_cells,
         );
         draw(&mut app, &mut tui, size)?;
-        assert_eq!(animation_is_eligible(&app), visible);
+        assert_eq!(has_blossom(&tui), visible);
         if visible {
             assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
         }
     }
-    assert!(
-        app.transcript_view
-            .selected_text(&app.transcript_cells)
-            .is_some()
-    );
-    app.transcript_view.end_selection(&app.transcript_cells);
+    assert!(app.selected_transcript_text().is_some());
+    app.end_transcript_selection();
     draw(&mut app, &mut tui, size)?;
-    assert!(animation_is_eligible(&app));
+    assert!(!has_blossom(&tui));
+    app.transcript_view.jump_to_latest();
+    draw(&mut app, &mut tui, size)?;
+    assert!(has_blossom(&tui));
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }

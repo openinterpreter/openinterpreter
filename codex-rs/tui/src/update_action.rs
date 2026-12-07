@@ -5,8 +5,6 @@ use codex_install_context::InstallMethod;
 #[cfg(any(not(debug_assertions), test))]
 use codex_install_context::StandalonePlatform;
 
-pub(crate) type ProductUpdateSource = codex_product_info::Product;
-
 /// Update action the CLI should perform after the TUI exits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateAction {
@@ -22,7 +20,7 @@ pub enum UpdateAction {
     PnpmGlobalLatest,
     /// Update via `brew upgrade codex`.
     BrewUpgrade,
-    /// Update via `curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`.
+    /// Update via the standalone Unix installer.
     StandaloneUnix,
     /// Update via `$env:CODEX_NON_INTERACTIVE=1; irm https://chatgpt.com/codex/install.ps1 | iex`.
     StandaloneWindows,
@@ -31,24 +29,12 @@ pub enum UpdateAction {
 impl UpdateAction {
     #[cfg(any(not(debug_assertions), test))]
     pub(crate) fn from_install_context(context: &InstallContext) -> Option<Self> {
-        Self::from_install_context_for_product(codex_product_info::Product::current(), context)
-    }
-
-    #[cfg(any(not(debug_assertions), test))]
-    fn from_install_context_for_product(
-        product: codex_product_info::Product,
-        context: &InstallContext,
-    ) -> Option<Self> {
-        let is_codex = product == codex_product_info::Product::Codex;
         match &context.method {
-            // npm, bun, pnpm, and Homebrew distribute Codex; Open Interpreter ships
-            // only the standalone package and must never offer to "update" by
-            // installing OpenAI's Codex.
-            InstallMethod::Npm => is_codex.then_some(UpdateAction::NpmGlobalLatest),
-            InstallMethod::Bun => is_codex.then_some(UpdateAction::BunGlobalLatest),
-            InstallMethod::VitePlus => is_codex.then_some(UpdateAction::VitePlusGlobalLatest),
-            InstallMethod::Pnpm => is_codex.then_some(UpdateAction::PnpmGlobalLatest),
-            InstallMethod::Brew => is_codex.then_some(UpdateAction::BrewUpgrade),
+            InstallMethod::Npm => Some(UpdateAction::NpmGlobalLatest),
+            InstallMethod::Bun => Some(UpdateAction::BunGlobalLatest),
+            InstallMethod::VitePlus => Some(UpdateAction::VitePlusGlobalLatest),
+            InstallMethod::Pnpm => Some(UpdateAction::PnpmGlobalLatest),
+            InstallMethod::Brew => Some(UpdateAction::BrewUpgrade),
             InstallMethod::Standalone { platform, .. } => Some(match platform {
                 StandalonePlatform::Unix => UpdateAction::StandaloneUnix,
                 StandalonePlatform::Windows => UpdateAction::StandaloneWindows,
@@ -59,13 +45,6 @@ impl UpdateAction {
 
     /// Returns the list of command-line arguments for invoking the update.
     pub fn command_args(self) -> (&'static str, &'static [&'static str]) {
-        self.command_args_for_source(ProductUpdateSource::current())
-    }
-
-    pub(crate) fn command_args_for_source(
-        self,
-        source: ProductUpdateSource,
-    ) -> (&'static str, &'static [&'static str]) {
         match self {
             UpdateAction::Daemon(source) => ("codex", source.command_args()),
             UpdateAction::NpmGlobalLatest => ("npm", &["install", "-g", "@openai/codex"]),
@@ -73,10 +52,22 @@ impl UpdateAction {
             UpdateAction::VitePlusGlobalLatest => ("vp", &["install", "-g", "@openai/codex"]),
             UpdateAction::PnpmGlobalLatest => ("pnpm", &["add", "-g", "@openai/codex"]),
             UpdateAction::BrewUpgrade => ("brew", &["upgrade", "--cask", "codex"]),
-            UpdateAction::StandaloneUnix => ("sh", source.standalone_unix_update_args()),
-            UpdateAction::StandaloneWindows => {
-                ("powershell", source.standalone_windows_update_args())
-            }
+            UpdateAction::StandaloneUnix => (
+                "sh",
+                &[
+                    "-c",
+                    r#"s=$(curl -fsSL https://chatgpt.com/codex/install.sh) && CODEX_NON_INTERACTIVE=1 eval "$s""#,
+                ],
+            ),
+            UpdateAction::StandaloneWindows => (
+                "powershell",
+                &[
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-c",
+                    "$env:CODEX_NON_INTERACTIVE=1; irm https://chatgpt.com/codex/install.ps1 | iex",
+                ],
+            ),
         }
     }
 
@@ -98,39 +89,6 @@ mod tests {
     use super::*;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
-
-    #[test]
-    fn open_interpreter_never_updates_through_codex_channels() {
-        for method in [InstallMethod::Npm, InstallMethod::Bun, InstallMethod::Brew] {
-            assert_eq!(
-                UpdateAction::from_install_context_for_product(
-                    codex_product_info::Product::OpenInterpreter,
-                    &InstallContext {
-                        method,
-                        package_layout: None,
-                    }
-                ),
-                None
-            );
-        }
-        let release_dir =
-            AbsolutePathBuf::from_absolute_path(std::env::temp_dir().join("oi-release"))
-                .expect("temp dir path should be absolute");
-        assert_eq!(
-            UpdateAction::from_install_context_for_product(
-                codex_product_info::Product::OpenInterpreter,
-                &InstallContext {
-                    method: InstallMethod::Standalone {
-                        release_dir,
-                        resources_dir: None,
-                        platform: StandalonePlatform::Unix,
-                    },
-                    package_layout: None,
-                }
-            ),
-            Some(UpdateAction::StandaloneUnix)
-        );
-    }
 
     #[test]
     fn maps_install_context_to_update_action() {
@@ -198,17 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_update_commands_rerun_latest_installer() {
-        assert_eq!(
-            UpdateAction::StandaloneUnix.command_args(),
-            (
-                "sh",
-                &[
-                    "-c",
-                    "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"
-                ][..],
-            )
-        );
+    fn standalone_windows_update_command_reruns_latest_installer() {
         assert_eq!(
             UpdateAction::StandaloneWindows.command_args(),
             (
@@ -223,44 +171,21 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn open_interpreter_standalone_update_commands_rerun_latest_installer() {
-        assert_eq!(
-            UpdateAction::StandaloneUnix
-                .command_args_for_source(ProductUpdateSource::OpenInterpreter),
-            (
-                "sh",
-                ProductUpdateSource::OpenInterpreter.standalone_unix_update_args(),
-            )
-        );
-        assert_eq!(
-            UpdateAction::StandaloneWindows
-                .command_args_for_source(ProductUpdateSource::OpenInterpreter),
-            (
-                "powershell",
-                ProductUpdateSource::OpenInterpreter.standalone_windows_update_args(),
-            )
-        );
-    }
+    fn standalone_unix_update_fails_when_installer_download_fails() {
+        let (command, args) = UpdateAction::StandaloneUnix.command_args();
+        let offline_command = args[1].replace("https://chatgpt.com", "file:///dev/null");
+        assert_ne!(offline_command, args[1], "installer URL must be replaced");
+        let output = std::process::Command::new(command)
+            .args([args[0], &offline_command])
+            .env_clear()
+            .env("HOME", "/dev/null")
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run standalone Unix update command");
 
-    #[test]
-    fn update_source_urls_follow_product() {
-        assert_eq!(
-            ProductUpdateSource::Codex.release_notes_url(),
-            "https://github.com/openai/codex/releases/latest"
-        );
-        assert_eq!(
-            ProductUpdateSource::OpenInterpreter.release_notes_url(),
-            "https://github.com/openinterpreter/openinterpreter/releases/latest"
-        );
-        assert_eq!(
-            ProductUpdateSource::Codex.latest_release_url(),
-            "https://api.github.com/repos/openai/codex/releases/latest"
-        );
-        assert_eq!(
-            ProductUpdateSource::OpenInterpreter.latest_release_url(),
-            "https://api.github.com/repos/openinterpreter/openinterpreter/releases/latest"
-        );
+        assert!(!output.status.success(), "{output:?}");
     }
 }
 

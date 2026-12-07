@@ -98,6 +98,20 @@ async fn worktree_start_and_fork_use_host_pool_and_preserve_legacy_resume() -> a
         base: None,
     })?;
     let manager = WorktreeManager::new(settings);
+    let mut signed_out = test.cmd();
+    for key in codex_protocol::shell_environment::NON_INHERITABLE_ENV_VARS {
+        signed_out.env_remove(key);
+    }
+    signed_out
+        .env_remove("CODEX_API_KEY")
+        .env_remove("CODEX_ACCESS_TOKEN")
+        .env_remove("OPENAI_API_KEY")
+        .args(["--worktree", "hello"])
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains("Not logged in"));
+    assert!(manager.list(&source)?.is_empty());
+
     let body = responses::sse(vec![
         responses::ev_response_created("response_1"),
         responses::ev_assistant_message("message_1", "done"),
@@ -407,35 +421,17 @@ fn worktree_rejects_remote_defaults_before_allocation() -> anyhow::Result<()> {
 }
 
 #[test]
-fn worktree_rejects_disabled_features_and_ignored_config_before_allocation() -> anyhow::Result<()> {
-    for (config, args, expected) in [
-        (
-            "",
-            vec!["--ignore-user-config", "prompt"],
-            "--worktree cannot be combined with --ignore-user-config",
-        ),
-        (
-            "features.worktrees = false",
-            vec!["prompt"],
-            "--enable worktrees",
-        ),
-        (
-            "features.worktrees = false",
-            vec!["fork", "missing"],
-            "--enable worktrees",
-        ),
-        (
-            "features.worktrees = true",
-            vec!["-c", "features.worktrees=false", "prompt"],
-            "--enable worktrees",
-        ),
-    ] {
-        let test = test_codex_exec();
-        fs::write(test.home_path().join("config.toml"), config)?;
-        let output = test.cmd().arg("--worktree").args(args).output()?;
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
-        assert!(!test.home_path().join("worktrees").exists());
-    }
+fn worktree_rejects_ignored_config_before_allocation() -> anyhow::Result<()> {
+    let test = test_codex_exec();
+    let output = test
+        .cmd()
+        .args(["--worktree", "--ignore-user-config", "prompt"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("--worktree cannot be combined with --ignore-user-config")
+    );
+    assert!(!test.home_path().join("worktrees").exists());
     Ok(())
 }

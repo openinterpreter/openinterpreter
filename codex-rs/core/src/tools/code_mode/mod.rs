@@ -4,6 +4,7 @@ pub(crate) mod execute_spec;
 mod output;
 mod response_adapter;
 mod telemetry;
+mod tool_definitions;
 mod wait_handler;
 pub(crate) mod wait_spec;
 
@@ -14,13 +15,16 @@ use std::time::Duration;
 
 use codex_code_mode::CellId;
 use codex_code_mode::CodeModeNestedToolCall;
+use codex_code_mode::CodeModeOutputTruncation;
 use codex_code_mode::CodeModeSession;
-use codex_code_mode::CodeModeSessionCellExecutionLimits;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::CodeModeToolKind;
+use codex_code_mode::CodeModeToolResult;
 use codex_code_mode::RuntimeResponse;
+use codex_features::Feature;
 use codex_protocol::ThreadId;
 use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_tool_call_id::ToolCallId;
 use futures::future::join_all;
 use serde_json::Value as JsonValue;
 use tokio::sync::OnceCell;
@@ -44,10 +48,9 @@ use crate::tools::router::ToolCallSource;
 use crate::unified_exec::resolve_max_tokens;
 use codex_protocol::openai_models::ToolMode;
 use codex_tools::ToolName;
-use codex_utils_audio::estimate_audio_token_count;
+use codex_utils_audio::estimate_tool_audio_tokens_without_cache;
 use codex_utils_output_truncation::TruncationPolicy;
-use codex_utils_output_truncation::formatted_truncate_text_content_items_with_policy;
-use codex_utils_output_truncation::truncate_function_output_items_with_policy;
+use codex_utils_output_truncation::formatted_truncate_function_output_items_with_policy;
 
 use delegate::CodeModeCellDelegate;
 use delegate::CodeModeDispatchBroker;
@@ -55,6 +58,8 @@ use delegate::CodeModeDispatchWorker;
 pub(crate) use execute_handler::CodeModeExecuteHandler;
 use output::CodeModeToolOutput;
 use response_adapter::into_function_call_output_content_items;
+pub(crate) use tool_definitions::code_mode_schema_options;
+pub(crate) use tool_definitions::prepare_code_mode_tool_definitions;
 pub(crate) use wait_handler::CodeModeWaitHandler;
 
 pub(crate) const PUBLIC_TOOL_NAME: &str = codex_code_mode::PUBLIC_TOOL_NAME;
@@ -78,7 +83,8 @@ pub(crate) struct CodeModeService {
     availability: Result<(), String>,
     dispatch_broker: Arc<CodeModeDispatchBroker>,
     default_exec_yield_time_ms: u64,
-    cell_execution_limits: CodeModeSessionCellExecutionLimits,
+    max_exec_yield_time_ms: Option<u64>,
+    heartbeat_interval_s: u32,
     shutdown_token: CancellationToken,
     unavailable_warning_emitted: AtomicBool,
 }
@@ -98,10 +104,8 @@ impl CodeModeService {
             availability,
             dispatch_broker,
             default_exec_yield_time_ms: config.default_exec_yield_time_ms,
-            cell_execution_limits: CodeModeSessionCellExecutionLimits {
-                max_yield_time_ms: config.max_exec_yield_time_ms,
-                ..Default::default()
-            },
+            max_exec_yield_time_ms: config.max_exec_yield_time_ms,
+            heartbeat_interval_s: config.heartbeat_interval_s,
             shutdown_token: CancellationToken::new(),
             unavailable_warning_emitted: AtomicBool::new(false),
         }
@@ -131,6 +135,13 @@ impl CodeModeService {
         Arc::clone(&self.session_provider)
     }
 
+    fn output_truncation(&self) -> CodeModeOutputTruncation {
+        self.session
+            .get()
+            .map(|session| session.output_truncation())
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn execute(
         &self,
         mut request: codex_code_mode::ExecuteRequest,
@@ -139,25 +150,30 @@ impl CodeModeService {
         request
             .yield_time_ms
             .get_or_insert(self.default_exec_yield_time_ms);
+        let preempt = step_context.preempt.clone();
         let delegate = Arc::new(CodeModeCellDelegate {
             broker: Arc::clone(&self.dispatch_broker),
             step_context,
         });
-        self.session().await?.execute(request, delegate).await
+        self.session()
+            .await?
+            .execute(request, delegate, preempt)
+            .await
     }
 
     pub(crate) async fn wait(
         &self,
         request: codex_code_mode::WaitRequest,
+        preempt: Option<CancellationToken>,
     ) -> Result<codex_code_mode::WaitOutcome, String> {
-        self.session().await?.wait(request).await
+        self.session().await?.wait(request, preempt).await
     }
 
     pub(crate) async fn terminate(
         &self,
-        cell_id: CellId,
+        request: codex_code_mode::TerminateRequest,
     ) -> Result<codex_code_mode::WaitOutcome, String> {
-        self.session().await?.terminate(cell_id).await
+        self.session().await?.terminate(request).await
     }
 
     pub(crate) async fn interrupt_active_cells(&self) {
@@ -169,7 +185,7 @@ impl CodeModeService {
                 .active_cell_ids()
                 .into_iter()
                 .map(|cell_id| async move {
-                    if let Err(error) = session.terminate(cell_id.clone()).await {
+                    if let Err(error) = session.terminate(cell_id.clone().into()).await {
                         tracing::warn!(%cell_id, %error, "failed to terminate interrupted code-mode cell");
                     }
                 }),
@@ -244,9 +260,21 @@ impl CodeModeService {
                     _ = self.shutdown_token.cancelled() => {
                         return Err("code mode session is shutting down".to_string());
                     }
-                    session = self
-                        .session_provider
-                        .create_session_with_limits(self.cell_execution_limits.clone()) => session?,
+                    session = async {
+                        if self.heartbeat_interval_s == 0 && self.max_exec_yield_time_ms.is_none() {
+                            self.session_provider.create_session().await
+                        } else {
+                            let mut options = self.session_provider.default_session_options();
+                            if self.heartbeat_interval_s != 0 {
+                                options.heartbeat_interval_s = self.heartbeat_interval_s;
+                            }
+                            if let Some(configured) = self.max_exec_yield_time_ms {
+                                let limit = &mut options.cell_execution_limits.max_yield_time_ms;
+                                *limit = Some(limit.map_or(configured, |provider| provider.min(configured)));
+                            }
+                            self.session_provider.create_session_with_options(options).await
+                        }
+                    } => session?,
                 };
                 if self.shutdown_token.is_cancelled() {
                     let _ = session.shutdown().await;
@@ -263,6 +291,7 @@ fn handle_runtime_response(
     model_info: &codex_protocol::openai_models::ModelInfo,
     response: RuntimeResponse,
     max_output_tokens: Option<usize>,
+    output_truncation: CodeModeOutputTruncation,
     wall_time: Duration,
     experimental_show_cell_overhead: bool,
 ) -> CodeModeToolOutput {
@@ -284,12 +313,14 @@ fn handle_runtime_response(
     let mut content_items = into_function_call_output_content_items(content_items);
     sanitize_image_detail_items(supports_original, &mut content_items);
     let success = error_text.is_none();
-    if let Some(error_text) = error_text {
-        content_items.push(FunctionCallOutputContentItem::InputText {
-            text: format!("Script error:\n{error_text}"),
-        });
+    if output_truncation == CodeModeOutputTruncation::Client {
+        if let Some(error_text) = error_text {
+            content_items.push(FunctionCallOutputContentItem::InputText {
+                text: format!("Script error:\n{error_text}"),
+            });
+        }
+        content_items = truncate_code_mode_result(content_items, max_output_tokens);
     }
-    content_items = truncate_code_mode_result(content_items, max_output_tokens);
     CodeModeToolOutput::new(
         FunctionToolOutput::from_content(content_items, Some(success)),
         script_status,
@@ -320,16 +351,11 @@ fn truncate_code_mode_result(
 ) -> Vec<FunctionCallOutputContentItem> {
     let max_output_tokens = resolve_max_tokens(max_output_tokens);
     let policy = TruncationPolicy::Tokens(max_output_tokens);
-    if items
-        .iter()
-        .all(|item| matches!(item, FunctionCallOutputContentItem::InputText { .. }))
-    {
-        let (truncated_items, _) =
-            formatted_truncate_text_content_items_with_policy(&items, policy);
-        return truncated_items;
-    }
-
-    truncate_function_output_items_with_policy(&items, policy, estimate_audio_token_count)
+    formatted_truncate_function_output_items_with_policy(
+        items,
+        policy,
+        estimate_tool_audio_tokens_without_cache,
+    )
 }
 
 // Submit synchronously so the recorder sees the call before the cell's dispatch gate closes.
@@ -338,12 +364,13 @@ fn submit_nested_tool(
     step_context: Arc<StepContext>,
     tool_runtime: ToolCallRuntime,
     invocation: CodeModeNestedToolCall,
-    call_id: String,
+    call_id: ToolCallId,
     cancellation_token: CancellationToken,
 ) -> Result<
-    impl std::future::Future<Output = Result<JsonValue, FunctionCallError>> + Send + 'static,
+    impl std::future::Future<Output = Result<CodeModeToolResult, FunctionCallError>> + Send + 'static,
     FunctionCallError,
 > {
+    let dispatch_started = std::time::Instant::now();
     let CodeModeNestedToolCall {
         cell_id,
         runtime_tool_call_id,
@@ -360,6 +387,9 @@ fn submit_nested_tool(
         target: "codex_otel.trace_safe",
         tracing::Level::INFO,
         event.name = "codex.code_mode.nested_tool_dispatched",
+        tool_name = tool_name.name.as_str(),
+        tool_namespace = call_trace::namespace(&tool_name),
+        tool_source = "code_mode",
         conversation.id = %thread_id,
         turn_id = turn_id.as_str(),
         cell.id = telemetry::trace_id(cell_id.as_str()),
@@ -380,6 +410,7 @@ fn submit_nested_tool(
                 &tool_name,
                 &call_id,
                 call_trace::Source::CodeMode,
+                dispatch_started.elapsed(),
             );
             return Err(FunctionCallError::RespondToModel(error));
         }
@@ -390,6 +421,7 @@ fn submit_nested_tool(
         call_id,
         payload,
         encrypted_function_args: None,
+        native_call: None,
     };
     session
         .services
@@ -397,9 +429,16 @@ fn submit_nested_tool(
         .track_code_mode_tool_call(codex_analytics::CodeModeToolCallFact::ChildStarted {
             thread_id: session.thread_id.to_string(),
             turn_id: step_context.turn.sub_id.clone(),
-            call_id: call.call_id.clone(),
+            call_id: call.call_id.to_string(),
             cell_id: cell_id.to_string(),
         });
+    let dedup_mcp_result = step_context
+        .turn
+        .config
+        .features
+        .enabled(Feature::CodeModeMcpResultDedup);
+    let is_write_stdin =
+        call.tool_name.is_default_namespace() && call.tool_name.name == "write_stdin";
     let result = tool_runtime.handle_tool_call_with_source(
         step_context,
         call,
@@ -410,7 +449,20 @@ fn submit_nested_tool(
         cancellation_token,
         Arc::default(),
     );
-    Ok(async move { Ok(result.await?.code_mode_result()) })
+    Ok(async move {
+        let output = result.await?;
+        let stdin_aborted = is_write_stdin && output.result.was_aborted();
+        match output.code_mode_result() {
+            // A surviving cell must not treat the abort message as a successful write.
+            CodeModeToolResult::Json(JsonValue::String(message)) if stdin_aborted => {
+                Err(FunctionCallError::RespondToModel(message))
+            }
+            CodeModeToolResult::McpCallToolResult(value) if !dedup_mcp_result => {
+                Ok(CodeModeToolResult::Json(value))
+            }
+            result => Ok(result),
+        }
+    })
 }
 
 fn build_nested_tool_payload(
@@ -489,6 +541,7 @@ mod tests {
             Vec::new(),
             ToolMode::CodeModeOnly,
             BTreeMap::new(),
+            /*exec_definitions*/ None,
             /*tool_namespaces_info*/ None,
             &[],
         ));
@@ -559,9 +612,10 @@ mod tests {
 
     #[test]
     fn over_budget_audio_output_is_omitted() {
-        let items = vec![FunctionCallOutputContentItem::InputAudio {
-            audio_url: format!("data:audio/wav;base64,{}", "A".repeat(100)),
-        }];
+        let items = vec![FunctionCallOutputContentItem::inline_audio(format!(
+            "data:audio/wav;base64,{}",
+            "A".repeat(100)
+        ))];
 
         assert_eq!(
             truncate_code_mode_result(items, Some(5)),

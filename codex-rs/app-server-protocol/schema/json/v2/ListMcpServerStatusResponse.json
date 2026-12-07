@@ -69,6 +69,27 @@
         "authStatus": {
           "$ref": "#/definitions/McpAuthStatus"
         },
+        "environmentId": {
+          "description": "Environment that contributed this registration; null for a thread-wide server. Older servers omit this field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "httpOrigin": {
+          "description": "HTTP origin of the effective configured endpoint, including plugin servers. Excludes credentials, path, query, and fragment; null for non-HTTP transports.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "httpUrl": {
+          "description": "Full configured HTTP endpoint URL, including any path and query. Null for stdio. Older servers omit this field.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -113,6 +134,9 @@
               "type": "null"
             }
           ]
+        },
+        "toolListMeta": {
+          "description": "Opaque `_meta` from the first page of the corresponding MCP tool catalog. Null when unavailable."
         },
         "tools": {
           "additionalProperties": {

@@ -293,6 +293,14 @@ fn render_debug_config_lines(
         ));
     }
 
+    if let Some(allow_local) = requirements.allow_local.as_ref() {
+        requirement_lines.push(requirement_line(
+            "allow_local",
+            allow_local.value.to_string(),
+            Some(&allow_local.source),
+        ));
+    }
+
     if requirements_toml.guardian_policy_config.is_some() {
         requirement_lines.push(requirement_line(
             "guardian_policy_config",
@@ -328,18 +336,6 @@ fn render_debug_config_lines(
         ));
     }
 
-    if let Some(servers) = requirements_toml.mcp_servers.as_ref() {
-        let value = join_or_empty(servers.keys().cloned().collect::<Vec<_>>());
-        requirement_lines.push(requirement_line(
-            "mcp_servers",
-            value,
-            requirements
-                .mcp_servers
-                .as_ref()
-                .map(|sourced| &sourced.source),
-        ));
-    }
-
     // TODO(gt): Expand this debug output with detailed skills and rules display.
     if requirements_toml.rules.is_some() {
         requirement_lines.push(requirement_line(
@@ -358,8 +354,18 @@ fn render_debug_config_lines(
     }
 
     if let Some(network) = requirements.network.as_ref() {
+        let key = if requirements_toml
+            .permissions
+            .as_ref()
+            .and_then(|permissions| permissions.network.as_ref())
+            .is_some()
+        {
+            "permissions.network"
+        } else {
+            "network_proxy"
+        };
         requirement_lines.push(requirement_line(
-            "experimental_network",
+            key,
             format_network_constraints(&network.value),
             Some(&network.source),
         ));
@@ -553,10 +559,12 @@ fn format_network_constraints(network: &NetworkConstraints) -> String {
         enabled,
         http_port,
         socks_port,
+        transparent_tcp,
         allow_upstream_proxy,
         dangerously_allow_non_loopback_proxy,
         dangerously_allow_all_unix_sockets,
         domains,
+        review_domains,
         managed_allowed_domains_only,
         unix_sockets,
         allow_local_binding,
@@ -571,6 +579,9 @@ fn format_network_constraints(network: &NetworkConstraints) -> String {
     }
     if let Some(socks_port) = socks_port {
         parts.push(format!("socks_port={socks_port}"));
+    }
+    if let Some(transparent_tcp) = transparent_tcp {
+        parts.push(format!("transparent_tcp={transparent_tcp}"));
     }
     if let Some(allow_upstream_proxy) = allow_upstream_proxy {
         parts.push(format!("allow_upstream_proxy={allow_upstream_proxy}"));
@@ -590,6 +601,9 @@ fn format_network_constraints(network: &NetworkConstraints) -> String {
             "domains={}",
             format_network_permission_entries(&domains.entries, format_network_domain_permission)
         ));
+    }
+    if let Some(review_domains) = review_domains {
+        parts.push(format!("review_domains={{{}}}", review_domains.join(", ")));
     }
     if let Some(managed_allowed_domains_only) = managed_allowed_domains_only {
         parts.push(format!(
@@ -676,8 +690,6 @@ mod tests {
     use codex_config::LoaderOverrides;
     use codex_config::ManagedHooksRequirementsToml;
     use codex_config::MatcherGroup;
-    use codex_config::McpServerIdentity;
-    use codex_config::McpServerRequirement;
     use codex_config::NetworkConstraints;
     use codex_config::NetworkDomainPermissionToml;
     use codex_config::NetworkDomainPermissionsToml;
@@ -685,11 +697,13 @@ mod tests {
     use codex_config::NetworkUnixSocketPermissionToml;
     use codex_config::NetworkUnixSocketPermissionsToml;
     use codex_config::RequirementSource;
+    use codex_config::RequirementsLayerEntry;
     use codex_config::ResidencyRequirement;
     use codex_config::SandboxModeRequirement;
     use codex_config::Sourced;
     use codex_config::WebSearchModeRequirement;
     use codex_config::WindowsRequirementsToml;
+    use codex_config::compose_requirements;
     use codex_config::sandbox_mode_requirement_for_permission_profile;
     use codex_config::types::FeedbackConfigToml;
     use codex_protocol::config_types::ApprovalsReviewer;
@@ -871,17 +885,6 @@ interrupt_message = false
                     file: requirements_file.clone(),
                 }),
             ),
-            mcp_servers: Some(Sourced::new(
-                BTreeMap::from([(
-                    "docs".to_string(),
-                    McpServerRequirement::Identity {
-                        identity: McpServerIdentity::Command {
-                            command: "codex-mcp".to_string(),
-                        },
-                    },
-                )]),
-                RequirementSource::LegacyManagedConfigTomlFromMdm,
-            )),
             enforce_residency: ConstrainedWithSource::new(
                 Constrained::allow_any(Some(ResidencyRequirement::Us)),
                 Some(RequirementSource::LegacyManagedConfigTomlFromMdm),
@@ -902,21 +905,30 @@ interrupt_message = false
                 /*value*/ false,
                 RequirementSource::LegacyManagedConfigTomlFromMdm,
             )),
+            allow_local: Some(Sourced::new(
+                /*value*/ false,
+                RequirementSource::SystemRequirementsToml {
+                    file: requirements_file.clone(),
+                },
+            )),
             feature_requirements: Some(Sourced::new(
                 FeatureRequirementsToml {
                     entries: BTreeMap::from([("guardian_approval".to_string(), true)]),
+                    ..Default::default()
                 },
                 RequirementSource::LegacyManagedConfigTomlFromMdm,
             )),
             network: Some(Sourced::new(
                 NetworkConstraints {
                     enabled: Some(true),
+                    transparent_tcp: Some(true),
                     domains: Some(NetworkDomainPermissionsToml {
                         entries: BTreeMap::from([(
                             "example.com".to_string(),
                             NetworkDomainPermissionToml::Allow,
                         )]),
                     }),
+                    review_domains: Some(vec!["api.example.com".to_string()]),
                     header_injections: Some(vec![NetworkHeaderInjectionToml {
                         host: "api.example.com".to_string(),
                         methods: vec!["POST".to_string()],
@@ -943,15 +955,19 @@ interrupt_message = false
         };
 
         let requirements_toml = ConfigRequirementsToml {
+            gateway: None,
+            config_server: None,
             application: None,
             allowed_login_methods: None,
             allowed_chatgpt_workspaces: None,
             cli_auth_credentials_store: None,
             chatgpt_base_url: None,
             sqlite_home: Some(sqlite_home),
+            unsafe_enforce_sqlite_journal_mode: None,
             log_dir: Some(log_dir),
             model_catalog_json: Some(model_catalog_json),
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             check_for_update_on_startup: Some(false),
             allow_login_shell: Some(false),
@@ -968,29 +984,28 @@ interrupt_message = false
             allow_managed_hooks_only: Some(true),
             allow_appshots: Some(false),
             allow_remote_control: Some(false),
+            allow_local: Some(false),
             allow_browser_and_computer_use: None,
             computer_use: None,
             browser_use: None,
             in_app_browser: None,
             windows: Some(WindowsRequirementsToml {
                 allowed_sandbox_implementations: None,
+                allow_mxc: None,
+                require_mxc: None,
             }),
             additional_developer_instructions: None,
             guardian_policy_config: Some("Use the managed guardian policy.".to_string()),
+            guardian_extra_policy: None,
             feature_requirements: Some(FeatureRequirementsToml {
                 entries: BTreeMap::from([("guardian_approval".to_string(), true)]),
+                ..Default::default()
             }),
             hooks: None,
-            mcp_servers: Some(BTreeMap::from([(
-                "docs".to_string(),
-                McpServerRequirement::Identity {
-                    identity: McpServerIdentity::Command {
-                        command: "codex-mcp".to_string(),
-                    },
-                },
-            )])),
+            mcp_servers: None,
             plugins: None,
             marketplaces: None,
+            otel: None,
             apps: None,
             rules: None,
             enforce_residency: Some(ResidencyRequirement::Us),
@@ -1051,17 +1066,20 @@ interrupt_message = false
             "allow_remote_control: false (source: {requirements_source})"
         )));
         assert!(rendered.contains(&format!(
+            "allow_local: false (source: {})",
+            requirements_file.as_path().display()
+        )));
+        assert!(rendered.contains(&format!(
             "guardian_policy_config: configured (source: {requirements_source})"
         )));
         assert!(rendered.contains(&format!(
             "features: guardian_approval=true (source: {requirements_source})"
         )));
-        assert!(rendered.contains("mcp_servers: docs (source: MDM managed_config.toml (legacy))"));
         assert!(rendered.contains(&format!(
             "enforce_residency: us (source: {requirements_source})"
         )));
         assert!(rendered.contains(&format!(
-            "experimental_network: enabled=true, domains={{example.com=allow}}, header_injections=1 hosts={{api.example.com}} (source: {requirements_source})"
+            "network_proxy: enabled=true, transparent_tcp=true, domains={{example.com=allow}}, review_domains={{api.example.com}}, header_injections=1 hosts={{api.example.com}} (source: {requirements_source})"
         )));
         assert!(!rendered.contains("secret-looking-value"));
         assert!(
@@ -1217,8 +1235,36 @@ interrupt_message = false
         let rendered = render_stack_to_text(&stack);
         let requirements_source = (RequirementSource::LegacyManagedConfigTomlFromMdm).to_string();
         assert!(rendered.contains(&format!(
-            "experimental_network: unix_sockets={{/tmp/blocked.sock=deny, /tmp/codex.sock=allow}} (source: {requirements_source})"
+            "network_proxy: unix_sockets={{/tmp/blocked.sock=deny, /tmp/codex.sock=allow}} (source: {requirements_source})"
         )));
+    }
+
+    #[test]
+    fn debug_config_network_requirement_surfaces() {
+        let mut outputs = Vec::new();
+        for table in [
+            "network_proxy",
+            "experimental_network",
+            "permissions.network",
+        ] {
+            let layer = RequirementsLayerEntry::from_toml(
+                RequirementSource::EnterpriseManaged {
+                    id: "network".to_string(),
+                    name: "Network policy".to_string(),
+                },
+                format!("[{table}]\nenabled = true"),
+            );
+            let sourced = compose_requirements([layer])
+                .expect("compose requirements")
+                .expect("managed network requirements");
+            let requirements =
+                ConfigRequirements::try_from(sourced.clone()).expect("valid requirements");
+            let stack = ConfigLayerStack::new(Vec::new(), requirements, sourced.into_toml())
+                .expect("config layer stack");
+            outputs.push(format!("{table}:\n{}", render_stack_to_text(&stack)));
+        }
+
+        insta::assert_snapshot!(outputs.join("\n\n"));
     }
 
     #[test]
@@ -1347,6 +1393,7 @@ approval_policy = "never"
             computer_use: None,
             windows: None,
             guardian_policy_config: None,
+            guardian_extra_policy: None,
             feature_requirements: None,
             hooks: None,
             mcp_servers: None,
@@ -1382,7 +1429,7 @@ approval_policy = "never"
                         std::path::PathBuf::from("/enterprise/hooks")
                     }),
                     windows_managed_dir: Some(std::path::PathBuf::from(r"C:\enterprise\hooks")),
-                    hooks: HookEventsToml {
+                    hooks: Box::new(HookEventsToml {
                         pre_tool_use: vec![MatcherGroup {
                             matcher: Some("^Bash$".to_string()),
                             hooks: vec![HookHandlerConfig::Command {
@@ -1391,11 +1438,12 @@ approval_policy = "never"
                                 timeout_sec: Some(10),
                                 r#async: false,
                                 status_message: Some("checking".to_string()),
+                                on_failure: None,
                                 additional_context_limit: None,
                             }],
                         }],
                         ..Default::default()
-                    },
+                    }),
                 }),
                 Some(RequirementSource::LegacyManagedConfigTomlFromMdm),
             )),

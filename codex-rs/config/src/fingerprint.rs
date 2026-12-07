@@ -1,5 +1,5 @@
 use crate::ConfigLayerMetadata;
-use crate::merge::is_structured_feature_path;
+use crate::merge::structured_feature_toggle_field;
 use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
@@ -33,14 +33,16 @@ pub(super) fn record_origins(
                 if !include(path) {
                     return;
                 }
-                if matches!(value, TomlValue::Boolean(_)) && is_structured_feature_path(path) {
-                    if path
-                        .last()
-                        .is_some_and(|feature| feature == "network_proxy")
-                    {
+                if matches!(value, TomlValue::Boolean(_))
+                    && let Some(toggle_field) = structured_feature_toggle_field(path)
+                {
+                    if matches!(
+                        path.last().map(String::as_str),
+                        Some("network_proxy" | "send_message_to_user_async")
+                    ) {
                         origins.insert(path.join("."), meta.clone());
                     }
-                    path.push("enabled".to_string());
+                    path.push(toggle_field.to_string());
                     origins.insert(path.join("."), meta.clone());
                     path.pop();
                     return;
@@ -52,9 +54,9 @@ pub(super) fn record_origins(
 }
 
 pub fn version_for_toml(value: &TomlValue) -> String {
-    let json = serde_json::to_value(value).unwrap_or(JsonValue::Null);
-    let canonical = canonical_json(&json);
-    let serialized = serde_json::to_vec(&canonical).unwrap_or_default();
+    let mut json = serde_json::to_value(value).unwrap_or(JsonValue::Null);
+    json.sort_all_objects();
+    let serialized = serde_json::to_vec(&json).unwrap_or_default();
     let mut hasher = Sha256::new();
     hasher.update(serialized);
     let hash = hasher.finalize();
@@ -65,20 +67,6 @@ pub fn version_for_toml(value: &TomlValue) -> String {
     format!("sha256:{hex}")
 }
 
-fn canonical_json(value: &JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(map) => {
-            let mut sorted = serde_json::Map::new();
-            let mut keys = map.keys().cloned().collect::<Vec<_>>();
-            keys.sort();
-            for key in keys {
-                if let Some(val) = map.get(&key) {
-                    sorted.insert(key, canonical_json(val));
-                }
-            }
-            JsonValue::Object(sorted)
-        }
-        JsonValue::Array(items) => JsonValue::Array(items.iter().map(canonical_json).collect()),
-        other => other.clone(),
-    }
-}
+#[cfg(test)]
+#[path = "fingerprint_tests.rs"]
+mod tests;

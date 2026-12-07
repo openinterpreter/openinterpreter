@@ -1,23 +1,18 @@
-use crate::history_cell::CompositeHistoryCell;
-use crate::history_cell::HistoryCell;
-use crate::history_cell::PlainHistoryCell;
-use crate::history_cell::plain_lines;
-use crate::history_cell::with_border_with_inner_width;
 use crate::legacy_core::config::Config;
 use crate::line_truncation::line_width;
+use crate::session_state::ConfirmedPermissions;
 use crate::style::accent_color;
 use crate::token_usage::TokenUsage;
 use crate::token_usage::TokenUsageInfo;
 use crate::version::CODEX_CLI_VERSION;
-use crate::width::display_width;
 use chrono::DateTime;
 use chrono::Local;
 use codex_app_server_protocol::AskForApproval;
+use codex_model_provider::provider_uses_first_party_auth_path;
+use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::WireApi;
-use codex_product_info::Product;
 use codex_protocol::ThreadId;
 use codex_protocol::account::PlanType;
-use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
@@ -33,8 +28,10 @@ use std::path::PathBuf;
 
 use super::account::StatusAccountDisplay;
 use super::format::FieldFormatter;
+use super::format::ReportRow;
+use super::format::StatusField;
+use super::format::StatusTab;
 use super::format::push_label;
-use super::format::truncate_line_to_width;
 use super::helpers::compose_account_display;
 use super::helpers::compose_model_display;
 use super::helpers::format_directory_display;
@@ -50,12 +47,10 @@ use super::rate_limits::render_status_limit_progress_bar;
 use super::remote_connection::RemoteConnectionStatus;
 use super::thread_usage::StatusThreadUsage;
 use crate::wrapping::RtOptions;
-use crate::wrapping::adaptive_wrap_lines;
 use crate::wrapping::word_wrap_lines;
-use std::sync::Arc;
 use std::sync::RwLock;
 
-const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/codex/settings/usage";
+const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
 #[derive(Debug, Clone)]
 struct StatusContextWindowData {
@@ -74,19 +69,33 @@ pub(crate) struct StatusTokenUsageData {
 
 #[derive(Debug)]
 struct StatusRateLimitState {
+    account: Option<StatusAccountDisplay>,
     rate_limits: StatusRateLimitData,
     refreshing_rate_limits: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StatusHistoryHandle {
-    card: Arc<StatusHistoryCell>,
+impl StatusRateLimitState {
+    fn update_quota_plan(&mut self, quota_plan: Option<PlanType>) {
+        if let (Some(StatusAccountDisplay::ChatGpt { plan, .. }), Some(quota_plan)) =
+            (&mut self.account, quota_plan)
+        {
+            *plan = Some(super::plan_type_display_name(quota_plan));
+        }
+    }
 }
 
-impl StatusHistoryHandle {
+enum StatusLayout {
+    Tabs,
+    FullReport,
+}
+
+impl StatusReport {
+    pub(crate) fn usage_url(&self) -> Option<&'static str> {
+        self.show_chatgpt_usage_link.then_some(CHATGPT_USAGE_URL)
+    }
+
     pub(crate) fn copy_text(&self) -> String {
-        self.card
-            .content_lines(u16::MAX)
+        self.display_lines(u16::MAX)
             .iter()
             .map(|line| line.to_string().trim_end().to_string())
             .collect::<Vec<_>>()
@@ -96,12 +105,13 @@ impl StatusHistoryHandle {
     }
 
     pub(crate) fn reserve_thread_usage_label_width(&self) {
-        self.card.thread_usage.reserve_label_width();
+        self.thread_usage.reserve_label_width();
     }
 
     pub(crate) fn finish_rate_limit_refresh(
         &self,
         rate_limits: &[RateLimitSnapshotDisplay],
+        quota_plan: Option<PlanType>,
         now: DateTime<Local>,
     ) {
         let rate_limits = if rate_limits.len() <= 1 {
@@ -111,39 +121,40 @@ impl StatusHistoryHandle {
         };
         #[expect(clippy::expect_used)]
         let mut state = self
-            .card
             .rate_limit_state
             .write()
-            .expect("status history rate-limit state poisoned");
+            .expect("status rate-limit state poisoned");
         state.rate_limits = rate_limits;
         state.refreshing_rate_limits = false;
+        state.update_quota_plan(quota_plan);
     }
 
     pub(crate) fn set_thread_usage(
         &self,
         estimate: Option<codex_app_server_protocol::ThreadUsage>,
+        plan: Option<PlanType>,
     ) {
-        self.card.thread_usage.set_estimate(estimate);
+        self.thread_usage.set_estimate(estimate, plan);
     }
 }
 
 #[derive(Debug)]
-struct StatusHistoryCell {
+pub(crate) struct StatusReport {
+    model_id: String,
     model_name: String,
     model_details: Vec<String>,
     directory: PathBuf,
     permissions: String,
-    agents_summary: Arc<RwLock<String>>,
+    agents_summary: String,
     collaboration_mode: Option<String>,
     model_provider: Option<String>,
     remote_connection: Option<RemoteConnectionStatus>,
     show_chatgpt_usage_link: bool,
-    account: Option<StatusAccountDisplay>,
     thread_name: Option<String>,
     session_id: Option<String>,
     forked_from: Option<String>,
     token_usage: StatusTokenUsageData,
-    rate_limit_state: Arc<RwLock<StatusRateLimitState>>,
+    rate_limit_state: RwLock<StatusRateLimitState>,
     thread_usage: StatusThreadUsage,
 }
 
@@ -158,12 +169,12 @@ pub(crate) fn new_status_output(
     thread_name: Option<String>,
     forked_from: Option<ThreadId>,
     rate_limits: Option<&RateLimitSnapshotDisplay>,
-    _plan_type: Option<PlanType>,
+    quota_plan: Option<PlanType>,
     now: DateTime<Local>,
     model_name: &str,
     collaboration_mode: Option<&str>,
     reasoning_effort_override: Option<Option<ReasoningEffort>>,
-) -> CompositeHistoryCell {
+) -> StatusReport {
     let snapshots = rate_limits.map(std::slice::from_ref).unwrap_or_default();
     new_status_output_with_rate_limits(
         config,
@@ -174,7 +185,7 @@ pub(crate) fn new_status_output(
         thread_name,
         forked_from,
         snapshots,
-        _plan_type,
+        quota_plan,
         now,
         model_name,
         collaboration_mode,
@@ -194,15 +205,24 @@ pub(crate) fn new_status_output_with_rate_limits(
     thread_name: Option<String>,
     forked_from: Option<ThreadId>,
     rate_limits: &[RateLimitSnapshotDisplay],
-    _plan_type: Option<PlanType>,
+    quota_plan: Option<PlanType>,
     now: DateTime<Local>,
     model_name: &str,
     collaboration_mode: Option<&str>,
     reasoning_effort_override: Option<Option<ReasoningEffort>>,
     refreshing_rate_limits: bool,
-) -> CompositeHistoryCell {
-    new_status_output_with_rate_limits_handle(
+) -> StatusReport {
+    StatusReport::new(
         config,
+        model_name.to_string(),
+        Some(&ConfirmedPermissions {
+            profile: config.permissions.effective_permission_profile(),
+            active: config.permissions.active_permission_profile(),
+            policy: config.permissions.approval_policy.value().into(),
+            reviewer: config.approvals_reviewer,
+            cwd: PathUri::from_abs_path(&config.cwd),
+            roots: config.effective_workspace_roots(),
+        }),
         config.model_provider.requires_openai_auth,
         /*model_provider_id*/ None,
         /*remote_connection*/ None,
@@ -213,7 +233,7 @@ pub(crate) fn new_status_output_with_rate_limits(
         thread_name,
         forked_from,
         rate_limits,
-        _plan_type,
+        quota_plan,
         now,
         model_name,
         collaboration_mode,
@@ -221,65 +241,14 @@ pub(crate) fn new_status_output_with_rate_limits(
         "<none>".to_string(),
         refreshing_rate_limits,
     )
-    .0
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn new_status_output_with_rate_limits_handle(
-    config: &Config,
-    requires_openai_auth: bool,
-    model_provider_id: Option<&str>,
-    remote_connection: Option<&RemoteConnectionStatus>,
-    account_display: Option<&StatusAccountDisplay>,
-    token_info: Option<&TokenUsageInfo>,
-    total_usage: &TokenUsage,
-    session_id: &Option<ThreadId>,
-    thread_name: Option<String>,
-    forked_from: Option<ThreadId>,
-    rate_limits: &[RateLimitSnapshotDisplay],
-    _plan_type: Option<PlanType>,
-    now: DateTime<Local>,
-    model_name: &str,
-    collaboration_mode: Option<&str>,
-    reasoning_effort_override: Option<Option<ReasoningEffort>>,
-    agents_summary: String,
-    refreshing_rate_limits: bool,
-) -> (CompositeHistoryCell, StatusHistoryHandle) {
-    let command = PlainHistoryCell::new(vec!["/status".magenta().into()]);
-    let card = Arc::new(StatusHistoryCell::new(
-        config,
-        requires_openai_auth,
-        model_provider_id,
-        remote_connection,
-        account_display,
-        token_info,
-        total_usage,
-        session_id,
-        thread_name,
-        forked_from,
-        rate_limits,
-        _plan_type,
-        now,
-        model_name,
-        collaboration_mode,
-        reasoning_effort_override,
-        agents_summary,
-        refreshing_rate_limits,
-    ));
-    let handle = StatusHistoryHandle {
-        card: Arc::clone(&card),
-    };
-
-    (
-        CompositeHistoryCell::new(vec![Box::new(command), Box::new(card)]),
-        handle,
-    )
-}
-
-impl StatusHistoryCell {
+impl StatusReport {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         config: &Config,
+        model_id: String,
+        confirmed_permissions: Option<&ConfirmedPermissions>,
         requires_openai_auth: bool,
         model_provider_id: Option<&str>,
         remote_connection: Option<&RemoteConnectionStatus>,
@@ -290,7 +259,7 @@ impl StatusHistoryCell {
         thread_name: Option<String>,
         forked_from: Option<ThreadId>,
         rate_limits: &[RateLimitSnapshotDisplay],
-        _plan_type: Option<PlanType>,
+        quota_plan: Option<PlanType>,
         now: DateTime<Local>,
         model_name: &str,
         collaboration_mode: Option<&str>,
@@ -298,24 +267,12 @@ impl StatusHistoryCell {
         agents_summary: String,
         refreshing_rate_limits: bool,
     ) -> Self {
-        let approval_policy = AskForApproval::from(config.permissions.approval_policy.value());
-        let permission_profile = config.permissions.effective_permission_profile();
-        let workspace_roots = config.effective_workspace_roots();
-        let cwd = PathUri::from_abs_path(&config.cwd);
         let model_provider = model_provider_id
             .filter(|id| !id.trim().is_empty())
             .map(str::to_string);
         let mut config_entries = vec![
             ("workdir", config.cwd.display().to_string()),
             ("model", model_name.to_string()),
-            (
-                "approval",
-                config.permissions.approval_policy.value().to_string(),
-            ),
-            (
-                "sandbox",
-                summarize_permission_profile(&permission_profile, &cwd, &workspace_roots),
-            ),
         ];
         if let Some(provider_id) = &model_provider {
             config_entries.insert(2, ("provider", provider_id.clone()));
@@ -326,34 +283,54 @@ impl StatusHistoryCell {
                 .map(|effort| effort.to_string())
                 .unwrap_or_else(|| "none".to_string());
             config_entries.push(("reasoning effort", effort_value));
-            config_entries.push((
-                "reasoning summaries",
-                config
-                    .model_reasoning_summary
-                    .map(|summary| summary.to_string())
-                    .unwrap_or_else(|| "auto".to_string()),
-            ));
+            if remote_connection.is_none() {
+                config_entries.push((
+                    "reasoning summaries",
+                    config
+                        .model_reasoning_summary
+                        .map(|summary| summary.to_string())
+                        .unwrap_or_else(|| "auto".to_string()),
+                ));
+            }
         }
         let (model_name, model_details) = compose_model_display(model_name, &config_entries);
-        let approval = config_entries
-            .iter()
-            .find(|(k, _)| *k == "approval")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_else(|| "<unknown>".to_string());
-        let active_permission_profile = config.permissions.active_permission_profile();
-        let sandbox = status_permission_summary(&permission_profile, &cwd, &workspace_roots);
-        let workspace_root_suffix = workspace_root_suffix(&workspace_roots, &cwd);
-        let approval = status_approval_label(approval_policy, config.approvals_reviewer, &approval);
-        let permissions = status_permissions_label(
-            active_permission_profile.as_ref(),
-            &permission_profile,
-            approval_policy,
-            &sandbox,
-            &approval,
-            workspace_root_suffix.as_deref(),
-        );
+        let permissions = confirmed_permissions
+            .map(|snapshot| {
+                let sandbox =
+                    status_permission_summary(&snapshot.profile, &snapshot.cwd, &snapshot.roots);
+                let suffix = workspace_root_suffix(&snapshot.roots, &snapshot.cwd);
+                status_permissions_label(
+                    snapshot.active.as_ref(),
+                    &snapshot.profile,
+                    snapshot.policy,
+                    &sandbox,
+                    &snapshot.approval_label(),
+                    suffix.as_deref(),
+                )
+            })
+            .unwrap_or_else(|| "Unknown".into());
         let show_chatgpt_usage_link = requires_openai_auth;
-        let account = compose_account_display(account_display);
+        let mut account = compose_account_display(account_display);
+        let workspace_matches_provider = if remote_connection.is_some() {
+            // A connected server owns the provider definitions; only the built-in ID is certain.
+            model_provider
+                .as_deref()
+                .is_none_or(|provider| provider == OPENAI_PROVIDER_ID)
+        } else {
+            config
+                .model_providers
+                .get(
+                    model_provider
+                        .as_deref()
+                        .unwrap_or(&config.model_provider_id),
+                )
+                .is_some_and(provider_uses_first_party_auth_path)
+        };
+        if !workspace_matches_provider
+            && let Some(StatusAccountDisplay::ChatGpt { workspace, .. }) = &mut account
+        {
+            *workspace = None;
+        }
         let session_id = session_id.as_ref().map(std::string::ToString::to_string);
         let forked_from = forked_from.map(|id| id.to_string());
         let default_usage = TokenUsage::default();
@@ -378,14 +355,16 @@ impl StatusHistoryCell {
         } else {
             compose_rate_limit_data_many(rate_limits, now)
         };
-        let rate_limit_state = Arc::new(RwLock::new(StatusRateLimitState {
+        let mut rate_limit_state = StatusRateLimitState {
+            account,
             rate_limits,
             refreshing_rate_limits,
-        }));
-        let agents_summary = Arc::new(RwLock::new(agents_summary));
+        };
+        rate_limit_state.update_quota_plan(quota_plan);
         let thread_usage = StatusThreadUsage::default();
 
         Self {
+            model_id,
             model_name,
             model_details,
             directory: config.cwd.to_path_buf(),
@@ -394,13 +373,12 @@ impl StatusHistoryCell {
             model_provider,
             remote_connection: remote_connection.cloned(),
             show_chatgpt_usage_link,
-            account,
             thread_name,
             session_id,
             forked_from,
             token_usage,
             agents_summary,
-            rate_limit_state,
+            rate_limit_state: RwLock::new(rate_limit_state),
             thread_usage,
         }
     }
@@ -439,27 +417,26 @@ impl StatusHistoryCell {
         ])
     }
 
-    fn rate_limit_lines(
+    fn rate_limit_rows(
         &self,
         state: &StatusRateLimitState,
         available_inner_width: usize,
         formatter: &FieldFormatter,
-    ) -> Vec<Line<'static>> {
+    ) -> Vec<ReportRow> {
         match &state.rate_limits {
             StatusRateLimitData::Available(rows_data) => {
                 if rows_data.is_empty() {
-                    return vec![formatter.line(
+                    return vec![formatter.row(
                         "Limits",
                         vec![Span::from("not available for this account").dim()],
                     )];
                 }
 
-                self.rate_limit_row_lines(rows_data, available_inner_width, formatter)
+                self.format_limit_rows(rows_data, available_inner_width, formatter)
             }
             StatusRateLimitData::Stale(rows_data) => {
-                let mut lines =
-                    self.rate_limit_row_lines(rows_data, available_inner_width, formatter);
-                lines.push(formatter.line(
+                let mut lines = self.format_limit_rows(rows_data, available_inner_width, formatter);
+                lines.push(formatter.row(
                     "Warning",
                     vec![Span::from(if state.refreshing_rate_limits {
                         "limits may be stale - run /status again shortly."
@@ -471,13 +448,13 @@ impl StatusHistoryCell {
                 lines
             }
             StatusRateLimitData::Unavailable => {
-                vec![formatter.line(
+                vec![formatter.row(
                     "Limits",
                     vec![Span::from("not available for this account").dim()],
                 )]
             }
             StatusRateLimitData::Missing => {
-                vec![formatter.line(
+                vec![formatter.row(
                     "Limits",
                     vec![Span::from(if state.refreshing_rate_limits {
                         "refresh requested; run /status again shortly."
@@ -490,15 +467,17 @@ impl StatusHistoryCell {
         }
     }
 
-    fn rate_limit_row_lines(
+    fn format_limit_rows(
         &self,
         rows: &[StatusRateLimitRow],
         available_inner_width: usize,
         formatter: &FieldFormatter,
-    ) -> Vec<Line<'static>> {
-        let mut lines = Vec::with_capacity(rows.len().saturating_mul(2));
+    ) -> Vec<ReportRow> {
+        let mut formatted = Vec::with_capacity(rows.len());
 
         for row in rows {
+            let mut lines = Vec::new();
+            let mut value;
             match &row.value {
                 StatusRateLimitValue::Window {
                     percent_used,
@@ -507,6 +486,7 @@ impl StatusHistoryCell {
                 } => {
                     let percent_remaining = (100.0 - percent_used).clamp(0.0, 100.0);
                     let summary = format_status_limit_summary(percent_remaining);
+                    value = summary.clone();
                     let full_value_spans = vec![
                         Span::from(render_status_limit_progress_bar(percent_remaining)),
                         Span::from(" "),
@@ -525,7 +505,10 @@ impl StatusHistoryCell {
                     let base_line = Line::from(base_spans.clone());
 
                     if let Some(resets_at) = resets_at.as_ref() {
-                        let resets_span = Span::from(format!("(resets {resets_at})")).dim();
+                        let reset_text = format!("(resets {resets_at})");
+                        value.push(' ');
+                        value.push_str(&reset_text);
+                        let resets_span = Span::from(reset_text.clone()).dim();
                         let mut inline_spans = base_spans.clone();
                         inline_spans.push(Span::from(" ").dim());
                         inline_spans.push(resets_span.clone());
@@ -534,7 +517,6 @@ impl StatusHistoryCell {
                             lines.push(Line::from(inline_spans));
                         } else {
                             lines.push(base_line);
-                            let reset_text = format!("(resets {resets_at})");
                             let reset_width = formatter.value_width(available_inner_width).max(1);
                             let wrap_options =
                                 textwrap::Options::new(reset_width).break_words(false);
@@ -554,6 +536,8 @@ impl StatusHistoryCell {
                         lines.push(base_line);
                     }
                     if let Some(details) = details {
+                        value.push(' ');
+                        value.push_str(details);
                         let detail_width = formatter.value_width(available_inner_width).max(1);
                         let wrap_options = textwrap::Options::new(detail_width).break_words(false);
                         lines.extend(
@@ -567,15 +551,21 @@ impl StatusHistoryCell {
                     }
                 }
                 StatusRateLimitValue::Text(text) => {
-                    let label = row.label.clone();
-                    let spans =
-                        formatter.full_spans(label.as_str(), vec![Span::from(text.clone())]);
-                    lines.push(Line::from(spans));
+                    value = text.clone();
+                    lines.push(Line::from(
+                        formatter.full_spans(&row.label, vec![text.clone().into()]),
+                    ));
                 }
             }
+            let field = row.field_id.clone().map(|id| StatusField {
+                id,
+                label: row.label.clone(),
+                value,
+            });
+            formatted.push(ReportRow { field, lines });
         }
 
-        lines
+        formatted
     }
 
     fn collect_rate_limit_labels(
@@ -686,8 +676,13 @@ fn status_permissions_label(
             };
         }
         Some(id) => {
-            let sandbox = decorate_workspace_sandbox_label(sandbox, workspace_root_suffix);
-            return format!("Profile {id} ({sandbox}, {approval})");
+            // The legacy sandbox can omit restrictions of a named profile.
+            return match workspace_root_suffix {
+                Some(roots) if sandbox.starts_with("workspace") => {
+                    format!("Profile {id} (workspace roots{roots}, {approval})")
+                }
+                _ => format!("Profile {id} ({approval})"),
+            };
         }
         None => {}
     }
@@ -717,50 +712,56 @@ fn decorate_workspace_sandbox_label(sandbox: &str, workspace_root_suffix: Option
     }
 }
 
-fn status_approval_label(
-    approval_policy: AskForApproval,
-    approvals_reviewer: ApprovalsReviewer,
-    approval: &str,
-) -> String {
-    if approval_policy == AskForApproval::OnRequest {
-        return match approvals_reviewer {
-            ApprovalsReviewer::AutoReview => "Approve for me".to_string(),
-            ApprovalsReviewer::User => "Ask for approval".to_string(),
-        };
+impl StatusReport {
+    pub(crate) const TAB_TITLES: [&str; 3] = ["Overview", "Configuration", "Session"];
+
+    pub(crate) fn tabs(&self, width: u16) -> [StatusTab; Self::TAB_TITLES.len()] {
+        self.render_sections(width, StatusLayout::Tabs)
     }
 
-    approval.to_string()
-}
+    pub(crate) fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let [overview, mut configuration, session] =
+            self.render_sections(width, StatusLayout::FullReport);
+        configuration.lines.extend(session.lines);
+        configuration.lines.extend(overview.lines);
+        configuration.lines
+    }
 
-impl StatusHistoryCell {
-    fn content_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(Line::from(vec![
-            Span::from(format!("{}>_ ", FieldFormatter::INDENT)).dim(),
-            Span::from(Product::current().display_name()).bold(),
-            Span::from(" ").dim(),
-            Span::from(format!("(v{CODEX_CLI_VERSION})")).dim(),
-        ]));
-
-        let available_inner_width = usize::from(width.saturating_sub(4));
-        if available_inner_width == 0 {
-            return Vec::new();
+    fn render_sections(
+        &self,
+        width: u16,
+        layout: StatusLayout,
+    ) -> [StatusTab; Self::TAB_TITLES.len()] {
+        let available_width = usize::from(width);
+        if available_width == 0 {
+            return Default::default();
         }
+        let tabbed = matches!(layout, StatusLayout::Tabs);
 
-        let account_value = self.account.as_ref().map(|account| match account {
-            StatusAccountDisplay::ChatGpt { email, plan } => match (email, plan) {
-                (Some(email), Some(plan)) => format!("{email} ({plan})"),
-                (Some(email), None) => email.clone(),
-                (None, Some(plan)) => plan.clone(),
-                (None, None) => "ChatGPT".to_string(),
-            },
-            StatusAccountDisplay::ApiKey => {
-                format!(
-                    "API key configured (run {} login to use ChatGPT)",
-                    Product::current().command_name()
-                )
-            }
-        });
+        #[expect(clippy::expect_used)]
+        let rate_limit_state = self
+            .rate_limit_state
+            .read()
+            .expect("status rate-limit state poisoned");
+        let account_value = rate_limit_state
+            .account
+            .as_ref()
+            .map(|account| match account {
+                StatusAccountDisplay::ChatGpt { email, plan, .. } => match (email, plan) {
+                    (Some(email), Some(plan)) => format!("{email} ({plan})"),
+                    (Some(email), None) => email.clone(),
+                    (None, Some(plan)) => plan.clone(),
+                    (None, None) => "ChatGPT".to_string(),
+                },
+                StatusAccountDisplay::ApiKey => {
+                    "API key configured (run codex login to use ChatGPT)".to_string()
+                }
+            });
+
+        let workspace = match &rate_limit_state.account {
+            Some(StatusAccountDisplay::ChatGpt { workspace, .. }) => workspace.as_deref(),
+            _ => None,
+        };
 
         let mut labels: Vec<String> = vec!["Model", "Directory", "Permissions", "Agents.md"]
             .into_iter()
@@ -768,23 +769,14 @@ impl StatusHistoryCell {
             .collect();
         let mut seen: BTreeSet<String> = labels.iter().cloned().collect();
         let thread_name = self.thread_name.as_deref().filter(|name| !name.is_empty());
-        #[expect(clippy::expect_used)]
-        let rate_limit_state = self
-            .rate_limit_state
-            .read()
-            .expect("status history rate-limit state poisoned");
-        #[expect(clippy::expect_used)]
-        let agents_summary = self
-            .agents_summary
-            .read()
-            .expect("status history agents summary state poisoned")
-            .clone();
-
         if self.model_provider.is_some() {
             push_label(&mut labels, &mut seen, "Model provider");
         }
         if account_value.is_some() {
             push_label(&mut labels, &mut seen, "Account");
+        }
+        if workspace.is_some() {
+            push_label(&mut labels, &mut seen, "ChatGPT workspace");
         }
         if thread_name.is_some() {
             push_label(&mut labels, &mut seen, "Thread name");
@@ -805,46 +797,30 @@ impl StatusHistoryCell {
         self.collect_rate_limit_labels(&rate_limit_state, &mut seen, &mut labels);
         self.thread_usage.push_labels(&mut labels, &mut seen);
 
-        let formatter = FieldFormatter::from_labels(labels.iter().map(String::as_str));
-        let value_width = formatter.value_width(available_inner_width);
+        // The panel supplies its own gutter and limits long labels to leave room for values.
+        let (max_label_width, field_indent) = if tabbed {
+            (available_width / 3, "")
+        } else {
+            (usize::MAX, "  ")
+        };
+        let formatter = FieldFormatter::from_labels(&labels, max_label_width, field_indent);
+        let value_width = formatter.value_width(available_width);
 
-        let note_first_line = Line::from(vec![
-            Span::from("Visit ").fg(accent_color()),
-            CHATGPT_USAGE_URL.fg(accent_color()).underlined(),
-            Span::from(" for up-to-date").fg(accent_color()),
-        ]);
-        let note_second_line = Line::from(vec![
-            Span::from("information on rate limits and credits").fg(accent_color()),
-        ]);
-        let note_lines = adaptive_wrap_lines(
-            [note_first_line, note_second_line],
-            RtOptions::new(available_inner_width),
-        );
-        lines.push(Line::from(Vec::<Span<'static>>::new()));
-        // The ChatGPT usage page only applies to providers backed by OpenAI auth;
-        // providers like Bedrock manage limits and billing elsewhere.
-        if self.show_chatgpt_usage_link {
-            lines.extend(note_lines);
-            lines.push(Line::from(Vec::<Span<'static>>::new()));
-        }
+        let mut server = Vec::new();
         if let Some(remote_connection) = self.remote_connection.as_ref() {
             let value = if remote_connection.is_local_daemon {
                 Line::from("Local background server")
             } else {
-                Line::from(vec![
-                    Span::from(remote_connection.address.clone()),
-                    Span::from(" (").dim(),
-                    Span::from(remote_connection.version.clone()).dim(),
-                    Span::from(")").dim(),
-                ])
+                let mut spans = vec![remote_connection.address.clone().into()];
+                if let Some(version) = &remote_connection.version {
+                    spans.push(format!(" ({version})").dim());
+                }
+                Line::from(spans)
             };
-            let wrapped_remote = word_wrap_lines([value], RtOptions::new(value_width.max(1)));
-            let mut wrapped_remote = wrapped_remote.into_iter();
-            if let Some(first) = wrapped_remote.next() {
-                lines.push(formatter.line("Server", first.spans));
-                lines.extend(wrapped_remote.map(|line| formatter.continuation(line.spans)));
+            server.push(formatter.wrapped_row("Server", value, value_width));
+            if !tabbed {
+                server.push(ReportRow::spacer());
             }
-            lines.push(Line::from(Vec::<Span<'static>>::new()));
         }
 
         let mut model_spans = vec![Span::from(self.model_name.clone())];
@@ -854,106 +830,130 @@ impl StatusHistoryCell {
             model_spans.push(Span::from(")").dim());
         }
 
-        let directory_value = format_directory_display(&self.directory, Some(value_width));
+        let directory_value = format_directory_display(&self.directory, /*max_width*/ None);
 
-        lines.push(formatter.line("Model", model_spans));
+        let model = formatter.row_with_value("Model", model_spans, self.model_id.clone());
+        let mut overview = if tabbed {
+            let mut rows = server.clone();
+            rows.push(model.clone());
+            rows
+        } else {
+            vec![ReportRow::spacer()]
+        };
+        let mut configuration = server;
+        configuration.push(model);
         if let Some(model_provider) = self.model_provider.as_ref() {
-            lines.push(formatter.line("Model provider", vec![Span::from(model_provider.clone())]));
+            configuration
+                .push(formatter.row("Model provider", vec![Span::from(model_provider.clone())]));
         }
-        lines.push(formatter.line("Directory", vec![Span::from(directory_value)]));
-        lines.push(formatter.line("Permissions", vec![Span::from(self.permissions.clone())]));
-        lines.push(formatter.line("Agents.md", vec![Span::from(agents_summary)]));
+        configuration.push(formatter.row_with_value(
+            "Directory",
+            vec![Span::from(directory_value)],
+            self.directory.to_string_lossy().into_owned(),
+        ));
+        configuration
+            .push(formatter.row("Permissions", vec![Span::from(self.permissions.clone())]));
+        configuration
+            .push(formatter.row("Agents.md", vec![Span::from(self.agents_summary.clone())]));
 
+        let mut session = Vec::new();
         if let Some(account_value) = account_value {
-            lines.push(formatter.line("Account", vec![Span::from(account_value)]));
+            session.push(formatter.row("Account", vec![Span::from(account_value)]));
+        }
+        if let Some(workspace) = workspace {
+            session
+                .push(formatter.row("ChatGPT workspace", vec![Span::from(workspace.to_owned())]));
         }
 
         if let Some(thread_name) = thread_name {
-            lines.push(formatter.line("Thread name", vec![Span::from(thread_name.to_string())]));
+            session.push(formatter.row("Thread name", vec![Span::from(thread_name.to_string())]));
         }
         if let Some(collab_mode) = self.collaboration_mode.as_ref() {
-            lines.push(formatter.line("Collaboration mode", vec![Span::from(collab_mode.clone())]));
+            session
+                .push(formatter.row("Collaboration mode", vec![Span::from(collab_mode.clone())]));
         }
-        if let Some(session) = self.session_id.as_ref() {
-            lines.push(formatter.line("Session", vec![Span::from(session.clone())]));
+        if let Some(id) = self.session_id.as_ref() {
+            session.push(formatter.row("Session", vec![Span::from(id.clone())]));
         }
         if self.session_id.is_some()
             && let Some(forked_from) = self.forked_from.as_ref()
         {
-            lines.push(formatter.line("Forked from", vec![Span::from(forked_from.clone())]));
+            session.push(formatter.row("Forked from", vec![Span::from(forked_from.clone())]));
         }
 
-        lines.push(Line::from(Vec::<Span<'static>>::new()));
         // Hide token usage only for ChatGPT subscribers
-        if !matches!(self.account, Some(StatusAccountDisplay::ChatGpt { .. })) {
-            lines.push(formatter.line("Token usage", self.token_usage_spans()));
+        if !matches!(
+            rate_limit_state.account,
+            Some(StatusAccountDisplay::ChatGpt { .. })
+        ) {
+            overview.push(formatter.row("Token usage", self.token_usage_spans()));
         }
 
-        if let Some(spans) = self.context_window_spans() {
-            lines.push(formatter.line("Context window", spans));
+        if let Some(mut spans) = self.context_window_spans() {
+            let value = spans.iter().map(|span| span.content.as_ref()).collect();
+            if tabbed && let Some(context) = &self.token_usage.context_window {
+                let bar = render_status_limit_progress_bar(context.percent_remaining as f64);
+                if line_width(&Line::from(spans.clone())) + bar.chars().count() < value_width {
+                    spans.insert(0, format!("{bar} ").into());
+                }
+            }
+            overview.push(formatter.row_with_value("Context window", spans, value));
         }
 
-        lines.extend(self.rate_limit_lines(&rate_limit_state, available_inner_width, &formatter));
-        let thread_usage_lines = self.thread_usage.lines(&formatter, value_width);
-        if !thread_usage_lines.is_empty() {
-            lines.push(Line::from(Vec::<Span<'static>>::new()));
-            lines.extend(thread_usage_lines);
+        overview.extend(self.rate_limit_rows(&rate_limit_state, available_width, &formatter));
+        let thread_usage_rows = self.thread_usage.rows(&formatter, value_width);
+        if !thread_usage_rows.is_empty() {
+            overview.push(ReportRow::spacer());
+            overview.extend(thread_usage_rows);
         }
 
-        lines
-    }
-}
-
-impl HistoryCell for Arc<StatusHistoryCell> {
-    fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let available_inner_width = usize::from(width.saturating_sub(4));
-        if available_inner_width == 0 {
-            return Vec::new();
-        }
-        let lines = self.content_lines(width);
-        let content_width = lines.iter().map(line_width).max().unwrap_or(0);
-        let inner_width = content_width.min(available_inner_width);
-        let truncated_lines: Vec<Line<'static>> = lines
-            .into_iter()
-            .map(|line| truncate_line_to_width(line, inner_width))
-            .collect();
-
-        with_border_with_inner_width(truncated_lines, inner_width)
-    }
-
-    fn raw_lines(&self) -> Vec<Line<'static>> {
-        plain_lines(self.display_lines(u16::MAX))
-    }
-
-    fn display_hyperlink_lines(
-        &self,
-        width: u16,
-    ) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
-        let mut lines =
-            crate::terminal_hyperlinks::plain_hyperlink_lines(self.display_lines(width));
-        for line in &mut lines {
-            let visible = line
-                .line
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>();
-            if let Some(start_byte) = visible.find(CHATGPT_USAGE_URL) {
-                let start = display_width(&visible[..start_byte]);
-                line.hyperlinks
-                    .push(crate::terminal_hyperlinks::TerminalHyperlink::web(
-                        start..start + display_width(CHATGPT_USAGE_URL),
-                        CHATGPT_USAGE_URL.to_string(),
-                    ));
+        // Leave room for the two-column title mark even in a tiny terminal.
+        let indent = if available_width >= field_indent.len() + 2 {
+            field_indent
+        } else {
+            ""
+        };
+        let mut rendered = Vec::new();
+        if !tabbed {
+            let mut title = vec![indent.into()];
+            title.extend(crate::history_cell::codex_title(CODEX_CLI_VERSION));
+            rendered = word_wrap_lines(
+                [Line::from(title)],
+                RtOptions::new(available_width).subsequent_indent(indent.into()),
+            );
+            rendered.push(Line::default());
+            // Providers such as Bedrock manage limits and billing elsewhere.
+            if self.show_chatgpt_usage_link {
+                rendered.extend(word_wrap_lines(
+                    [
+                        Line::from(vec![
+                            "Visit ".fg(accent_color()),
+                            CHATGPT_USAGE_URL.fg(accent_color()).underlined(),
+                            " for up-to-date".fg(accent_color()),
+                        ]),
+                        "information on rate limits and credits"
+                            .fg(accent_color())
+                            .into(),
+                    ],
+                    RtOptions::new(available_width)
+                        .initial_indent(indent.into())
+                        .subsequent_indent(indent.into())
+                        .word_separator(textwrap::WordSeparator::AsciiSpace)
+                        .word_splitter(textwrap::WordSplitter::NoHyphenation),
+                ));
+                rendered.push(Line::default());
             }
         }
-        lines
-    }
-
-    fn transcript_hyperlink_lines(
-        &self,
-        width: u16,
-    ) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
-        self.display_hyperlink_lines(width)
+        if !rendered.is_empty() {
+            configuration.insert(
+                0,
+                ReportRow {
+                    field: None,
+                    lines: rendered,
+                },
+            );
+        }
+        [overview, configuration, session]
+            .map(|rows| formatter.layout(rows, available_width, indent))
     }
 }

@@ -12,7 +12,7 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use pretty_assertions::assert_eq;
 
-fn rate_limit_snapshot(
+pub(super) fn rate_limit_snapshot(
     used_percent: i32,
     rate_limit_reached_type: Option<RateLimitReachedType>,
     spend_control_reached: Option<bool>,
@@ -39,7 +39,9 @@ fn rate_limit_snapshot(
     }
 }
 
-fn account_rate_limits_response(snapshot: RateLimitSnapshot) -> GetAccountRateLimitsResponse {
+pub(super) fn account_rate_limits_response(
+    snapshot: RateLimitSnapshot,
+) -> GetAccountRateLimitsResponse {
     GetAccountRateLimitsResponse {
         ordinary_usage_allowed: None,
         account_id: None,
@@ -74,18 +76,11 @@ fn render_status_output(
     app_event_rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
 ) -> String {
     while app_event_rx.try_recv().is_ok() {}
-    app.chat_widget.add_status_output(
-        /*refreshing_rate_limits*/ false, /*request_id*/ None,
-    );
-    match app_event_rx.try_recv() {
-        Ok(AppEvent::InsertHistoryCell(cell)) => cell
-            .display_lines(/*width*/ 120)
-            .into_iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        other => panic!("expected status output, got {other:?}"),
-    }
+    app.chat_widget.show_status(/*quota_request*/ None);
+    let popup = render_bottom_popup(&app.chat_widget, /*width*/ 120);
+    app.chat_widget
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
+    popup
 }
 
 fn deliver_usage_limit_error(app: &mut App) {
@@ -126,7 +121,6 @@ async fn backend_banner_state_survives_widget_replacement() -> Result<()> {
             app.chat_widget
                 .handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         }
-        let before = render_bottom_popup(&app.chat_widget, /*width*/ 90);
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let init = app.chatwidget_init_for_forked_or_resumed_thread(
             &mut tui,
@@ -139,13 +133,75 @@ async fn backend_banner_state_survives_widget_replacement() -> Result<()> {
             Box::new(PlainHistoryCell::new(Vec::new())),
         );
         app.chat_widget.pre_draw_tick();
-        assert_eq!(render_bottom_popup(&app.chat_widget, /*width*/ 90), before);
+        assert_eq!(
+            render_bottom_popup(&app.chat_widget, /*width*/ 90).contains("View usage"),
+            !dismiss
+        );
         app.chat_widget.update_backend_banner(&response);
-        assert_eq!(render_bottom_popup(&app.chat_widget, /*width*/ 90), before);
+        assert_eq!(
+            render_bottom_popup(&app.chat_widget, /*width*/ 90).contains("View usage"),
+            !dismiss
+        );
         response.rate_limit_upsell = None;
         app.chat_widget.update_backend_banner(&response);
         assert!(!render_bottom_popup(&app.chat_widget, /*width*/ 90).contains("View usage"));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_rate_limit_read_updates_billing_after_its_status_card_is_gone() -> Result<()> {
+    use codex_protocol::account::PlanType;
+
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server =
+        crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    let card_id = uuid::Uuid::new_v4();
+    app.chat_widget.show_status(Some(card_id));
+    let origin = RateLimitRefreshOrigin::StatusCommand {
+        request_id: card_id,
+    };
+    let (request_id, hard_stop_generation) = app
+        .rate_limit_refresh_state
+        .start(origin, &mut app.rate_limit_hard_stop_generation)
+        .unwrap();
+    let mut replacement = app.chatwidget_init_for_forked_or_resumed_thread(
+        &mut tui,
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    replacement.has_codex_backend_auth = true;
+    replacement.initial_plan_type = Some(PlanType::Plus);
+    replacement.local_settings.tui.status_line = Some(vec!["estimated-thread-cost".into()]);
+    app.replace_chat_widget(ChatWidget::new_with_app_event(replacement));
+    let thread = ThreadId::new();
+    let mut session = test_thread_session(thread, app.config.cwd.to_path_buf());
+    session.model_provider_id = "openai".into();
+    app.enqueue_primary_thread_session(session, Vec::new())
+        .await?;
+    app.drain_active_thread_events(&mut tui).await?;
+    while events.try_recv().is_ok() {}
+
+    let quota = serde_json::from_value(serde_json::json!({"planType": "business"}))?;
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::RateLimitsLoaded {
+            request_id,
+            origin,
+            hard_stop_generation,
+            result: Ok(account_rate_limits_response(quota)),
+        },
+    ))
+    .await?;
+    assert_eq!(
+        app.chat_widget.current_plan_type(),
+        Some(PlanType::Business)
+    );
+    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event|
+        matches!(event, AppEvent::RefreshThreadUsage { thread_id, .. } if thread_id == thread)));
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -236,9 +292,10 @@ async fn stale_rate_limit_reads_preserve_newer_workspace_hard_stop_for_every_ori
                 reset_hint_request_id: app.chat_widget.start_rate_limit_reset_startup_check(),
             },
             "status" => {
-                let request_id = 7;
+                let request_id = uuid::Uuid::new_v4();
+                app.chat_widget.show_status(Some(request_id));
                 app.chat_widget
-                    .add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+                    .handle_key_event(KeyEvent::from(KeyCode::Esc));
                 RateLimitRefreshOrigin::StatusCommand { request_id }
             }
             "usage" => {
@@ -304,7 +361,7 @@ async fn stale_rate_limit_reads_preserve_newer_workspace_hard_stop_for_every_ori
         let popup = render_bottom_popup(&app.chat_widget, /*width*/ 100);
         match origin_name {
             "usage" => assert!(
-                popup.contains("Redeem reset    None available."),
+                popup.contains("Redeem reset    None available"),
                 "expected usage reset availability, got: {popup}"
             ),
             "reset-picker" => {
@@ -344,9 +401,10 @@ async fn stale_rate_limit_read_does_not_dismiss_visible_workspace_advisory() -> 
         app.chat_widget.config_ref(),
     ))
     .await?;
-    let request_id = 7;
+    let request_id = uuid::Uuid::new_v4();
+    app.chat_widget.show_status(Some(request_id));
     app.chat_widget
-        .add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
     let read_generation = app.rate_limit_hard_stop_generation;
 
     deliver_rolling_rate_limit_snapshot(
@@ -410,9 +468,10 @@ async fn post_hard_stop_rate_limit_read_clears_recovered_workspace_limit() -> Re
     )
     .await;
     let read_generation = app.rate_limit_hard_stop_generation;
-    let request_id = 7;
+    let request_id = uuid::Uuid::new_v4();
+    app.chat_widget.show_status(Some(request_id));
     app.chat_widget
-        .add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
 
     let control = Box::pin(app.handle_event(
         &mut tui,
@@ -469,9 +528,10 @@ async fn failed_rate_limit_read_preserves_visible_backend_banner() -> Result<()>
     app.chat_widget.update_backend_banner(&response);
     let before = render_bottom_popup(&app.chat_widget, /*width*/ 90);
     assert!(before.contains("Workspace needs credits"));
-    let request_id = 7;
+    let request_id = uuid::Uuid::new_v4();
+    app.chat_widget.show_status(Some(request_id));
     app.chat_widget
-        .add_status_output(/*refreshing_rate_limits*/ true, Some(request_id));
+        .handle_key_event(KeyEvent::from(KeyCode::Esc));
     let generation = app.rate_limit_hard_stop_generation;
     app.handle_event(
         &mut tui,
@@ -506,7 +566,9 @@ async fn backend_banner_reads_ignore_older_completions() -> Result<()> {
     for request_id in 1..=5 {
         app.rate_limit_refresh_state
             .start(
-                RateLimitRefreshOrigin::StatusCommand { request_id },
+                RateLimitRefreshOrigin::StatusCommand {
+                    request_id: uuid::Uuid::from_u128(request_id),
+                },
                 &mut app.rate_limit_hard_stop_generation,
             )
             .unwrap();
@@ -541,7 +603,9 @@ async fn backend_banner_reads_ignore_older_completions() -> Result<()> {
             &mut session,
             AppEvent::RateLimitsLoaded {
                 request_id: id,
-                origin: RateLimitRefreshOrigin::StatusCommand { request_id: id },
+                origin: RateLimitRefreshOrigin::StatusCommand {
+                    request_id: uuid::Uuid::from_u128(id.into()),
+                },
                 hard_stop_generation: generation,
                 result,
             },

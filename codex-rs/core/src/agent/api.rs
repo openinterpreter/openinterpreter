@@ -19,119 +19,148 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::error::Result;
 use codex_protocol::protocol::AgentStatus;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::turn_input::TurnStartOptions;
-use codex_protocol::user_input::UserInput;
+use codex_rollout_trace::ThreadTraceContext;
+use codex_tool_call_id::ToolCallId;
+use codex_user_input::ResolvedUserInput;
 use futures::future::BoxFuture;
-use futures::stream::BoxStream;
-use std::num::NonZeroU32;
-
-/// Initial observation followed by changes, with no gap between the two. Observation failures
-/// are errors, not terminal agent states. Backends own reconnection and reconciliation.
-pub type StatusSubscription = BoxStream<'static, Result<AgentInfo>>;
 
 // Keep dynamic dispatch a compile-time property of the contract.
 const _: Option<&dyn AgentControl> = None;
 
-/// Coordinates one agent tree through a local or host backend.
+/// Coordinates agent operations and shared state through a local or host backend.
 ///
-/// Every operation validates tree membership and caller authority, including calls made
-/// through stale controller handles. Unknown IDs return `ThreadNotFound`; invalid or
-/// unresolved references return `UnsupportedOperation`, preserving existing resolution
-/// errors. Backend failures must not be reported as missing targets or successful operations.
-/// Mutation success acknowledges acceptance, not completion of the requested agent work.
-///
-/// Implementations preserve MAv2 wake modes and keep loading, capacity checks and delivery
-/// behind complete operations. Hosts own transport, durable acceptance, retry identities
-/// and recovery. Those mechanisms and channel operations are separate implementation work.
+/// Implementations preserve the existing wake modes and keep loading and delivery behind
+/// complete operations. Successful delivery means accepted, not read by the model. The
+/// local backend retains its current best-effort reporting and runtime observation policy;
+/// remote ownership, retries and recovery are separate backend work.
 /// Boxed Send futures allow callers to use `Arc<dyn AgentControl>`.
 pub trait AgentControl: Send + Sync {
-    fn identity(&self) -> ControlIdentity;
+    /// Expose the account only when this controller actually owns native billing.
+    /// External controllers keep their own ledger and need not provide a numeric read.
+    fn native_rollout_budget(&self) -> Option<std::sync::Arc<crate::RolloutBudget>> {
+        None
+    }
 
-    /// Allocate, register and start a child, then accept its initial input. Return effective
-    /// settings so callers do not need a second configuration lookup.
-    fn spawn(&self, request: SpawnRequest) -> BoxFuture<'_, Result<AgentInfo>>;
+    fn identity(&self) -> SessionId;
 
-    /// Explicitly reopen an agent under the caller's authority and captured settings.
-    /// Reloading required for message delivery belongs inside `send`.
-    fn resume(
-        &self,
+    /// Resolve an ID or a name relative to the caller's captured source, without loading.
+    /// The local backend lazily registers callers with no parent before resolving, including
+    /// for direct IDs. Keeping resolution separate preserves tool error and analytics ordering.
+    fn resolve<'a>(
+        &'a self,
         caller: ThreadId,
-        target: AgentTarget,
-        config: Config,
-    ) -> BoxFuture<'_, Result<AgentInfo>>;
+        parent: Option<ThreadId>,
+        source: &'a SessionSource,
+        target: &'a str,
+    ) -> BoxFuture<'a, Result<ThreadId>>;
 
-    /// Resolve, authorize, reload if needed and accept input with its original attribution
-    /// and wake mode. Queue-only messages cannot start an idle agent; follow-ups cannot
-    /// target the root. Acceptance does not mean the model has read the input.
+    /// Start a child and accept its initial input, returning its effective settings.
+    /// Retain provisional-child ownership until this future returns its acceptance receipt.
+    /// Once returned, caller cancellation does not retract the accepted child. Subsequent
+    /// tool-result or transport publication belongs to the caller, outside this boundary.
+    /// V2 snapshots resolve effort against captured startup metadata without changing the
+    /// child's configured effort (for example, Ultra still enables proactive behavior).
+    fn spawn(
+        &self,
+        request: SpawnRequest,
+    ) -> BoxFuture<'_, Result<(LiveAgent, ThreadConfigSnapshot)>>;
+
+    /// Resolve, reload if needed and accept input. Agent messages retain their attribution
+    /// and wake mode: queue-only messages do not start work and follow-ups cannot target
+    /// the root. Legacy user input can address loaded threads outside the agent registry.
     fn send(&self, request: SendRequest) -> BoxFuture<'_, Result<DeliveryReceipt>>;
 
-    /// Stop current work without closing the agent. Return its pre-interrupt snapshot.
-    fn interrupt(&self, caller: ThreadId, target: AgentTarget) -> BoxFuture<'_, Result<AgentInfo>>;
+    /// Take queued, non-turn-starting mail in order, without loading the recipient.
+    /// This in-memory operation performs no I/O; returning transfers ownership to the caller.
+    fn take_mailbox(&self, agent: ThreadId) -> Vec<crate::PendingAgentMessage>;
 
-    /// Close the agent and its descendants. Return its pre-close snapshot.
-    fn close(&self, caller: ThreadId, target: AgentTarget) -> BoxFuture<'_, Result<AgentInfo>>;
+    /// Observe whether unread mail is available. Subscribe before the first read so
+    /// arrivals cannot be missed; notifications do not consume mail or start a turn.
+    fn watch_mailbox(&self, agent: ThreadId) -> tokio::sync::watch::Receiver<bool>;
 
-    /// Read identity, runtime state and effective settings without loading a dormant agent.
-    fn inspect(&self, caller: ThreadId, target: AgentTarget) -> BoxFuture<'_, Result<AgentInfo>>;
+    /// Load a recorded V2 child through its live immediate parent, without sending input.
+    /// Implementations validate ownership and restore the child under the parent's current
+    /// authority. Success makes the child available for attachment through its thread manager.
+    fn ensure_child_loaded(&self, parent: ThreadId, child: ThreadId) -> BoxFuture<'_, Result<()>>;
 
-    /// Return a bounded membership page. Callers own model and UI formatting.
-    fn list(&self, caller: ThreadId, query: AgentQuery) -> BoxFuture<'_, Result<AgentPage>>;
-
-    /// Subscribe without loading a dormant agent. Unavailability must remain visible.
-    fn watch(
+    /// Stop current work and return the pre-interrupt snapshot.
+    /// V2 and V3 reject root and self targets and treat known unloaded workers as
+    /// already stopped. Other modes interrupt by ID.
+    /// For a loaded worker, V3 waits for the interrupted turn to release its execution
+    /// slot. Queued work can reclaim the slot immediately.
+    fn interrupt(
         &self,
         caller: ThreadId,
         target: AgentTarget,
-    ) -> BoxFuture<'_, Result<StatusSubscription>>;
+        version: MultiAgentVersion,
+    ) -> BoxFuture<'_, Result<AgentInfo>>;
 
-    /// Atomically reserve tree-wide execution capacity. Unlimited turns return no guard.
-    /// Cancellation during acquisition must release any partial reservation. This contract
-    /// does not require changing the local policy from rejecting at capacity to waiting.
+    /// List loaded agents using the caller's captured source to resolve a path prefix.
+    /// The local backend lazily registers callers with no parent. Callers own formatting.
+    fn list<'a>(
+        &'a self,
+        caller: ThreadId,
+        parent: Option<ThreadId>,
+        source: &'a SessionSource,
+        path_prefix: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Vec<LiveAgent>>>;
+
+    /// Known direct children for V2 model context, including unloaded agents. Loaded
+    /// children come first, alphabetically within each group; an unknown parent yields none.
+    /// This reads existing membership without registering the parent or loading children.
+    fn child_agent_paths(&self, parent: ThreadId) -> BoxFuture<'_, Vec<AgentPath>>;
+
+    /// Check capacity before accepting work. This advisory check does not reserve a slot.
+    fn check_turn_admission(
+        &self,
+        version: MultiAgentVersion,
+        source: &SessionSource,
+    ) -> Result<()>;
+
+    /// Track a turn's execution until its guard drops. Local admission keeps the existing
+    /// separate capacity check and running count; it does not atomically reserve capacity.
+    /// Root and non-V2 turns return no guard.
     fn admit_turn(
         &self,
-        thread_id: ThreadId,
-        turn_id: String,
         version: MultiAgentVersion,
-        source: SessionSource,
-    ) -> BoxFuture<'_, Result<Option<AgentExecutionGuard>>>;
+        source: &SessionSource,
+    ) -> Option<AgentExecutionGuard>;
 
-    /// Account for an inference response, including compaction. Retried reports for the
-    /// same thread, turn and response must not charge the budget twice. As in the existing
-    /// rollout-budget path, `SessionBudgetExceeded` means the usage was recorded and the
-    /// budget is exhausted; retries must preserve that result without charging again.
-    fn record_usage(
-        &self,
-        thread_id: ThreadId,
-        turn_id: String,
-        response_id: String,
-        usage: TokenUsage,
-    ) -> BoxFuture<'_, Result<()>>;
+    /// Account for one inference response, including compaction. Each call records usage;
+    /// callers report it once. `SessionBudgetExceeded` means the usage was recorded and
+    /// the shared budget is now exhausted.
+    fn record_usage(&self, usage: Option<TokenUsage>, hook_units: f64)
+    -> BoxFuture<'_, Result<()>>;
 
-    /// Accept the terminal result and own completion delivery to the parent and task
-    /// initiator. Retrying the same thread/turn outcome must not duplicate delivery.
-    fn turn_finished(&self, outcome: AgentTurnOutcome) -> BoxFuture<'_, Result<()>>;
+    /// Report completion activity and deliver results according to the worker's version.
+    /// V3 workers send successful results explicitly. Local delivery is best effort.
+    fn turn_finished<'a>(
+        &'a self,
+        outcome: AgentTurnOutcome,
+        version: MultiAgentVersion,
+        trace: &'a ThreadTraceContext,
+    ) -> BoxFuture<'a, ()>;
 
-    /// Publish a root-owned update for live agents and later starts/resumes. Only the root
-    /// may change shared settings; runtimes read their own effective configuration.
-    fn propagate_config_update(
-        &self,
-        caller: ThreadId,
-        update: AgentConfigUpdate,
-    ) -> BoxFuture<'_, Result<()>>;
+    /// Read the latest shared service tier for use at normal runtime config update points.
+    fn service_tier(&self) -> Option<String>;
 
-    /// Read authoritative root evidence, including source, completeness and revision.
-    /// Fetch failures are errors. Approval consumers must revalidate the evidence revision
-    /// before accepting an approval; this read alone does not grant authorization.
-    fn get_guardian_package(&self, agent: ThreadId) -> BoxFuture<'_, Result<GuardianRootSnapshot>>;
+    /// Publish a shared setting synchronously with the runtime's root-owned config update.
+    fn propagate_config_update(&self, update: AgentConfigUpdate);
+
+    /// Read the existing bounded root evidence for a worker. The local backend returns
+    /// `None` for the root, a non-V2 tree, or an unavailable root runtime.
+    fn get_guardian_package(&self, agent: ThreadId) -> BoxFuture<'_, Option<GuardianRootSnapshot>>;
 
     fn pending_budget_reminder<'a>(
         &'a self,
         agent: ThreadId,
         window: &'a str,
-    ) -> BoxFuture<'a, Result<Option<RolloutBudgetReminder>>>;
+    ) -> BoxFuture<'a, Option<RolloutBudgetReminder>>;
 
     /// Acknowledge only after inserting the reminder into the agent's history.
     fn mark_budget_reminder_delivered<'a>(
@@ -139,18 +168,11 @@ pub trait AgentControl: Send + Sync {
         agent: ThreadId,
         window: &'a str,
         reminder: RolloutBudgetReminder,
-    ) -> BoxFuture<'a, Result<()>>;
+    ) -> BoxFuture<'a, ()>;
 }
 
-/// Persistent tree identity and its current owner generation. Clones and reconnects keep
-/// the generation; a replacement owner changes it and fences the previous owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ControlIdentity {
-    pub session_id: SessionId,
-    pub generation: uuid::Uuid,
-}
-
-/// References resolve relative to the caller. IDs still require membership checks.
+/// References resolve relative to the registered caller. IDs retain each operation's
+/// existing lookup policy, including legacy access to unregistered loaded threads.
 #[derive(Clone, Debug)]
 pub enum AgentTarget {
     Id(ThreadId),
@@ -188,10 +210,12 @@ impl AgentInfo {
 
 /// User input starts or steers a turn; agent messages retain their sender and wake mode.
 pub enum AgentInput {
-    UserInput(Vec<UserInput>),
+    UserInput(Vec<ResolvedUserInput>),
     Message {
         message: AgentMessage,
         mode: MessageDeliveryMode,
+        /// Native tool invocation to link when the recipient commits this message to history.
+        source_tool_call_id: Option<ToolCallId>,
     },
 }
 
@@ -221,34 +245,7 @@ pub struct DeliveryReceipt {
     pub submission_id: String,
 }
 
-#[derive(Clone, Debug)]
-pub enum AgentScope {
-    Tree,
-    Children(AgentTarget),
-    /// Includes the target itself.
-    Subtree(AgentTarget),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum AgentVisibility {
-    Known,
-    Loaded,
-}
-
-pub struct AgentQuery {
-    pub scope: AgentScope,
-    pub visibility: AgentVisibility,
-    /// Opaque backend cursor. Pages are observations, not a locked tree snapshot.
-    pub cursor: Option<String>,
-    /// Requested maximum; backends must also enforce their own hard page-size cap.
-    pub limit: NonZeroU32,
-}
-
-pub struct AgentPage {
-    pub agents: Vec<AgentInfo>,
-    pub next_cursor: Option<String>,
-}
-
+#[derive(Clone)]
 pub struct AgentTurnOutcome {
     pub thread_id: ThreadId,
     pub turn_id: String,
@@ -256,6 +253,8 @@ pub struct AgentTurnOutcome {
     pub parent_turn_id: Option<String>,
     pub initiating_agent_path: Option<AgentPath>,
     pub status: AgentStatus,
+    /// Typed reason used to choose guidance in the parent notification.
+    pub error_info: Option<CodexErrorInfo>,
 }
 
 /// Settings shared by the tree. A service tier of `None` restores the default tier.

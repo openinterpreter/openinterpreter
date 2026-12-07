@@ -8,7 +8,6 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
-use codex_install_context::InstallContext;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::fs;
@@ -16,42 +15,27 @@ use tokio::process::Command;
 use tokio::time::timeout;
 
 /// New daemons own their packages, regardless of how the calling CLI was installed.
-/// Preserve legacy launch state, including logs left after a daemon is stopped;
-/// settings, installer selections, and lock files alone do not prove a prior launch.
+/// Legacy logs identify a stopped standalone daemon only while its selection exists.
 pub(crate) fn package_root(codex_home: &Path) -> PathBuf {
     let dedicated = codex_home.join("packages/app-server-daemon");
-    if !matches!(dedicated.join("current").symlink_metadata(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    let present = |path: PathBuf| !matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound);
+    let state = codex_home.join("app-server-daemon");
+    if present(dedicated.join("current"))
+        || present(state.join(crate::DAEMON_PID_FILE_NAME))
+        || present(state.join(crate::DAEMON_UPDATE_PID_FILE_NAME))
     {
         return dedicated;
     }
-    let state = codex_home.join("app-server-daemon");
-    for (package, artifacts) in [
-        (
-            "app-server-daemon",
-            [
-                crate::DAEMON_PID_FILE_NAME,
-                "daemon.stderr.log",
-                crate::DAEMON_UPDATE_PID_FILE_NAME,
-                "daemon-updater.stderr.log",
-            ],
-        ),
-        (
-            "standalone",
-            [
-                crate::LEGACY_PID_FILE_NAME,
-                "app-server.stderr.log",
-                crate::LEGACY_UPDATE_PID_FILE_NAME,
-                "app-server-updater.stderr.log",
-            ],
-        ),
-    ] {
-        if artifacts.iter().any(|name| {
-            !matches!(state.join(name).symlink_metadata(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        }) {
-            return codex_home.join("packages").join(package);
-        }
+    let standalone = codex_home.join("packages/standalone");
+    if present(state.join(crate::LEGACY_PID_FILE_NAME))
+        || present(state.join(crate::LEGACY_UPDATE_PID_FILE_NAME))
+        || (present(standalone.join("current"))
+            && !present(state.join("daemon.stderr.log"))
+            && !present(state.join("daemon-updater.stderr.log"))
+            && (present(state.join("app-server.stderr.log"))
+                || present(state.join("app-server-updater.stderr.log"))))
+    {
+        return standalone;
     }
     dedicated
 }
@@ -65,65 +49,10 @@ pub(crate) fn managed_codex_bin(codex_home: &Path) -> PathBuf {
     if packaged.is_file()
         || !legacy.is_file() && (cfg!(windows) || root.ends_with("app-server-daemon"))
     {
-        return packaged;
+        packaged
+    } else {
+        legacy
     }
-
-    if legacy.is_file() {
-        return legacy;
-    }
-
-    // Source-tree and Open Interpreter package launches can carry the package
-    // layout in the executable's environment instead of the daemon state home.
-    let package_dir = InstallContext::current()
-        .package_layout
-        .as_ref()
-        .map(|layout| layout.package_dir.as_path());
-    managed_codex_bin_for_package_dir_and_current_exe(
-        codex_home,
-        package_dir,
-        std::env::current_exe().ok().as_deref(),
-    )
-}
-
-fn managed_codex_bin_for_package_dir_and_current_exe(
-    codex_home: &Path,
-    package_dir: Option<&Path>,
-    current_exe: Option<&Path>,
-) -> PathBuf {
-    if let Some(package_dir) = package_dir
-        && let Some(managed_codex) =
-            codex_install_context::managed_codex_bin_from_package_dir(package_dir)
-    {
-        return managed_codex.into_path_buf();
-    }
-
-    let package_dir = codex_home
-        .join("packages")
-        .join("standalone")
-        .join("current");
-    if let Some(managed_codex) =
-        codex_install_context::managed_codex_bin_from_package_dir(&package_dir)
-    {
-        return managed_codex.into_path_buf();
-    }
-
-    if let Some(current_exe) = current_exe
-        && let Some(current_exe_dir) = current_exe.parent()
-    {
-        let sibling_codex = current_exe_dir.join(managed_codex_file_name());
-        if sibling_codex.is_file() {
-            return sibling_codex;
-        }
-    }
-
-    if cfg!(windows) {
-        let packaged = package_dir.join("bin").join(managed_codex_file_name());
-        if packaged.is_file() || !package_dir.join(managed_codex_file_name()).is_file() {
-            return packaged;
-        }
-    }
-
-    package_dir.join(managed_codex_file_name())
 }
 
 /// Only latest-channel stable releases may run the public latest-version updater.
@@ -239,20 +168,105 @@ pub(crate) async fn managed_codex_version(codex_bin: &Path) -> Result<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ExecutableIdentity {
-    digest: [u8; 32],
+    pub(crate) digest: [u8; 32],
+    // Distinguish release generations whose executable bytes are identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) path_digest: Option<[u8; 32]>,
+}
+
+impl ExecutableIdentity {
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
 }
 
 pub(crate) async fn executable_identity(executable: &Path) -> Result<ExecutableIdentity> {
-    let bytes = fs::read(executable)
-        .await
-        .with_context(|| format!("failed to read executable {}", executable.display()))?;
-    Ok(executable_identity_from_bytes(&bytes))
+    let executable = executable.to_path_buf();
+    // Debug executables can be hundreds of MB. Stream the digest off the async
+    // runtime instead of allocating the whole file and blocking a runtime thread.
+    tokio::task::spawn_blocking(move || {
+        let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+        let mut identity = std::fs::File::open(&executable)
+            .and_then(executable_identity_from_file)
+            .with_context(|| format!("failed to read executable {}", executable.display()))?;
+        identity.path_digest = Some(path_digest(&executable));
+        Ok(identity)
+    })
+    .await
+    .context("executable identity task failed")?
 }
 
-pub(crate) fn executable_identity_from_bytes(bytes: &[u8]) -> ExecutableIdentity {
-    ExecutableIdentity {
-        digest: *blake3::hash(bytes).as_bytes(),
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const PARALLEL_HASH_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use self::executable_identity_from_reader as executable_identity_from_file;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn executable_identity_from_file(mut file: std::fs::File) -> std::io::Result<ExecutableIdentity> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
+    if workers == 1
+        || !file.metadata().is_ok_and(|metadata| {
+            metadata.is_file() && metadata.len() >= PARALLEL_HASH_BUFFER_BYTES as u64
+        })
+    {
+        return executable_identity_from_reader(file);
     }
+    // A small, temporary pool leaves CPU available for the rest of startup.
+    let Ok(pool) = rayon_core::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .build()
+    else {
+        return executable_identity_from_reader(file);
+    };
+    pool.install(|| {
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0_u8; PARALLEL_HASH_BUFFER_BYTES];
+        loop {
+            match std::io::Read::read(&mut file, &mut buffer) {
+                Ok(0) => break,
+                Ok(size) => {
+                    hasher.update_rayon(&buffer[..size]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(ExecutableIdentity {
+            digest: *hasher.finalize().as_bytes(),
+            path_digest: None,
+        })
+    })
+}
+
+pub(crate) fn executable_identity_from_reader(
+    reader: impl std::io::Read,
+) -> std::io::Result<ExecutableIdentity> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(reader)?;
+    Ok(ExecutableIdentity {
+        digest: *hasher.finalize().as_bytes(),
+        path_digest: None,
+    })
+}
+
+pub(crate) fn path_digest(path: &Path) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        hasher.update(path.as_os_str().as_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        for unit in path.as_os_str().encode_wide() {
+            hasher.update(&unit.to_le_bytes());
+        }
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn managed_codex_file_name() -> &'static str {
