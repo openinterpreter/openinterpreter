@@ -332,10 +332,22 @@ async fn process_chat_sse(
                 if let Some(tool_calls) = delta.tool_calls {
                     for tool_call in tool_calls {
                         // Providers that omit `index` (e.g. Groq's gpt-oss) are
-                        // streaming a continuation of the most recent tool call.
-                        let index = tool_call
-                            .index
-                            .unwrap_or_else(|| state.tool_calls.len().saturating_sub(1));
+                        // streaming a continuation of the most recent tool call,
+                        // unless the delta carries a new call id.
+                        let index = tool_call.index.unwrap_or_else(|| {
+                            let starts_new_call = matches!(
+                                (
+                                    state.tool_calls.last().and_then(|call| call.id.as_deref()),
+                                    tool_call.id.as_deref().filter(|id| !id.is_empty()),
+                                ),
+                                (Some(last_id), Some(id)) if last_id != id
+                            );
+                            if starts_new_call {
+                                state.tool_calls.len()
+                            } else {
+                                state.tool_calls.len().saturating_sub(1)
+                            }
+                        });
                         if index >= MAX_TOOL_CALLS_PER_RESPONSE {
                             let _ = tx_event
                                 .send(Err(ApiError::Stream(
@@ -729,6 +741,55 @@ mod tests {
                         .to_string()
             )),
             "expected a reconstructed shell tool call, got: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_chat_stream_keeps_parallel_tool_calls_without_index_apart() {
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-groq-2\",\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{",
+            "\"id\":\"call-ls\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-groq-2\",\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{",
+            "\"function\":{\"arguments\":\"[\\\"ls\\\"]}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-groq-2\",\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{",
+            "\"id\":\"call-pwd\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":[\\\"pwd\\\"]}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-groq-2\",\"model\":\"openai/gpt-oss-120b\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut tool_kinds = HashMap::new();
+        tool_kinds.insert("shell".to_string(), ToolOutputKind::Function);
+
+        let mut stream = spawn_chat_stream(
+            Box::pin(futures::stream::once(async move { Ok(sse.into()) })),
+            Duration::from_secs(1),
+            /*telemetry*/ None,
+            tool_kinds,
+        );
+
+        let mut calls = Vec::new();
+        while let Some(event) = stream.next().await {
+            if let ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
+                call_id,
+                arguments,
+                ..
+            }) = event.expect("chat stream event")
+            {
+                calls.push((call_id, arguments));
+            }
+        }
+
+        assert_eq!(
+            calls,
+            vec![
+                (
+                    "call-ls".to_string(),
+                    json!({"command": ["ls"]}).to_string()
+                ),
+                (
+                    "call-pwd".to_string(),
+                    json!({"command": ["pwd"]}).to_string()
+                ),
+            ]
         );
     }
 
