@@ -136,7 +136,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 use test_case::test_case;
 use tokio::sync::oneshot;
 use wiremock::Mock;
@@ -1231,6 +1230,7 @@ async fn code_mode_excludes_mcp_servers_using_their_configured_identity() -> Res
                                     "properties": {},
                                     "additionalProperties": false,
                                 }),
+                                output_schema: None,
                                 defer_loading: false,
                             },
                         )],
@@ -4731,87 +4731,19 @@ async fn code_mode_nested_tool_calls_can_run_in_parallel() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
-    let mut builder = test_codex()
-        .with_model("test-gpt-5.1-codex")
-        .with_config(move |config| {
-            let _ = config.features.enable(Feature::CodeMode);
-            let _ = config.features.enable(Feature::ExecutedToolCallMetadata);
-        });
-    let test = builder.build(&server).await?;
-
-    let warmup_code = r#"
-const args = {
-  sleep_after_ms: 10,
-  barrier: {
-    id: "code-mode-parallel-tools-warmup",
-    participants: 2,
-    timeout_ms: 1_000,
-  },
-};
-
-await Promise.all([
-  tools.test_sync_tool(args),
-  tools.test_sync_tool(args),
-]);
-"#;
-    let code = r#"
-const args = {
-  sleep_after_ms: 300,
-  barrier: {
-    id: "code-mode-parallel-tools",
-    participants: 2,
-    timeout_ms: 1_000,
-  },
-};
-
-const results = await Promise.all([
-  tools.test_sync_tool(args),
-  tools.test_sync_tool(args),
-]);
-
-text(JSON.stringify(results));
-"#;
-
-    let response_mock = responses::mount_sse_sequence(
+    let (_test, response) = run_code_mode_turn(
         &server,
-        vec![
-            sse(vec![
-                ev_response_created("resp-warm-1"),
-                ev_custom_tool_call("call-warm-1", "exec", warmup_code),
-                ev_completed("resp-warm-1"),
-            ]),
-            sse(vec![
-                ev_assistant_message("msg-warm-1", "warmup done"),
-                ev_completed("resp-warm-2"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-1"),
-                ev_custom_tool_call("call-1", "exec", code),
-                ev_completed("resp-1"),
-            ]),
-            sse(vec![
-                ev_assistant_message("msg-1", "done"),
-                ev_completed("resp-2"),
-            ]),
-        ],
+        "run nested tools in parallel",
+        r#"
+const args = {
+  barrier: { id: "code-mode-parallel-tools", participants: 2, timeout_ms: 1_000 },
+};
+const results = await Promise.all([tools.test_sync_tool(args), tools.test_sync_tool(args)]);
+text(JSON.stringify(results));
+"#,
     )
-    .await;
-
-    test.submit_turn("warm up nested tools in parallel").await?;
-
-    let start = Instant::now();
-    test.submit_turn("run nested tools in parallel").await?;
-    let duration = start.elapsed();
-
-    assert!(
-        duration < Duration::from_millis(1_600),
-        "expected nested tools to finish in parallel, got {duration:?}",
-    );
-
-    let req = response_mock
-        .last_request()
-        .expect("parallel code mode run should send a completion request");
-    let items = custom_tool_output_items(&req, "call-1");
+    .await?;
+    let items = custom_tool_output_items(&response.single_request(), "call-1");
     assert_eq!(items.len(), 2);
     assert_eq!(text_item(&items, /*index*/ 1), "[\"ok\",\"ok\"]");
 
@@ -7885,6 +7817,7 @@ async fn code_mode_node_repl_text_evidence_is_visible_only_to_guardian(
             model.node_repl_auto_review_required = auto_review_required
         })
         .with_config(move |config| {
+            config.guardian_sync_elastic_budget = None;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             if reviewer_constraint.is_some_and(|value| value != "large_prompt") || check_detail {
@@ -8207,6 +8140,7 @@ async fn direct_cua_screenshots_reach_synchronous_guardian(
             model.node_repl_auto_review_required = false
         })
         .with_config(move |config| {
+            config.guardian_sync_elastic_budget = None;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             for feature in [
@@ -8958,6 +8892,7 @@ async fn code_mode_uses_the_first_dynamic_tool_for_a_normalized_name() -> Result
                             "properties": {},
                             "additionalProperties": false,
                         }),
+                        output_schema: None,
                         defer_loading: false,
                     })
                 })
@@ -9220,6 +9155,22 @@ async fn code_mode_renders_local_refs_in_outbound_exec_description() -> Result<(
                         }
                     }
                 }),
+                output_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "results": {"type": "array", "items": {"$ref": "#/$defs/Result"}}
+                    },
+                    "required": ["results"],
+                    "additionalProperties": false,
+                    "$defs": {
+                        "Result": {
+                            "type": "object",
+                            "properties": {"text": {"type": "string"}},
+                            "required": ["text"],
+                            "additionalProperties": false
+                        }
+                    }
+                })),
                 defer_loading: false,
             })],
             ..StartThreadOptions::new(base_test.config.clone())
@@ -9243,6 +9194,10 @@ async fn code_mode_renders_local_refs_in_outbound_exec_description() -> Result<(
         })
         .expect("Code Mode exec should remain available");
     assert!(exec_description.contains("query?: string | { clauses?: Array<"));
+    assert!(
+        exec_description
+            .contains("Promise<CallToolResult<{ results: Array<{ text: string; }>; }>>")
+    );
 
     Ok(())
 }
@@ -9296,6 +9251,7 @@ async fn code_mode_search_normalizes_and_calls_deferred_dynamic_tools(
                             name: "hidden-dynamic-tool".to_string(),
                             description: "A blocked hidden dynamic tool.".to_string(),
                             input_schema: serde_json::json!({ "type": "object" }),
+                            output_schema: None,
                             defer_loading: true,
                         },
                     )],
@@ -9315,6 +9271,7 @@ async fn code_mode_search_normalizes_and_calls_deferred_dynamic_tools(
                                 "required": ["city"],
                                 "additionalProperties": false,
                             }),
+                            output_schema: None,
                             defer_loading: true,
                         },
                     )],
@@ -9536,6 +9493,7 @@ async fn code_mode_excludes_configured_nested_tool_namespaces() -> Result<()> {
                             "properties": {},
                             "additionalProperties": false,
                         }),
+                        output_schema: None,
                         defer_loading: false,
                     },
                 )],

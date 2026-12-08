@@ -532,6 +532,7 @@ symphonia = { version = "0.6.0", default-features = false, features = [
     "ogg",
     "wav",
 ] }
+symphonia-common = "0.6.0"
 # Keep SQLx versions in sync; when bumping, audit the SQLite constructor deny list in clippy.toml.
 sqlx = { version = "=0.9.0", default-features = false, features = [
     "chrono",
@@ -609,7 +610,7 @@ winreg = "0.55.0"
 wl-clipboard-rs = "0.9.3"
 # Keep the zip 2.x feature set. In zip 9, `bzip2-rs` selects the bzip2-sys
 # backend we already build; the default selects libbz2-rs-sys instead.
-zip = { version = "9.0.0", default-features = false, features = [
+zip = { version = "9.9.0", default-features = false, features = [
     "aes-crypto",
     "bzip2-rs",
     "deflate",

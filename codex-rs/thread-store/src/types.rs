@@ -565,6 +565,12 @@ pub struct ListTurnsParams {
 /// Store-owned turn representation used by turn pagination APIs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StoredTurn {
+    /// Verified projection position captured alongside the returned summary.
+    #[serde(skip)]
+    pub metadata_position: Option<i64>,
+    /// Inclusive turn cursor for listing metadata across turns.
+    #[serde(skip)]
+    pub cursor: Option<String>,
     /// Turn id.
     pub turn_id: String,
     /// Opaque identifier supplied by the caller when starting this turn, if any.
@@ -659,20 +665,6 @@ pub struct StoredThreadItem {
     pub completed_at_ms: Option<i64>,
     /// Serialized app-server item payload. Its lifecycle times are stored in the columns above.
     pub item_json: Vec<u8>,
-}
-
-pub struct TurnItem {
-    /// Original display order, stable across replacements.
-    pub ordinal: i64,
-    pub json: String,
-    pub in_summary: bool,
-}
-
-pub struct TurnItemBatch {
-    pub items: Vec<TurnItem>,
-    pub final_agent_ordinal: Option<i64>,
-    /// Resume after this position, or stop at the requested revision.
-    pub position: i64,
 }
 
 /// A page of persisted items within a thread, optionally filtered to a turn.

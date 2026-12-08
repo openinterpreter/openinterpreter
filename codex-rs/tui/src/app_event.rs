@@ -435,16 +435,11 @@ pub(crate) enum AppEvent {
         request_id: Uuid,
         result: Result<AgentsOverviewThreadRefresh, String>,
     },
-    /// Switch to a root session selected from the shared dashboard.
     /// Open a linked conversation in its owning session tree.
     OpenThreadLink {
         thread_id: ThreadId,
     },
-    /// Restore only if the result still belongs to the originating search.
-    RestoreArchivedAgentsOverviewThread {
-        thread_id: ThreadId,
-        scan_id: Uuid,
-    },
+    /// Switch to a root session selected from the shared dashboard.
     SelectAgentsOverviewThread {
         thread_id: ThreadId,
     },
@@ -1547,7 +1542,7 @@ pub(crate) enum AppEvent {
     ///
     /// Emitted by `ChatWidget::on_plan_item_completed` after plan stream
     /// finalization.
-    ConsolidateProposedPlan(String),
+    ConsolidateProposedPlan(crate::streaming::controller::FinalizedPlan),
 
     StartCommitAnimation,
     StopCommitAnimation,

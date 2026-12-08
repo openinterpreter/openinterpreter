@@ -265,6 +265,7 @@ mod config_refresh;
 pub(crate) mod context_window;
 mod daemon_recovery;
 mod environment;
+mod environment_attach;
 mod executor_discovery;
 pub(crate) use executor_discovery::ExecutorDiscovery;
 pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
@@ -528,6 +529,12 @@ pub(crate) struct CompactionPrefix {
 }
 
 pub(crate) enum CompactedHistoryInstallation<'a> {
+    /// Install a local audio-only checkpoint if this exact history is still current.
+    AudioBudget {
+        snapshot: &'a ContextManager,
+        turn_context: &'a TurnContext,
+        started_item: &'a TurnItem,
+    },
     Complete(
         CompactedHistoryMetadata,
         Option<(&'a CompactionTraceContext, &'a ContextManager)>,
@@ -4818,11 +4825,12 @@ impl Session {
                 self.host_skills_for_step(&turn_context, &environments)
                     .await,
             );
-            if turn_context
-                .config
-                .features
-                .enabled(Feature::CompressSkillPaths)
-            {
+            if settings.model_info.compress_skill_paths.unwrap_or_else(|| {
+                turn_context
+                    .config
+                    .features
+                    .enabled(Feature::CompressSkillPaths)
+            }) {
                 extension_data.insert(codex_skills_extension::CompressSkillPaths);
             }
             // Only skill discovery may use a turn's temporary file access. Plugin servers and
@@ -4996,10 +5004,12 @@ impl Session {
             .await?;
             Ok::<_, CodexErr>((executor_hook_sources, mcp, tool_router, extension_data))
         });
-        // Returned warnings must finish delivery even if tools fail or preparation is cancelled.
-        let (loaded_agents_md, prepared_tools) =
-            tokio::join!(load_agents_md, prepare_tools.or_cancel(cancellation_token));
-        let loaded_agents_md = loaded_agents_md?;
+        // Tool discovery can stall behind the same instruction read. Only instruction errors
+        // can short-circuit so tool failures and cancellation still allow warnings to be delivered.
+        let (loaded_agents_md, prepared_tools) = tokio::try_join!(
+            load_agents_md,
+            prepare_tools.or_cancel(cancellation_token).map(Ok),
+        )?;
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
@@ -5237,16 +5247,22 @@ impl Session {
         let installation = installation.into();
         let (compaction_model_hash, trace) = match &installation {
             CompactedHistoryInstallation::Complete(metadata, trace) => {
-                (&metadata.compaction_model_hash, *trace)
+                (Some(&metadata.compaction_model_hash), *trace)
             }
-            CompactedHistoryInstallation::Prefix(prefix) => (&prefix.model_info.comp_hash, None),
+            CompactedHistoryInstallation::Prefix(prefix) => {
+                (Some(&prefix.model_info.comp_hash), None)
+            }
+            // Audio compaction retains existing encrypted summaries and their producer hashes.
+            CompactedHistoryInstallation::AudioBudget { .. } => (None, None),
         };
-        if let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
-            matches!(
-                envelope.item,
-                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-            )
-        }) {
+        if let Some(compaction_model_hash) = compaction_model_hash
+            && let Some(checkpoint) = items.iter_mut().rev().find(|envelope| {
+                matches!(
+                    envelope.item,
+                    ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+                )
+            })
+        {
             checkpoint
                 .metadata
                 .get_or_insert_default()
@@ -5264,6 +5280,30 @@ impl Session {
             let complete_replacement =
                 matches!(&installation, CompactedHistoryInstallation::Complete(..));
             let replacement = match installation {
+                CompactedHistoryInstallation::AudioBudget {
+                    snapshot,
+                    turn_context,
+                    started_item,
+                } => {
+                    if !state.history.same_audio_input(snapshot) {
+                        return false;
+                    }
+                    let (window_number, window_ids) = state.advance_auto_compact_window();
+                    CompactedHistoryReplacement {
+                        items,
+                        world_state_baseline,
+                        metadata: CompactedHistoryMetadata {
+                            input_goal_ids: Default::default(),
+                            message: String::new(),
+                            window_number,
+                            window_ids,
+                            compaction_response_id: None,
+                            compaction_model_hash: None,
+                            reviewer_compaction_hash: None,
+                        },
+                        started_item: Some((turn_context, started_item)),
+                    }
+                }
                 CompactedHistoryInstallation::Complete(metadata, _) => {
                     let mut world_state_baseline = world_state_baseline;
                     if let Some(previous) = state.history.world_state_baseline() {

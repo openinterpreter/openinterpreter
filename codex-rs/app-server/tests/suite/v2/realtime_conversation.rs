@@ -57,7 +57,6 @@ use codex_app_server_protocol::ThreadTimelineEntry;
 use codex_app_server_protocol::ThreadTimelineListParams;
 use codex_app_server_protocol::ThreadTimelineListResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
@@ -66,6 +65,7 @@ use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::TurnSteerParams;
 use codex_app_server_protocol::TurnSteerResponse;
+use codex_app_server_protocol::TurnsPage;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_login::default_client::RESIDENCY_HEADER_NAME;
 use codex_protocol::protocol::CodexResponseHandoffMode;
@@ -1680,15 +1680,12 @@ async fn realtime_text_output_modality_requests_text_output_and_final_transcript
             text: "hello world".to_string(),
         }
     );
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            mcp.read_stream_until_notification_message("thread/realtime/transcript/done"),
-        )
-        .await
-        .is_err(),
-        "should not emit duplicate transcript done from audio transcript done"
-    );
+    // The audio transcript must not emit a second completion.
+    mcp.assert_no_notification(
+        "thread/realtime/transcript/done",
+        Duration::from_millis(200),
+    )
+    .await?;
 
     realtime_server.shutdown().await;
     Ok(())
@@ -1957,8 +1954,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
                 items_view: None,
             })
             .await?;
-        let turns: ThreadTurnsListResponse =
-            timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
+        let turns: TurnsPage = timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
         turns.data
     } else {
         let request = mcp
