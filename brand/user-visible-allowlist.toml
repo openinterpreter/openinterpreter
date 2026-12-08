@@ -1,0 +1,15 @@
+# Occurrences of the upstream product name that the user-visible brand check
+# accepts. Every entry needs a reason. Fields:
+#   path    glob over the repository path (default: every path)
+#   kind    literal, clap-doc or installer (default: every kind)
+#   text    regular expression searched in the finding's text (default: any)
+#
+# Keep entries narrow: an entry states that the occurrence is credit to the
+# upstream project, licence text, a reference to another product by its real
+# name, or an internal identifier, never the name of this product.
+#
+# Example:
+# [[allow]]
+# path = "codex-rs/some-crate/src/about.rs"
+# text = "Built on OpenAI Codex"
+# reason = "Credit to the upstream project."

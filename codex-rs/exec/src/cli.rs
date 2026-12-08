@@ -43,8 +43,7 @@ pub struct Cli {
     )]
     pub remote_auth_token_env: Option<String>,
 
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", global = true, default_value_t = false)]
+    #[arg(long = "strict-config", global = true, default_value_t = false, help = format!("Error out when config.toml contains fields that are not recognized by this version of {}", codex_brand::SHORT_NAME))]
     pub strict_config: bool,
 
     #[clap(flatten)]
@@ -59,8 +58,7 @@ pub struct Cli {
     #[arg(long, value_enum, value_name = "PROGRAM", global = true)]
     pub cyber_access_program: Option<CyberAccessProgramCliArg>,
 
-    /// Allow running Codex outside a Git repository.
-    #[arg(long = "skip-git-repo-check", global = true, default_value_t = false)]
+    #[arg(long = "skip-git-repo-check", global = true, default_value_t = false, help = format!("Allow running {} outside a Git repository", codex_brand::SHORT_NAME))]
     pub skip_git_repo_check: bool,
 
     /// Save trust for this project and future chats, including MCP commands outside the sandbox.
