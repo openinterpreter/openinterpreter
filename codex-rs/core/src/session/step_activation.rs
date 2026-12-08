@@ -364,9 +364,13 @@ impl Session {
         };
 
         // Validate the environment configuration supplied in the update.
-        let environment_config_validation = environments
-            .as_deref()
-            .map(|environments| validate_environment_configs(environments, &self.features));
+        let environment_config_validation = environments.as_deref().map(|environments| {
+            validate_environment_configs(
+                environments,
+                &self.features,
+                turn_context.config.spawn_environment_ids.as_deref(),
+            )
+        });
 
         // Confirm the task we originally targeted is still running.
         let active = self.active_turn.lock().await;
@@ -436,6 +440,15 @@ impl Session {
         // Save changed settings first. The manager then installs any new environment list before
         // waking waiting work. The next step cannot read either until we release this lock.
         if let Some(settings) = updated_settings {
+            if settings.model_info.slug
+                != task.turn_context.next_step_settings.load().model_info.slug
+                && let Some(source) = self
+                    .services
+                    .thread_extension_data
+                    .get::<super::turn_context::PredictionSource>()
+            {
+                source.invalidate_for_model_switch(&task.turn_context.sub_id);
+            }
             task.turn_context
                 .next_step_settings
                 .store(Arc::new(settings));
