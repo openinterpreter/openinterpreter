@@ -1162,6 +1162,9 @@
             "guardianv3": {
               "$ref": "#/definitions/FeatureToml_for_GuardianV3ConfigToml"
             },
+            "hide_model_catalog_in_context": {
+              "type": "boolean"
+            },
             "hooks": {
               "type": "boolean"
             },
@@ -1520,6 +1523,9 @@
               "type": "boolean"
             },
             "tui_app_server": {
+              "type": "boolean"
+            },
+            "tui_dots": {
               "type": "boolean"
             },
             "tui_extensions_statusline": {
@@ -8725,6 +8731,9 @@
         "guardianv3": {
           "$ref": "#/definitions/FeatureToml_for_GuardianV3ConfigToml"
         },
+        "hide_model_catalog_in_context": {
+          "type": "boolean"
+        },
         "hooks": {
           "type": "boolean"
         },
@@ -9083,6 +9092,9 @@
           "type": "boolean"
         },
         "tui_app_server": {
+          "type": "boolean"
+        },
+        "tui_dots": {
           "type": "boolean"
         },
         "tui_extensions_statusline": {

@@ -39,6 +39,7 @@ jobs:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
       CODEX_CI_TARGET: x86_64-unknown-linux-gnu
       # Deterministic upstream fixture, not a service credential.
       CODEX_BUNDLED_STATSIG_CLIENT_KEY: client-launch-fixture

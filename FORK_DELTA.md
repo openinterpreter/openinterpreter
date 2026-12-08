@@ -1,6 +1,6 @@
 # Fork delta
 
-Official Codex base: `7abbad450424bcafeb70af1a0f4664dda42b90c6`
+Official Codex base: `55011d8d92a1d145c6ee4031960991b13a2108e2`
 
 List each upstream-tracked path changed, moved, or removed by the fork. Include
 the reason for each exact path; directories and globs do not count. Newly added
