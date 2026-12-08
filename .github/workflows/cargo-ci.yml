@@ -99,7 +99,7 @@ jobs:
               --cargo-profile ci-test --no-fail-fast --no-tests=fail \
               -p codex-chat-wire-compat -p codex-api -p codex-model-provider-info \
               -p codex-model-provider -p codex-models-manager -p codex-product-info \
-              -p codex-utils-home-dir -p codex-core \
+              -p codex-utils-home-dir -p codex-core -p codex-state \
               -E 'not package(=codex-core) | (package(=codex-core) & (test(=client::tests::messages_provider_dispatches_native_messages_without_responses_headers) | test(=client::tests::chat_provider_dispatches_chat_http_without_responses_headers) | test(=config::runtime_settings_tests::load_config_accepts_host_chat_provider_and_exec_yield_cap)))'
       - name: Annotate failed Nextest cases
         if: failure() && steps.workspace-tests.outcome == 'failure'

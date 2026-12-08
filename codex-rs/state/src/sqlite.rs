@@ -35,6 +35,7 @@ use tokio::sync::OnceCell;
 
 mod busy_retry;
 mod connection;
+mod migration_backup;
 mod nfs;
 mod validation;
 
@@ -426,6 +427,20 @@ impl SqliteConfig {
         let pool = pool_result.map_err(|source| {
             RuntimeDbInitError::new(spec.label, "open", path.as_path(), source)
         })?;
+        // Fork hook: an existing database is copied before it is migrated forward.
+        if !matches!(spec.kind, DbKind::Logs)
+            && let Err(source) =
+                migration_backup::backup_before_pending_migrations(&pool, migrator, &path).await
+        {
+            pool.close().await;
+            return Err(RuntimeDbInitError::new(
+                spec.label,
+                "back up before migrating",
+                path.as_path(),
+                source,
+            )
+            .into());
+        }
         let started = Instant::now();
         // SQLx's SQLite migration lock is a no-op. Keep version checks and changes in
         // one transaction, retrying from a fresh snapshot after a concurrent migration.

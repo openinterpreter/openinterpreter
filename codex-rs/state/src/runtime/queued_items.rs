@@ -8,6 +8,11 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// SQLite-backed persistence for durable, thread-scoped user messages.
+///
+/// Rows whose `admission_state` is not `pending`, or whose dispatch mode is
+/// not `queue`, were claimed or settled by an earlier runtime (queue
+/// migrations 0003-0004). They are kept as history and are never listed,
+/// edited, reordered, counted against the queue cap, or dispatched again.
 #[derive(Clone)]
 pub struct SqliteQueueStore {
     pool: Arc<SqlitePool>,
@@ -90,7 +95,8 @@ impl SqliteQueueStore {
              SELECT ?, ?, ?,
                     COALESCE((SELECT MAX(queue_order) FROM queued_items WHERE thread_id = ?), -1) + 1,
                     ?, ?
-             WHERE (SELECT COUNT(*) FROM queued_items WHERE thread_id = ?) < ?
+             WHERE (SELECT COUNT(*) FROM queued_items
+                    WHERE thread_id = ? AND admission_state = 'pending') < ?
              RETURNING id, thread_id, payload_json",
         )
         .bind(Uuid::now_v7().to_string())
@@ -115,7 +121,8 @@ impl SqliteQueueStore {
         let rows = sqlx::query(
             "SELECT id, thread_id, payload_json
              FROM queued_items
-             WHERE thread_id = ?
+             WHERE thread_id = ? AND admission_state = 'pending'
+               AND admission_dispatch_mode = 'queue'
              ORDER BY queue_order LIMIT ? OFFSET ?",
         )
         .bind(thread_id.to_string())
@@ -137,7 +144,8 @@ impl SqliteQueueStore {
         let row = sqlx::query(
             "UPDATE queued_items
              SET payload_json = ?, updated_at_ms = ?
-             WHERE thread_id = ? AND id = ?
+             WHERE thread_id = ? AND id = ? AND admission_state = 'pending'
+               AND admission_dispatch_mode = 'queue'
              RETURNING id, thread_id, payload_json",
         )
         .bind(payload_json)
@@ -167,7 +175,8 @@ impl SqliteQueueStore {
         let mut transaction = self.pool.begin_immediate().await?;
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT id, queue_order FROM queued_items
-             WHERE thread_id = ? ORDER BY queue_order",
+             WHERE thread_id = ? AND admission_state = 'pending'
+               AND admission_dispatch_mode = 'queue' ORDER BY queue_order",
         )
         .bind(thread_id.to_string())
         .fetch_all(transaction.as_mut())
@@ -185,7 +194,14 @@ impl SqliteQueueStore {
             .into());
         }
         let now_ms = datetime_to_epoch_millis(Utc::now());
-        let max_queue_order = rows.last().map_or(-1, |(_, queue_order)| *queue_order);
+        // Retained non-pending rows keep their positions in the unique
+        // (thread_id, queue_order) index, so new positions start above every row.
+        let max_queue_order: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(queue_order), -1) FROM queued_items WHERE thread_id = ?",
+        )
+        .bind(thread_id.to_string())
+        .fetch_one(transaction.as_mut())
+        .await?;
         for (index, item_id) in ordered_ids.iter().enumerate() {
             sqlx::query(
                 "UPDATE queued_items SET queue_order = ?, updated_at_ms = ?
