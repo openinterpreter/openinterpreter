@@ -2788,6 +2788,7 @@ dependencies = [
  "hyper-util",
  "pretty_assertions",
  "prost",
+ "prost-types",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -3620,6 +3621,7 @@ name = "codex-extension-items"
 version = "0.0.0"
 dependencies = [
  "codex-utils-absolute-path",
+ "codex-utils-path-uri",
  "pretty_assertions",
  "schemars 0.8.22",
  "serde",

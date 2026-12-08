@@ -21,8 +21,8 @@ pub enum ConfigServerOAuth {
 #[serde(deny_unknown_fields)]
 pub struct OAuthDiscoveryOverrides {
     pub client_id: Option<String>,
-    #[serde(default)]
-    pub scopes: Vec<String>,
+    /// Omit to discover protected-resource scopes. An empty list opts out.
+    pub scopes: Option<Vec<String>>,
     pub resource: Option<String>,
     pub redirect_port: Option<u16>,
     pub device_authorization_url: Option<String>,
@@ -87,7 +87,7 @@ impl ConfigServer {
                 .filter(|url| url.scheme() == "https")
                 .ok_or("config_server URLs must use HTTPS without userinfo or fragments")
         };
-        let endpoint = validate_https_url(&self.base_url)?;
+        let endpoint = codex_http_client::validate_endpoint_url(&self.base_url, "config_server")?;
         if endpoint.query().is_some() {
             return Err("config_server.base_url must not contain a query".into());
         }
