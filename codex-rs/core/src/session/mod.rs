@@ -267,6 +267,7 @@ mod daemon_recovery;
 mod environment;
 mod executor_discovery;
 pub(crate) use executor_discovery::ExecutorDiscovery;
+pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
 mod guardian_checkpoint;
@@ -646,6 +647,15 @@ impl Session {
         CompactionResumeMetadata {
             next_item_ordinal: None,
             rejected_audio_file_ids: state.history.rejected_audio_file_ids(),
+            spawn_environment_grant: state
+                .session_configuration
+                .original_config_do_not_use
+                .spawn_environment_ids
+                .clone()
+                .map(|environment_ids| codex_history::SpawnEnvironmentGrant {
+                    thread_id: self.thread_id(),
+                    environment_ids,
+                }),
             dynamic_tools: Some(Box::new(DynamicToolsSnapshot {
                 thread_id: self.thread_id(),
                 tools: state.persisted_dynamic_tools.to_vec(),

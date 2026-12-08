@@ -1,6 +1,6 @@
 # Fork delta
 
-Official Codex base: `55011d8d92a1d145c6ee4031960991b13a2108e2`
+Official Codex base: `97c6e6c4d22fb45d7a84fb2a2a5610c244c639f7`
 
 List each upstream-tracked path changed, moved, or removed by the fork. Include
 the reason for each exact path; directories and globs do not count. Newly added
@@ -48,6 +48,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/core/config.schema.json` | Document Chat and Messages and the legacy code-mode yield ceiling. |
 | `codex-rs/core/src/client.rs` | Dispatch Chat and Messages through existing request and authorization gates without using first-party workspace routing or metadata. |
 | `codex-rs/core/src/client_tests.rs` | Verify Chat and Messages HTTP dispatch and the absence of Responses-only metadata. |
+| `codex-rs/core/src/config/managed_features.rs` | formatting only; upstream landed this file unformatted at 97c6e6c4; drop this entry when upstream formats it |
 | `codex-rs/core/src/config/mod.rs` | Preserve the configured code-mode yield ceiling. |
 | `codex-rs/core/src/config/runtime_settings_tests.rs` | Load a host-shaped config with both a Chat provider and a code-mode maximum yield. |
 | `codex-rs/core/src/tools/code_mode/mod.rs` | Apply the configured yield ceiling without relaxing provider session limits. |
