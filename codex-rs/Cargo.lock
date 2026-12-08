@@ -2589,6 +2589,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-brand"
+version = "0.0.0"
+dependencies = [
+ "pretty_assertions",
+ "toml 0.9.11+spec-1.1.0",
+]
+
+[[package]]
 name = "codex-build-info"
 version = "0.0.0"
 dependencies = [
@@ -2672,6 +2680,7 @@ dependencies = [
  "codex-app-server-protocol",
  "codex-app-server-test-client",
  "codex-arg0",
+ "codex-brand",
  "codex-build-info",
  "codex-cloud-config",
  "codex-config",
@@ -3355,6 +3364,7 @@ dependencies = [
  "codex-app-server-protocol",
  "codex-apply-patch",
  "codex-arg0",
+ "codex-brand",
  "codex-cloud-config",
  "codex-config",
  "codex-core",
@@ -3487,6 +3497,7 @@ dependencies = [
  "codex-app-server",
  "codex-arg0",
  "codex-aws-auth",
+ "codex-brand",
  "codex-build-info",
  "codex-cloud-config",
  "codex-config",
@@ -5469,6 +5480,7 @@ dependencies = [
  "codex-app-server-protocol",
  "codex-arg0",
  "codex-backend-client",
+ "codex-brand",
  "codex-build-info",
  "codex-cloud-config",
  "codex-config",

@@ -28,6 +28,7 @@ workspace = true
 
 [dependencies]
 base64 = { workspace = true }
+codex-brand = { workspace = true }
 codex-utils-process = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

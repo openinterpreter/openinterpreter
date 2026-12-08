@@ -51,6 +51,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod app_cmd;
 mod app_server_proxy;
+mod brand_text;
 mod config_override_args;
 mod daemon_install;
 mod daemon_telemetry;
@@ -107,20 +108,20 @@ use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::user_input::UserInput;
 
-/// Codex CLI
-///
-/// If no subcommand is specified, options will be forwarded to the interactive CLI.
 #[derive(Debug, Parser)]
 #[clap(
     author,
     version,
+    name = codex_brand::VERSION_NAME,
+    about = brand_text::about(),
+    long_about = brand_text::long_about(),
     // If a sub‑command is given, ignore requirements of the default args.
     subcommand_negates_reqs = true,
     // The executable is sometimes invoked via a platform‑specific name like
     // `codex-x86_64-unknown-linux-musl`, but the help output should always use
-    // the generic `codex` command name that users run.
-    bin_name = "codex",
-    override_usage = "codex [OPTIONS] [PROMPT]\n       codex [OPTIONS] <COMMAND> [ARGS]"
+    // the branded command name that users run.
+    bin_name = codex_brand::COMMAND,
+    override_usage = brand_text::usage()
 )]
 struct MultitoolCli {
     #[clap(flatten)]
@@ -148,8 +149,7 @@ enum Subcommand {
     #[clap(hide = true)]
     TcpTunnel(codex_tcp_tunnel::Args),
 
-    /// Run Codex non-interactively.
-    #[clap(visible_alias = "e")]
+    #[clap(visible_alias = "e", about = brand_text::exec_about(), long_about = None)]
     Exec(ExecCli),
 
     /// Run a code review non-interactively.
@@ -165,10 +165,10 @@ enum Subcommand {
     /// Remove stored authentication credentials.
     Logout(LogoutCommand),
 
-    /// Manage external MCP servers for Codex.
+    #[clap(about = format!("Manage external MCP servers for {}", codex_brand::SHORT_NAME), long_about = None)]
     Mcp(McpCli),
 
-    /// Manage Codex plugins.
+    #[clap(about = format!("Manage {} plugins", codex_brand::SHORT_NAME), long_about = None)]
     Plugin(PluginCli),
 
     /// [experimental] Run the app server or related tooling.
@@ -184,10 +184,10 @@ enum Subcommand {
     /// Generate shell completion scripts.
     Completion(CompletionCommand),
 
-    /// Update Codex to the latest version.
+    #[clap(about = format!("Update {} to the latest version", codex_brand::SHORT_NAME), long_about = None)]
     Update,
 
-    /// Diagnose local Codex installation, config, auth, and runtime health.
+    #[clap(about = brand_text::doctor_about(), long_about = None)]
     Doctor(DoctorCommand),
 
     /// Run commands within a Codex-provided sandbox.
@@ -306,8 +306,7 @@ struct DebugModelsCommand {
 
 #[derive(Debug, Parser)]
 struct ReviewCommand {
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
+    #[arg(long = "strict-config", default_value_t = false, help = brand_text::strict_config_help())]
     strict_config: bool,
 
     /// Save trust for this project and future chats, including MCP commands outside the sandbox.
@@ -394,8 +393,7 @@ struct SessionArchiveConfigOverrides {
     #[clap(flatten)]
     shared: SharedCliOptions,
 
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
+    #[arg(long = "strict-config", default_value_t = false, help = brand_text::strict_config_help())]
     strict_config: bool,
 
     #[clap(flatten)]
@@ -519,13 +517,13 @@ struct LoginCommand {
 
     #[arg(
         long = "with-api-key",
-        help = "Read the API key from stdin (e.g. `printenv OPENAI_API_KEY | codex login --with-api-key`)"
+        help = brand_text::login_with_api_key_help()
     )]
     with_api_key: bool,
 
     #[arg(
         long = "with-access-token",
-        help = "Read the access token from stdin (e.g. `printenv CODEX_ACCESS_TOKEN | codex login --with-access-token`)"
+        help = brand_text::login_with_access_token_help()
     )]
     with_access_token: bool,
 
@@ -582,8 +580,7 @@ struct AppServerCommand {
     #[command(flatten)]
     code_mode_host: codex_app_server::AppServerCodeModeHostArgs,
 
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
+    #[arg(long = "strict-config", default_value_t = false, help = brand_text::strict_config_help())]
     strict_config: bool,
 
     /// Transport endpoint URL. Supported values: `stdio://` (default),
@@ -2806,7 +2803,7 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: Tui
 
 fn print_completion(cmd: CompletionCommand) {
     let mut app = MultitoolCli::command();
-    let name = "codex";
+    let name = codex_brand::COMMAND;
     generate(cmd.shell, &mut app, name, &mut std::io::stdout());
 }
 
@@ -3539,20 +3536,19 @@ enabled = true
 
     #[test]
     fn plugin_marketplace_help_uses_plugin_namespace() {
+        let command = codex_brand::COMMAND;
         let help = help_from_args(&["codex", "plugin", "marketplace", "--help"]);
         assert!(
-            help.contains("Usage: codex plugin marketplace [OPTIONS] <COMMAND>"),
+            help.contains(&format!(
+                "Usage: {command} plugin marketplace [OPTIONS] <COMMAND>"
+            )),
             "{help}"
         );
 
-        for (subcommand, usage) in [
-            ("add", "Usage: codex plugin marketplace add"),
-            ("list", "Usage: codex plugin marketplace list"),
-            ("upgrade", "Usage: codex plugin marketplace upgrade"),
-            ("remove", "Usage: codex plugin marketplace remove"),
-        ] {
+        for subcommand in ["add", "list", "upgrade", "remove"] {
+            let usage = format!("Usage: {command} plugin marketplace {subcommand}");
             let help = help_from_args(&["codex", "plugin", "marketplace", subcommand, "--help"]);
-            assert!(help.contains(usage), "{help}");
+            assert!(help.contains(&usage), "{help}");
         }
     }
 

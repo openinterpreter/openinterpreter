@@ -9,6 +9,7 @@ members = [
     "agent-roles",
     "backend-client",
     "cloud-client",
+    "brand",
     "chat-wire-compat",
     "bwrap",
     "build-info",
@@ -286,6 +287,7 @@ codex-memories-write = { path = "memories/write" }
 codex-mcp = { path = "codex-mcp" }
 codex-mcp-extension = { path = "ext/mcp" }
 codex-model-provider-info = { path = "model-provider-info" }
+codex-brand = { path = "brand" }
 codex-chat-wire-compat = { path = "chat-wire-compat" }
 codex-provider-catalog = { path = "provider-catalog" }
 codex-product-info = { path = "product-info" }
