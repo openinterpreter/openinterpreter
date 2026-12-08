@@ -1401,9 +1401,11 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
-            // The Cloud preview does not have a skills catalog.
+            // A queued refresh can outlive the switch to a Dot. Resuming a coding
+            // thread already reloads its skills. Cloud has no skills catalog.
             AppEvent::CodexOp(AppCommand::ListSkills { .. })
-                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
+                if self.chat_widget.dot_room.is_some()
+                    || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
                     && let Some(thread_id) = self.active_thread_id()
@@ -3794,10 +3796,8 @@ impl App {
                 if let Some(doc) = self.threads.sidebars.get_mut(&Some(parent)).and_then(|pane| pane.documents.get_mut(&tab))
                     && doc.backend == backend_id
                 {
-                    if model_load && doc.model_loading() && app_server.backend_id() == backend_id {
-                        doc.finish_model_load(app_server, result).await;
-                        tui.frame_requester().schedule_frame();
-                    } else if doc.watch.as_ref().is_some_and(|(id, _)| *id == request) {
+                    let snapshot = model_load && doc.model_loading() && app_server.backend_id() == backend_id;
+                    if snapshot || doc.watch.as_ref().is_some_and(|(id, _)| *id == request) {
                         doc.loaded(result);
                         tui.frame_requester().schedule_frame();
                     }

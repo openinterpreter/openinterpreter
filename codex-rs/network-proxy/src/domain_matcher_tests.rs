@@ -23,6 +23,14 @@ fn comparison_keys_preserve_differences_between_grants_and_restrictions() -> Res
 }
 
 #[test]
+fn nat64_wildcards_still_restrict_the_translated_route() -> Result<()> {
+    let denied = compile_denylist(&["64:ff9b::*".into()])?;
+    assert!(denied.restricts_ip("64:ff9b::8.8.8.8".parse()?));
+    assert!(!denied.restricts_ip("8.8.8.8".parse()?));
+    Ok(())
+}
+
+#[test]
 fn unicode_wildcards_preserve_utf8_byte_matching() {
     for (pattern, host, expected) in [
         ("api?.com", "api1.com", true),
@@ -210,8 +218,7 @@ fn policy_loading_rejects_an_invalid_entry_in_either_list() {
             config.set_allowed_domains(invalid);
         }
         assert!(
-            crate::state::build_config_state(config, Default::default(), crate::Platform::native())
-                .is_err()
+            crate::ConfigState::new(config, Default::default(), crate::Platform::native()).is_err()
         );
     }
 }
