@@ -99,12 +99,12 @@ jobs:
             --exec-server-bin "$release_dir/codex-exec-server$exe" \
             "${resource_args[@]}" --archive-output "dist/open-interpreter-package-$TARGET.tar.gz"
           CODEX_REPO_ROOT="$PWD" PYTHONPATH=scripts python - \
-            "$package_dir/bin/interpreter$exe" <<'PY'
+            "$package_dir" <<'PY'
           import os
           import sys
           from pathlib import Path
           from codex_package.oix_candidate import validate_packaged_version
-          validate_packaged_version(Path(sys.argv[1]), os.environ["PACKAGE_VERSION"])
+          validate_packaged_version(Path(sys.argv[1]), os.environ["TARGET"], os.environ["PACKAGE_VERSION"])
           PY
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:

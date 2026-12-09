@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import os
 import tarfile
 import tempfile
 import unittest
@@ -25,9 +26,8 @@ class OixCandidateTest(unittest.TestCase):
         self.binary = self.root / "input"
         self.binary.write_bytes(b"fixture, not a native binary")
         self.binary.chmod(0o755)
-        self.variant = PACKAGE_VARIANTS["open-interpreter"]
 
-    def package(self, target):
+    def package(self, target, variant_name="open-interpreter"):
         spec = TARGET_SPECS[target]
         package = self.root / target
         package.mkdir()
@@ -38,8 +38,9 @@ class OixCandidateTest(unittest.TestCase):
             binary if spec.is_windows else None,
             binary if spec.is_windows else None,
         )
-        build_package_dir(package, "1.2.3", self.variant, spec, inputs)
-        validate_package_dir(package, self.variant, spec)
+        variant = PACKAGE_VARIANTS[variant_name]
+        build_package_dir(package, "1.2.3", variant, spec, inputs)
+        validate_package_dir(package, variant, spec)
         return package
 
     def make_archive(self, target, package):
@@ -63,16 +64,79 @@ class OixCandidateTest(unittest.TestCase):
 
     def test_smoke_requires_exact_packaged_name_and_version(self):
         with patch.object(candidate.subprocess, "run") as run:
-            for output in (b"interpreter 1.2.3\n", b"interpreter 1.2.3\r\n"):
+            for target in candidate.TARGETS:
+                suffix = TARGET_SPECS[target].exe_suffix
+                output = b"interpreter 1.2.3\r\n" if suffix else b"interpreter 1.2.3\n"
+                package = self.package(target)
+                run.reset_mock()
                 run.return_value = SimpleNamespace(stdout=output)
-                candidate.validate_packaged_version(self.binary, "1.2.3")
-            run.assert_called_with([str(self.binary.resolve()), "--version"], check=True,
-                                   stdout=candidate.subprocess.PIPE, timeout=30)
+                candidate.validate_packaged_version(package, target, "1.2.3")
+                self.assertEqual([call.args[0] for call in run.call_args_list], [
+                    [str(package.resolve() / "bin" / f"{name}{suffix}"), "--version"]
+                    for name in ("interpreter", "i")
+                ])
             for output in (b"interpreter 0.0.0\n", b"codex 1.2.3\n",
                            b"interpreter 1.2.3 extra\n", b"interpreter 1.2.3\n\n"):
-                with self.subTest(output=output), self.assertRaisesRegex(ValueError, "exactly"):
-                    run.return_value = SimpleNamespace(stdout=output)
-                    candidate.validate_packaged_version(self.binary, "1.2.3")
+                with self.subTest(output=output), self.assertRaisesRegex(ValueError, "i.* exactly"):
+                    run.side_effect = [
+                        SimpleNamespace(stdout=b"interpreter 1.2.3\n"),
+                        SimpleNamespace(stdout=output),
+                    ]
+                    candidate.validate_packaged_version(package, target, "1.2.3")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shell fixture")
+    def test_executes_both_packaged_paths(self):
+        target = "x86_64-apple-darwin"
+        self.binary.write_bytes(
+            b'#!/bin/sh\ncase "$0" in */interpreter|*/i) ;; *) exit 1;; esac\n'
+            b'[ "$1" = --version ] || exit 2\nprintf "interpreter 1.2.3\\n"\n'
+        )
+        candidate.validate_packaged_version(self.package(target), target, "1.2.3")
+
+    def test_upstream_variants_do_not_add_alias(self):
+        for target, variant in [("x86_64-apple-darwin", "codex"),
+                                ("x86_64-pc-windows-msvc", "codex-app-server")]:
+            with self.subTest(variant=variant):
+                package = self.package(target, variant)
+                self.assertFalse((package / "bin" / f"i{TARGET_SPECS[target].exe_suffix}").exists())
+
+    def test_alias_archive_refusals(self):
+        for target in candidate.TARGETS:
+            with self.subTest(target=target):
+                package = self.package(target)
+                spec = TARGET_SPECS[target]
+                primary = package / "bin" / f"interpreter{spec.exe_suffix}"
+                alias = package / "bin" / f"i{spec.exe_suffix}"
+                self.assertFalse(alias.is_symlink())
+                self.assertEqual(alias.read_bytes(), primary.read_bytes())
+                self.assertFalse(alias.samefile(primary))
+                alias.write_bytes(b"x" * primary.stat().st_size)
+                with self.assertRaisesRegex(ValueError, "alias bytes differ"):
+                    candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+                alias.unlink()
+                with self.assertRaisesRegex(ValueError, "missing executable"):
+                    candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+                for linked, error in [(False, "alias mode differs"), (True, "invalid or duplicate")]:
+                    archive_path = self.make_archive(target, package)
+                    with tarfile.open(archive_path, "r:gz") as original:
+                        with tarfile.open(self.root / "malformed.tar.gz", "w:gz") as malformed:
+                            for member in original:
+                                with_stream = original.extractfile(member) if member.isreg() else None
+                                malformed.addfile(member, with_stream)
+                                if with_stream is not None:
+                                    with_stream.close()
+                            added = tarfile.TarInfo(f"bin/{alias.name}")
+                            added.mode = original.getmember(f"bin/{primary.name}").mode ^ 0o020
+                            if linked:
+                                added.type = tarfile.SYMTYPE
+                                added.linkname = primary.name
+                                malformed.addfile(added)
+                            else:
+                                added.size = primary.stat().st_size
+                                with primary.open("rb") as stream:
+                                    malformed.addfile(added, stream)
+                    with self.assertRaisesRegex(ValueError, error):
+                        candidate.validate_archive(self.root / "malformed.tar.gz", target, "1.2.3")
 
     def test_six_targets_and_identical_manifest_aliases(self):
         expected = {}

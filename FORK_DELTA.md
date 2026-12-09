@@ -65,6 +65,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |
 | `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor explicit INTERPRETER_HOME on retained hosts while preserving upstream default and validation. |
+| `scripts/codex_package/layout.py` | Stage the Open Interpreter entrypoint alias as a regular byte copy; leave upstream variants unchanged. |
 | `scripts/codex_package/targets.py` | Assemble the Open Interpreter release layout without changing either upstream variant. |
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
 | `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |

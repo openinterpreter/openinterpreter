@@ -36,9 +36,13 @@ class PackageVariant:
     name: str
     cargo_bin: str
     executable_stem: str
+    alias_stem: str | None = None
 
     def entrypoint_name(self, spec: TargetSpec) -> str:
         return f"{self.executable_stem}{spec.exe_suffix}"
+
+    def alias_name(self, spec: TargetSpec) -> str | None:
+        return None if self.alias_stem is None else f"{self.alias_stem}{spec.exe_suffix}"
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ PACKAGE_VARIANTS: dict[str, PackageVariant] = {
         name="open-interpreter",
         cargo_bin="codex",
         executable_stem="interpreter",
+        alias_stem="i",
     ),
     "codex": PackageVariant(
         name="codex",
