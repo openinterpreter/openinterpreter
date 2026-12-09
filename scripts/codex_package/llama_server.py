@@ -82,14 +82,23 @@ def verify_static_elf_interpreter(binary, header: bytes) -> None:
     program_offset = struct.unpack_from("<Q", header, 32)[0]
     entry_size = struct.unpack_from("<H", header, 54)[0]
     entry_count = struct.unpack_from("<H", header, 56)[0]
-    if not entry_count:
-        return  # A statically linked executable has no interpreter.
-    if not program_offset or entry_size < 56:
+    binary.seek(0, 2)
+    size = binary.tell()
+    if (not 0 < entry_count < 0xFFFF or entry_size != 56 or program_offset < 64
+            or program_offset + entry_size * entry_count > size):
         raise RuntimeError("llama-server has an invalid ELF program header table.")
-    for index in range(entry_count):
-        binary.seek(program_offset + index * entry_size)
+    binary.seek(program_offset)
+    executable_load = False
+    for _ in range(entry_count):
         entry = binary.read(56)
         if len(entry) != 56:
             raise RuntimeError("llama-server has a truncated ELF program header table.")
-        if struct.unpack_from("<I", entry)[0] == 3:  # PT_INTERP
+        kind, flags, offset, _, _, file_size, memory_size, _ = struct.unpack("<IIQQQQQQ", entry)
+        if kind == 3:  # PT_INTERP
             raise RuntimeError("Static llama-server must have no PT_INTERP program header.")
+        if kind == 1:  # PT_LOAD
+            if file_size > memory_size or (file_size and offset + file_size > size):
+                raise RuntimeError("llama-server has an invalid ELF load segment.")
+            executable_load |= bool(flags & 1 and file_size)  # PF_X
+    if not executable_load:
+        raise RuntimeError("llama-server has no executable ELF load segment.")

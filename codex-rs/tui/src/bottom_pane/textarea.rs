@@ -23,6 +23,9 @@
 //! Mouse selection and wheel browsing use those same visual rows and keep graphemes and elements
 //! atomic. Wheel browsing leaves the caret in place; moving or editing returns to caret following.
 //! The editing module resolves replacement targets shared by insertion and paste-context inspection.
+//! Linewise Vim paste fills an empty draft without adding a surrounding blank line;
+//! `p` inserts below the current line and `P` inserts above.
+//! Characterwise `P` inserts before the cursor, keeping atomic register elements intact.
 
 use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::is_altgr;
@@ -65,6 +68,7 @@ pub(in crate::bottom_pane) mod register;
 mod single_line;
 mod vim;
 mod vim_commands;
+mod vim_counts;
 mod vim_search;
 mod wrapping;
 
@@ -165,6 +169,7 @@ pub(crate) struct TextArea {
     next_element_id: u64,
     kill_buffer: String,
     kill_buffer_kind: KillBufferKind,
+    kill_buffer_literal_slash: Option<usize>,
     register_elements: register::RegisterElements,
     vim_enabled: bool,
     vim_mode: VimMode,
@@ -173,7 +178,7 @@ pub(crate) struct TextArea {
     vim_search: vim_search::VimSearch,
     vim_search_enabled: bool,
     editor_keymap: Arc<EditorKeymap>,
-    vim_normal_keymap: VimNormalKeymap,
+    vim_normal_keymap: Arc<VimNormalKeymap>,
     vim_operator_keymap: VimOperatorKeymap,
     vim_search_keymap: VimSearchKeymap,
     vim_text_object_keymap: VimTextObjectKeymap,
@@ -204,12 +209,13 @@ impl TextAreaState {
 enum KillBufferKind {
     /// Characterwise kills and yanks paste at the cursor.
     Characterwise,
-    /// Linewise kills and yanks paste as whole lines below the cursor line.
+    /// Linewise kills and yanks paste as whole lines above or below the cursor line.
     Linewise,
 }
 
 /// The last editor kill or Vim yank, carried between chat composers in the same TUI session.
 pub(crate) struct KillBufferSnapshot {
+    literal_slash: Option<usize>,
     text: String,
     kind: KillBufferKind,
     pub(in crate::bottom_pane) elements: Arc<Vec<TextElementSnapshot>>,
@@ -241,6 +247,7 @@ impl TextArea {
             next_element_id: 1,
             kill_buffer: String::new(),
             kill_buffer_kind: KillBufferKind::Characterwise,
+            kill_buffer_literal_slash: None,
             register_elements: register::RegisterElements::default(),
             vim_enabled: false,
             vim_mode: VimMode::Insert,
@@ -375,7 +382,9 @@ impl TextArea {
     /// This is observable so the composer can avoid stealing the second key of
     /// `d{motion}` or `y{motion}` for higher-level shortcuts.
     pub(crate) fn is_vim_operator_pending(&self) -> bool {
-        self.vim_query().is_some() || !matches!(self.vim_pending, VimPending::None)
+        self.vim_query().is_some()
+            || self.vim_commands.counts.active()
+            || !matches!(self.vim_pending, VimPending::None)
     }
 
     /// Return the keymap context that owns the next editing key.
@@ -401,6 +410,7 @@ impl TextArea {
     /// current keymap state.
     pub(crate) fn enter_vim_insert_mode(&mut self) {
         if self.vim_enabled {
+            self.vim_commands.counts = Default::default();
             self.vim_mode = VimMode::Insert;
             self.vim_pending = VimPending::None;
             self.clear_vim_replace_recovery();
@@ -419,6 +429,7 @@ impl TextArea {
     /// stale visual target.
     pub(crate) fn enter_vim_normal_mode(&mut self) {
         if self.vim_enabled {
+            self.vim_commands.counts = Default::default();
             self.vim_mode = VimMode::Normal;
             self.vim_pending = VimPending::None;
             self.cancel_vim_search();
@@ -492,18 +503,23 @@ impl TextArea {
         self.text_revision
     }
 
-    /// Changes when an edit inserts text at the beginning, but not when deletion exposes text.
+    /// Changes when an edit inserts a prefix for the composer to interpret. Deletion and
+    /// linewise Vim put preserve literal text even when it starts with a shell prefix.
     pub(super) fn prefix_insertion_revision(&self) -> u64 {
         self.prefix_insertion_revision
     }
 
     pub fn insert_str_at(&mut self, pos: usize, text: &str) {
+        self.insert_str_at_with_prefix_policy(pos, text, /*recognize_prefix*/ true);
+    }
+
+    fn insert_str_at_with_prefix_policy(&mut self, pos: usize, text: &str, recognize_prefix: bool) {
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
         self.mouse_selection = None;
         self.clear_vim_replace_recovery();
         let pos = self.clamp_pos_for_insertion(pos);
-        if pos == 0 && !text.is_empty() {
+        if recognize_prefix && pos == 0 && !text.is_empty() {
             self.prefix_insertion_revision = self.prefix_insertion_revision.wrapping_add(1);
         }
         if !text.is_empty() {
@@ -745,7 +761,9 @@ impl TextArea {
         self.last_click = None;
         self.end_mouse_drag();
         if keymap.insert_newline.is_pressed(event) {
-            self.insert_str("\n");
+            if !self.single_line {
+                self.insert_str("\n");
+            }
             return;
         }
 
@@ -866,13 +884,25 @@ impl TextArea {
     }
 
     fn handle_vim_input(&mut self, event: KeyEvent) {
-        if self.handle_vim_search_key(event) {
+        if self.consume_vim_count(event) {
             return;
         }
+        if self.handle_vim_search_key(event) {
+            if self.vim_query().is_none() {
+                self.vim_commands.counts = Default::default();
+            }
+            return;
+        }
+        let was_pending = !matches!(self.vim_pending, VimPending::None);
         let prior_mode = self.vim_mode;
         match self.vim_mode {
             VimMode::Insert | VimMode::Replace => self.handle_vim_insert(event),
             VimMode::Normal => self.handle_vim_normal(event),
+        }
+        if !was_pending && matches!(self.vim_pending, VimPending::Operator(_)) {
+            self.vim_commands.counts.start_operator();
+        } else if matches!(self.vim_pending, VimPending::None) {
+            self.vim_commands.counts = Default::default();
         }
         if matches!(prior_mode, VimMode::Insert | VimMode::Replace)
             && self.vim_mode == VimMode::Normal
@@ -956,40 +986,8 @@ impl TextArea {
             }
             return;
         }
-        if self.vim_normal_keymap.move_left.is_pressed(event) {
-            self.move_cursor_left();
-            return;
-        }
-        if self.vim_normal_keymap.move_right.is_pressed(event) {
-            self.move_cursor_right();
-            return;
-        }
-        if self.vim_normal_keymap.move_down.is_pressed(event) {
-            self.move_cursor_down();
-            return;
-        }
-        if self.vim_normal_keymap.move_up.is_pressed(event) {
-            self.move_cursor_up();
-            return;
-        }
-        if self.vim_normal_keymap.move_word_forward.is_pressed(event) {
-            self.set_cursor(self.beginning_of_next_word());
-            return;
-        }
-        if self.vim_normal_keymap.move_word_backward.is_pressed(event) {
-            self.set_cursor(self.beginning_of_previous_word());
-            return;
-        }
-        if self.vim_normal_keymap.move_word_end.is_pressed(event) {
-            self.set_cursor(self.vim_word_end_cursor());
-            return;
-        }
-        if self.vim_normal_keymap.move_line_start.is_pressed(event) {
-            self.set_cursor(self.beginning_of_current_line());
-            return;
-        }
-        if self.vim_normal_keymap.move_line_end.is_pressed(event) {
-            self.set_cursor(self.vim_line_end_cursor());
+        if let Some(motion) = self.vim_normal_motion(event) {
+            self.move_vim_counted(motion, self.vim_commands.counts.value());
             return;
         }
         if self.vim_normal_keymap.delete_char.is_pressed(event) {
@@ -1009,7 +1007,23 @@ impl TextArea {
             return;
         }
         if self.vim_normal_keymap.yank_line.is_pressed(event) {
-            self.yank_current_line();
+            self.yank_vim_lines(self.vim_commands.counts.value());
+            return;
+        }
+        if self
+            .vim_normal_keymap
+            .delete_char_backward
+            .is_pressed(event)
+        {
+            self.start_vim_edit(VimAction::Delete(VimEditTarget::Motion(VimMotion::Left)));
+            return;
+        }
+        if self.vim_normal_keymap.substitute_line.is_pressed(event) {
+            self.start_vim_edit(VimAction::Change(VimEditTarget::Line));
+            return;
+        }
+        if self.vim_normal_keymap.paste_before.is_pressed(event) {
+            self.start_vim_edit(VimAction::PasteBefore);
             return;
         }
         if self.vim_normal_keymap.paste_after.is_pressed(event) {
@@ -1050,7 +1064,7 @@ impl TextArea {
             return true;
         }
         if op == VimOperator::Yank && self.vim_operator_keymap.yank_line.is_pressed(event) {
-            self.yank_current_line();
+            self.yank_vim_lines(self.vim_commands.counts.value());
             return true;
         }
         if self.vim_operator_keymap.cancel.is_pressed(event) {
@@ -1072,7 +1086,13 @@ impl TextArea {
                 VimOperator::Change => {
                     self.start_vim_edit(VimAction::Change(VimEditTarget::Motion(motion)));
                 }
-                VimOperator::Yank => self.apply_vim_operator(op, motion),
+                VimOperator::Yank => {
+                    self.apply_vim_operator(
+                        op,
+                        &VimEditTarget::Motion(motion),
+                        self.vim_commands.counts.value(),
+                    );
+                }
             }
             return true;
         }
@@ -1161,49 +1181,114 @@ impl TextArea {
         None
     }
 
-    fn apply_vim_operator(&mut self, op: VimOperator, motion: VimMotion) {
-        if op == VimOperator::Change && motion == VimMotion::WordForward {
-            let target = if self.text[self.cursor_pos..]
+    fn apply_vim_operator(
+        &mut self,
+        op: VimOperator,
+        target: &VimEditTarget,
+        count: usize,
+    ) -> bool {
+        if count == 1 && matches!(target, VimEditTarget::Line) {
+            match op {
+                VimOperator::Delete => self.kill_current_line(),
+                VimOperator::Yank => self.yank_line_range(self.current_line_range_with_newline()),
+                VimOperator::Change => {
+                    self.kill_line_range(
+                        self.beginning_of_current_line()..self.end_of_current_line(),
+                    );
+                    self.vim_mode = VimMode::Insert;
+                }
+            }
+            return true;
+        }
+        if op == VimOperator::Change
+            && matches!(target, VimEditTarget::Motion(VimMotion::WordForward))
+        {
+            let destination = if self.text[self.cursor_pos..]
                 .chars()
                 .next()
                 .is_some_and(|ch| !ch.is_whitespace())
             {
-                self.end_of_next_word()
-            } else {
+                let mut end = self.cursor_pos;
+                for _ in 0..count.min(self.text.len().saturating_add(1)) {
+                    let next = self.end_of_next_word_from(end);
+                    if next == end {
+                        break;
+                    }
+                    end = next;
+                }
+                end
+            } else if count == 1 {
                 self.beginning_of_next_word()
                     .min(self.end_of_current_line())
+            } else {
+                self.target_for_motion(VimMotion::WordForward, count)
             };
-            if target > self.cursor_pos {
-                self.apply_vim_operator_to_range(op, self.cursor_pos..target);
+            if destination > self.cursor_pos {
+                self.apply_vim_operator_to_range(op, self.cursor_pos..destination);
             } else {
                 self.vim_mode = VimMode::Insert;
             }
-            return;
+            return true;
         }
-        let Some(range) = self.range_for_motion(motion) else {
-            if op == VimOperator::Change && motion == VimMotion::LineEnd {
+        let vertical = matches!(
+            target,
+            VimEditTarget::Motion(VimMotion::Up | VimMotion::Down)
+        );
+        if op == VimOperator::Change
+            && vertical
+            && (matches!(target, VimEditTarget::Motion(VimMotion::Up))
+                && self.beginning_of_current_line() == 0
+                || matches!(target, VimEditTarget::Motion(VimMotion::Down))
+                    && self.end_of_current_line() == self.text.len())
+        {
+            return false;
+        }
+        let Some(range) = self.range_for_motion(target, count) else {
+            if op == VimOperator::Change
+                && matches!(target, VimEditTarget::Motion(VimMotion::LineEnd))
+            {
                 self.vim_mode = VimMode::Insert;
             }
-            return;
+            return true;
         };
-        if op == VimOperator::Change && matches!(motion, VimMotion::Up | VimMotion::Down) {
-            if motion == VimMotion::Up && self.beginning_of_current_line() == 0
-                || motion == VimMotion::Down && self.end_of_current_line() == self.text.len()
-            {
-                return;
+        if vertical || matches!(target, VimEditTarget::Line) {
+            let selected_final_empty = range.end == self.text.len()
+                && if matches!(target, VimEditTarget::Motion(VimMotion::Up)) {
+                    self.cursor_pos == self.text.len()
+                } else {
+                    count.saturating_add(usize::from(matches!(
+                        target,
+                        VimEditTarget::Motion(VimMotion::Down)
+                    ))) > self.text[range.clone()]
+                        .bytes()
+                        .filter(|b| *b == b'\n')
+                        .count()
+                };
+            // A final empty line occupies no bytes in the range; retain its register newline.
+            let append_final_empty = selected_final_empty
+                && !range.is_empty()
+                && self.text[range.clone()].ends_with('\n');
+            match op {
+                VimOperator::Yank => self.yank_line_range(range),
+                VimOperator::Delete => self.kill_line_range(range),
+                VimOperator::Change => {
+                    let mut range = range;
+                    self.yank_range_with_kind(range.clone(), KillBufferKind::Linewise);
+                    if self.text[range.clone()].ends_with('\n') && !selected_final_empty {
+                        range.end -= 1;
+                    }
+                    let range = self.expand_range_to_element_boundaries(range);
+                    self.replace_range_raw(range, "");
+                    self.enter_vim_insert_mode();
+                }
             }
-            let retain_newline =
-                range.end < self.text.len() && self.text[range.clone()].ends_with('\n');
-            let start = range.start;
-            self.kill_line_range(range);
-            if retain_newline {
-                self.insert_str_at(start, "\n");
-                self.set_cursor(start);
+            if append_final_empty {
+                self.kill_buffer.push('\n');
             }
-            self.vim_mode = VimMode::Insert;
-            return;
+        } else {
+            self.apply_vim_operator_to_range(op, range);
         }
-        self.apply_vim_operator_to_range(op, range);
+        true
     }
 
     fn apply_vim_operator_to_range(&mut self, op: VimOperator, range: Range<usize>) {
@@ -1217,12 +1302,22 @@ impl TextArea {
         }
     }
 
-    fn range_for_motion(&mut self, motion: VimMotion) -> Option<Range<usize>> {
+    fn range_for_motion(&mut self, target: &VimEditTarget, count: usize) -> Option<Range<usize>> {
+        let motion = match target {
+            VimEditTarget::Line => return Some(self.vim_counted_lines(count)),
+            VimEditTarget::Motion(motion) => *motion,
+            VimEditTarget::Character
+            | VimEditTarget::LineEnd
+            | VimEditTarget::Search(_)
+            | VimEditTarget::TextObject { .. }
+            | VimEditTarget::Find { .. }
+            | VimEditTarget::BufferJump { .. } => return None,
+        };
         if matches!(motion, VimMotion::Up | VimMotion::Down) {
-            return self.linewise_range_for_vertical_motion(motion);
+            return self.linewise_range_for_vertical_motion(motion, count);
         }
         let start = self.cursor_pos;
-        let target = self.target_for_motion(motion);
+        let target = self.target_for_motion(motion, count);
         if start == target {
             return None;
         }
@@ -1234,30 +1329,24 @@ impl TextArea {
         Some(range_start..range_end)
     }
 
-    fn linewise_range_for_vertical_motion(&self, motion: VimMotion) -> Option<Range<usize>> {
+    fn linewise_range_for_vertical_motion(
+        &self,
+        motion: VimMotion,
+        count: usize,
+    ) -> Option<Range<usize>> {
         let current = self.current_line_range_with_newline();
         let range = match motion {
             VimMotion::Up => {
-                let start = if current.start == 0 {
-                    current.start
-                } else {
-                    self.beginning_of_line(current.start.saturating_sub(1))
-                };
+                let mut start = current.start;
+                for _ in 0..count.min(self.text.len()) {
+                    if start == 0 {
+                        break;
+                    }
+                    start = self.beginning_of_line(start - 1);
+                }
                 start..current.end
             }
-            VimMotion::Down => {
-                let end = if current.end >= self.text.len() {
-                    current.end
-                } else {
-                    let next_eol = self.end_of_line(current.end);
-                    if next_eol < self.text.len() {
-                        next_eol + 1
-                    } else {
-                        next_eol
-                    }
-                };
-                current.start..end
-            }
+            VimMotion::Down => self.vim_counted_lines(count.saturating_add(1)),
             VimMotion::Left
             | VimMotion::Right
             | VimMotion::WordForward
@@ -1266,14 +1355,48 @@ impl TextArea {
             | VimMotion::LineStart
             | VimMotion::LineEnd => return None,
         };
-        (range.start < range.end).then_some(range)
+        (!range.is_empty()).then_some(range)
     }
 
-    fn target_for_motion(&mut self, motion: VimMotion) -> usize {
+    fn target_for_motion(&mut self, motion: VimMotion, count: usize) -> usize {
         let original_cursor = self.cursor_pos;
         let original_preferred = self.preferred_col;
+        if count > 1 {
+            let target = if motion == VimMotion::Right {
+                let line_end = self.end_of_current_line();
+                for _ in 0..count.min(self.text.len()) {
+                    let before = self.cursor_pos;
+                    self.set_cursor(self.next_atomic_boundary(self.cursor_pos).min(line_end));
+                    if before == self.cursor_pos {
+                        break;
+                    }
+                }
+                self.cursor_pos
+            } else if motion == VimMotion::WordForward {
+                self.move_vim_counted(motion, count - 1);
+                // Only the final word of an operator stops at the line break.
+                self.beginning_of_next_word()
+                    .min(self.end_of_current_line())
+            } else {
+                self.move_vim_counted(motion, count);
+                if motion == VimMotion::LineEnd {
+                    self.end_of_current_line()
+                } else if motion == VimMotion::WordEnd {
+                    self.next_atomic_boundary(self.cursor_pos)
+                        .min(self.text.len())
+                } else {
+                    self.cursor_pos
+                }
+            };
+            self.cursor_pos = original_cursor;
+            self.preferred_col = original_preferred;
+            return target;
+        }
         match motion {
-            VimMotion::Left => self.move_cursor_left(),
+            VimMotion::Left => self.set_cursor(
+                self.prev_atomic_boundary(self.cursor_pos)
+                    .max(self.beginning_of_current_line()),
+            ),
             VimMotion::Right => self.move_cursor_right(),
             VimMotion::Up => self.move_cursor_up(),
             VimMotion::Down => self.move_cursor_down(),
@@ -1443,6 +1566,7 @@ impl TextArea {
         KillBufferSnapshot {
             text: std::mem::take(&mut self.kill_buffer),
             kind: self.kill_buffer_kind,
+            literal_slash: self.kill_buffer_literal_slash.take(),
             elements: std::mem::take(&mut self.register_elements.elements),
         }
     }
@@ -1450,6 +1574,7 @@ impl TextArea {
     pub(crate) fn restore_kill_buffer_snapshot(&mut self, snapshot: KillBufferSnapshot) {
         self.kill_buffer = snapshot.text;
         self.kill_buffer_kind = snapshot.kind;
+        self.kill_buffer_literal_slash = snapshot.literal_slash;
         self.register_elements.elements = snapshot.elements;
         self.register_elements.event = None;
     }
@@ -1477,6 +1602,12 @@ impl TextArea {
     }
 
     fn yank_line_range(&mut self, range: Range<usize>) {
+        // An explicit yank can select a real line with no bytes.
+        if range.is_empty() && self.is_vim_normal_mode() {
+            self.store_kill_buffer(range, KillBufferKind::Linewise);
+            self.kill_buffer.push('\n');
+            return;
+        }
         self.yank_range_with_kind(range, KillBufferKind::Linewise);
     }
 
@@ -1490,6 +1621,10 @@ impl TextArea {
 
     fn store_kill_buffer(&mut self, range: Range<usize>, kind: KillBufferKind) {
         register::copy(self, range.clone());
+        self.kill_buffer_literal_slash = self
+            .literal_slash
+            .filter(|slash| range.contains(slash))
+            .map(|slash| slash - range.start);
         self.kill_buffer = self.text[range].to_string();
         self.kill_buffer_kind = kind;
     }
@@ -1516,28 +1651,41 @@ impl TextArea {
     fn paste_line_after_current_line(&mut self) {
         let eol = self.end_of_current_line();
         let insert_at = if eol < self.text.len() { eol + 1 } else { eol };
-        let cursor = if eol < self.text.len() {
+        let cursor = if self.text.is_empty() || eol < self.text.len() {
             insert_at
         } else {
             insert_at + 1
         };
-        let text = if eol < self.text.len() {
+        let text = if self.text.is_empty() {
+            self.kill_buffer
+                .strip_suffix('\n')
+                .unwrap_or(&self.kill_buffer)
+                .to_owned()
+        } else if eol < self.text.len() {
             if self.kill_buffer.ends_with('\n') {
                 self.kill_buffer.clone()
             } else {
                 format!("{}\n", self.kill_buffer)
             }
         } else {
-            format!("\n{}", self.kill_buffer.trim_end_matches('\n'))
+            format!(
+                "\n{}",
+                self.kill_buffer
+                    .strip_suffix('\n')
+                    .unwrap_or(&self.kill_buffer)
+            )
         };
-        self.insert_str_at(insert_at, &text);
+        let empty = self.text.is_empty();
+        self.insert_str_at_with_prefix_policy(insert_at, &text, /*recognize_prefix*/ false);
+        if empty {
+            self.literal_slash = self.kill_buffer_literal_slash;
+        }
         register::paste(self, cursor);
         self.set_cursor(cursor.min(self.text.len()));
     }
 
-    fn yank_current_line(&mut self) {
-        let range = self.current_line_range_with_newline();
-        self.yank_line_range(range);
+    fn yank_vim_lines(&mut self, count: usize) {
+        self.apply_vim_operator(VimOperator::Yank, &VimEditTarget::Line, count);
     }
 
     fn kill_current_line(&mut self) {
@@ -2297,6 +2445,10 @@ impl TextArea {
 
 impl WidgetRef for &TextArea {
     fn render_ref(&self, area: Rect, buf: &mut Buffer) {
+        self.rendered_area.set(area);
+        if area.is_empty() {
+            return;
+        }
         if self.single_line {
             StatefulWidgetRef::render_ref(self, area, buf, &mut TextAreaState::default());
             return;
@@ -2717,14 +2869,14 @@ mod tests {
         t.set_vim_enabled(/*enabled*/ true);
 
         for (key, cursor) in [
-            (KeyCode::Right, 2),
-            (KeyCode::Down, 5),
-            (KeyCode::Left, 4),
-            (KeyCode::Up, 1),
-            (KeyCode::Char('l'), 2),
-            (KeyCode::Char('j'), 5),
-            (KeyCode::Char('h'), 4),
-            (KeyCode::Char('k'), 1),
+            (KeyCode::Right, 1),
+            (KeyCode::Down, 4),
+            (KeyCode::Left, 3),
+            (KeyCode::Up, 0),
+            (KeyCode::Char('l'), 1),
+            (KeyCode::Char('j'), 4),
+            (KeyCode::Char('h'), 3),
+            (KeyCode::Char('k'), 0),
         ] {
             t.input(KeyEvent::new(key, KeyModifiers::NONE));
             assert_eq!(t.cursor(), cursor, "{key:?}");
@@ -2786,7 +2938,8 @@ mod tests {
     #[test]
     fn vim_shift_i_enters_insert_at_first_non_blank_with_shift_only_binding() {
         let mut t = ta_with("hello\n  world");
-        t.vim_normal_keymap.insert_line_start = vec![key_hint::shift(KeyCode::Char('i'))];
+        Arc::make_mut(&mut t.vim_normal_keymap).insert_line_start =
+            vec![key_hint::shift(KeyCode::Char('i'))];
         t.set_cursor(/*pos*/ "hello\n  wor".len());
         t.set_vim_enabled(/*enabled*/ true);
 
@@ -2799,7 +2952,8 @@ mod tests {
     #[test]
     fn vim_shift_a_enters_insert_at_line_end_with_shift_only_binding() {
         let mut t = ta_with("hello\nworld");
-        t.vim_normal_keymap.append_line_end = vec![key_hint::shift(KeyCode::Char('a'))];
+        Arc::make_mut(&mut t.vim_normal_keymap).append_line_end =
+            vec![key_hint::shift(KeyCode::Char('a'))];
         t.set_cursor(/*pos*/ 8);
         t.set_vim_enabled(/*enabled*/ true);
 
@@ -2898,7 +3052,8 @@ mod tests {
     #[test]
     fn vim_shift_o_opens_line_above_with_shift_only_binding() {
         let mut t = ta_with("hello\nworld");
-        t.vim_normal_keymap.open_line_above = vec![key_hint::shift(KeyCode::Char('o'))];
+        Arc::make_mut(&mut t.vim_normal_keymap).open_line_above =
+            vec![key_hint::shift(KeyCode::Char('o'))];
         t.set_cursor(/*pos*/ 8);
         t.set_vim_enabled(/*enabled*/ true);
 

@@ -1180,15 +1180,12 @@ impl App {
     }
 
     pub(super) fn report_interrupt_failure(&mut self, failure: Arc<ThreadInterruptFailure>) {
-        let id = failure.key.thread_id;
-        if let Some(store) = failure.source.upgrade()
-            && self
-                .threads
-                .thread_event_channels
-                .get(&id)
-                .is_some_and(|channel| Arc::ptr_eq(&channel.store, &store))
-        {
-            self.deliver_view_event(id, ThreadBufferedEvent::InterruptFailure(failure));
+        if let Some(store) = failure.source.upgrade() {
+            self.deliver_view_event(
+                failure.key.thread_id,
+                &store,
+                ThreadBufferedEvent::InterruptFailure(failure),
+            );
         }
     }
 
@@ -1197,6 +1194,9 @@ impl App {
         thread_id: ThreadId,
         mut notification: ServerNotification,
     ) -> Result<()> {
+        // Ending voice can move its widget back into the registry. Its last
+        // notification has already reached it through the voice owner.
+        let retained = self.inactive_view_key(thread_id).is_some();
         self.deliver_background_voice_notification(thread_id, &notification);
         if self.threads.abandoned_side_threads.contains(&thread_id) {
             return Ok(());
@@ -1211,7 +1211,7 @@ impl App {
                     | ServerNotification::TurnCompleted(_)
                     | ServerNotification::ItemCompleted(_)
             )
-            && focused
+            && (focused || retained)
             && let Some(channel) = self.threads.thread_event_channels.get(&thread_id)
             && channel.recovered_cloud_history
         {
@@ -1384,17 +1384,8 @@ impl App {
                     .as_ref()
                     .is_none_or(|owner| owner.thread_id() != Some(thread_id))
                 {
-                    self.retain_inactive_realtime_transcript(thread_id, &notification);
-                }
-                if let Some(companion) = self.threads.side_companions.get_mut(&thread_id)
-                    && companion.apply_notification(&notification, &guard, || {
-                        self.thread_views
-                            .current()
-                            .chat_widget
-                            .new_status_indicator()
-                    })
-                {
-                    self.chat_widget.request_redraw();
+                    self.threads
+                        .retain_inactive_realtime_transcript(thread_id, &notification);
                 }
                 // Status traffic alone does not change the displayed transcript.
                 guard.replay_may_have_output |= !matches!(
@@ -1419,7 +1410,7 @@ impl App {
                         | ServerNotification::RawResponseCompleted(_)
                 );
             }
-            let notification = if focused {
+            let notification = if focused || retained {
                 guard.push_notification_ref(&notification);
                 Some(notification)
             } else {
@@ -1471,13 +1462,18 @@ impl App {
             }
             notification = None;
         }
-        if confirmed_profile.is_some() {
-            self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
+        if confirmed_profile.is_some()
+            && let Some(view) = self.thread_views.get(self.thread_view_key(thread_id))
+        {
+            view.chat_widget
+                .event_sender()
+                .send(AppEvent::SettingsSelectionSettled);
         }
 
         if let Some(notification) = notification {
             self.deliver_view_event(
                 thread_id,
+                &store,
                 ThreadBufferedEvent::Notification(Box::new(notification)),
             );
         }
@@ -1610,7 +1606,11 @@ impl App {
         let request_status = SideParentStatus::for_request(&request);
 
         if self.active_thread_id() == Some(thread_id) {
-            self.deliver_view_event(thread_id, ThreadBufferedEvent::Request(Box::new(request)));
+            self.deliver_view_event(
+                thread_id,
+                &store,
+                ThreadBufferedEvent::Request(Box::new(request)),
+            );
         } else if self.active_side_parent_thread_id().is_none()
             && let Some(request) = inactive_interactive_request
         {
@@ -1628,17 +1628,24 @@ impl App {
         thread_id: ThreadId,
         event: HistoryLookupResponse,
     ) -> Result<()> {
-        let store = Arc::clone(&self.ensure_thread_channel(thread_id).store);
+        let store = self.local_thread_event_store(thread_id);
         {
             let mut guard = store.lock().await;
             // A live view already owns its received history entries.
-            if self.active_thread_id() != Some(thread_id)
+            if (self.active_thread_id() != Some(thread_id)
+                && self
+                    .inactive_view_key_from_store(thread_id, Some(&store))
+                    .is_none())
                 || !matches!(&event, HistoryLookupResponse::Batch { .. })
             {
                 guard.push_buffered_event(ThreadBufferedEvent::HistoryEntryResponse(event.clone()));
             }
         }
-        self.deliver_view_event(thread_id, ThreadBufferedEvent::HistoryEntryResponse(event));
+        self.deliver_view_event(
+            thread_id,
+            &store,
+            ThreadBufferedEvent::HistoryEntryResponse(event),
+        );
         Ok(())
     }
 
@@ -1655,7 +1662,7 @@ impl App {
         .await
     }
 
-    fn sync_session_permissions(config: &mut Config, session: &ThreadSessionState) {
+    pub(super) fn sync_session_permissions(config: &mut Config, session: &ThreadSessionState) {
         if let Err(err) = config
             .permissions
             .approval_policy
@@ -1762,8 +1769,7 @@ impl App {
                 &turns,
                 super::sidebar_subagents::OutcomeReplay::History,
             );
-            self.app_event_tx
-                .send(AppEvent::DiscoverSidebarAgents(thread_id));
+            self.queue_sidebar_agent_discovery(thread_id);
         }
         self.threads.overview.hidden_threads.remove(&thread_id);
         self.threads.overview.threads.entry(thread_id).or_default();
@@ -1776,8 +1782,9 @@ impl App {
         let owner = self
             .app_server_backend_id
             .or_else(|| self.backend_registry.owner(thread_id));
-        let parked =
-            owner.and_then(|owner| self.threads.parked_stores.remove(&owner.thread(thread_id)));
+        let parked = owner
+            .and_then(|owner| self.threads.parked_stores.remove(&owner.thread(thread_id)))
+            .map(|parked| parked.store);
         let channel = self.ensure_thread_channel(thread_id);
         let mut snapshot = None;
         let mut probe = None;
@@ -1925,9 +1932,12 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
         is_replay_only: bool,
+        needs_history: bool,
         snapshot: &mut ThreadEventSnapshot,
     ) -> bool {
-        if !self.should_refresh_snapshot_session(thread_id, is_replay_only, snapshot) {
+        if !needs_history
+            && !self.should_refresh_snapshot_session(thread_id, is_replay_only, snapshot)
+        {
             return true;
         }
 

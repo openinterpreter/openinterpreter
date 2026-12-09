@@ -191,20 +191,26 @@ class LlamaServerArtifactTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         artifacts.load_manifest(manifest_path)
 
+    @staticmethod
+    def windows_import_fixture() -> bytearray:
+        binary = bytearray(1024)
+        binary[:2] = b"MZ"
+        struct.pack_into("<I", binary, 0x3C, 0x80)
+        binary[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", binary, 0x86, 1)
+        struct.pack_into("<H", binary, 0x94, 240)
+        struct.pack_into("<H", binary, 0x98, 0x20B)
+        struct.pack_into("<I", binary, 0x98 + 108, 16)
+        struct.pack_into("<II", binary, 0x98 + 112 + 8, 0x1010, 40)
+        struct.pack_into("<IIII", binary, 0x98 + 240 + 8, 0x200, 0x1000, 0x200, 0x200)
+        struct.pack_into("<IIIII", binary, 0x210, 0, 0, 0, 0x1050, 0)
+        binary[0x250:0x270] = b"KERNEL32.dll".ljust(32, b"\0")
+        return binary
+
     def test_windows_imports_reject_nonstandalone_runtime(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "llama-server.exe"
-            binary = bytearray(1024)
-            binary[:2] = b"MZ"
-            struct.pack_into("<I", binary, 0x3C, 0x80)
-            binary[0x80:0x84] = b"PE\0\0"
-            struct.pack_into("<H", binary, 0x86, 1)
-            struct.pack_into("<H", binary, 0x94, 240)
-            struct.pack_into("<H", binary, 0x98, 0x20B)
-            struct.pack_into("<I", binary, 0x98 + 108, 16)
-            struct.pack_into("<II", binary, 0x98 + 112 + 8, 0x1010, 40)
-            struct.pack_into("<IIII", binary, 0x98 + 240 + 8, 0x200, 0x1000, 0x200, 0x200)
-            struct.pack_into("<IIIII", binary, 0x210, 0, 0, 0, 0x1050, 0)
+            binary = self.windows_import_fixture()
             target = "x86_64-pc-windows-msvc"
             for dll in (b"VCRUNTIME140.dll", b"vendorengine.dll"):
                 with self.subTest(dll=dll):
@@ -221,6 +227,80 @@ class LlamaServerArtifactTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "delay import"):
                 artifacts.check_closure(path, target)
 
+    def test_windows_imports_and_digest_do_not_read_whole_file(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama-server.exe"
+            binary = self.windows_import_fixture()
+            path.write_bytes(binary)
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+                self.assertEqual(artifacts.windows_imports(path), {"kernel32.dll"})
+                self.assertEqual(artifacts.digest(path), hashlib.sha256(binary).hexdigest())
+            path.write_bytes(binary + bytes(1024))
+            with patch.object(artifacts, "MAX_PE_FILE_BYTES", 1024, create=True):
+                with self.assertRaisesRegex(ValueError, "file size"):
+                    artifacts.windows_imports(path)
+
+    def test_windows_import_table_section_and_name_bounds(self) -> None:
+        cases = (
+            ("import table size", 0x98 + 124, "<I", 0x10000),
+            ("section count", 0x86, "<H", 97),
+            ("section table", 0x86, "<H", 40),
+            ("section raw range", 0x98 + 240 + 20, "<I", 0x300),
+            ("import RVA", 0x21C, "<I", 0x1200),
+            ("import name", 0x21C, "<I", 0x11FF),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "llama-server.exe"
+            for error, offset, fmt, value in cases:
+                with self.subTest(error=error):
+                    binary = self.windows_import_fixture()
+                    binary[-1] = ord("A")
+                    struct.pack_into(fmt, binary, offset, value)
+                    path.write_bytes(binary)
+                    with self.assertRaisesRegex(ValueError, error):
+                        artifacts.windows_imports(path)
+
+    @staticmethod
+    def static_elf_fixture(machine: int) -> bytearray:
+        binary = bytearray(120)
+        binary[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHI", binary, 16, 2, machine, 1)
+        struct.pack_into("<Q", binary, 32, 64)
+        struct.pack_into("<HHH", binary, 52, 64, 56, 1)
+        struct.pack_into("<IIQQQQQQ", binary, 64, 1, 5, 0, 0, 0, 120, 120, 0)
+        return binary
+
+    def test_static_linux_input_requires_valid_program_table(self) -> None:
+        for target, machine in (("x86_64-unknown-linux-musl", 62), ("aarch64-unknown-linux-musl", 183)):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "llama-server"
+                spec = artifacts.TARGET_SPECS[target]
+                valid = self.static_elf_fixture(machine)
+                path.write_bytes(valid)
+                artifacts.verify_llama_server_input(path, hashlib.sha256(valid).hexdigest(), spec)
+                for offset, fmt, value in ((56, "<H", 0), (56, "<H", 2), (54, "<H", 57),
+                                           (32, "<Q", 24), (32, "<Q", 2**63)):
+                    with self.subTest(offset=offset, value=value):
+                        invalid = bytearray(valid)
+                        struct.pack_into(fmt, invalid, offset, value)
+                        path.write_bytes(invalid)
+                        with self.assertRaisesRegex(RuntimeError, "ELF program header table"):
+                            artifacts.verify_llama_server_input(
+                                path, hashlib.sha256(invalid).hexdigest(), spec
+                            )
+                for offset, fmt, value, error in (
+                    (68, "<I", 4, "no executable ELF load segment"),
+                    (72, "<Q", 8, "invalid ELF load segment"),
+                ):
+                    with self.subTest(offset=offset, value=value):
+                        invalid = bytearray(valid)
+                        struct.pack_into(fmt, invalid, offset, value)
+                        path.write_bytes(invalid)
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            artifacts.verify_llama_server_input(
+                                path, hashlib.sha256(invalid).hexdigest(), spec
+                            )
+
     def test_static_linux_input_rejects_even_matching_musl_interpreter(self) -> None:
         for target, machine, arch in (
             ("x86_64-unknown-linux-musl", 62, "x86_64"),
@@ -229,11 +309,7 @@ class LlamaServerArtifactTest(unittest.TestCase):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "llama-server"
                 interp = f"/lib/ld-musl-{arch}.so.1\0".encode()
-                binary = bytearray(120)
-                binary[:6] = b"\x7fELF\x02\x01"
-                struct.pack_into("<H", binary, 18, machine)
-                struct.pack_into("<Q", binary, 32, 64)
-                struct.pack_into("<HH", binary, 54, 56, 1)
+                binary = self.static_elf_fixture(machine)
                 struct.pack_into("<I", binary, 64, 3)  # PT_INTERP
                 struct.pack_into("<Q", binary, 72, 120)
                 struct.pack_into("<Q", binary, 96, len(interp))

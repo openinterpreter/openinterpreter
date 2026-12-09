@@ -2,6 +2,7 @@
 """Fail-closed manifest and target checks for the pinned llama-server release."""
 
 import argparse
+from collections.abc import Callable
 import hashlib
 import json
 import os
@@ -131,7 +132,8 @@ def binary_name(target: str) -> str:
 
 
 def digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as binary:
+        return hashlib.file_digest(binary, "sha256").hexdigest()
 
 
 # Require explicit review of each additional dependency. In particular, CRT,
@@ -144,55 +146,93 @@ WINDOWS_SYSTEM_IMPORTS = frozenset({
 })
 
 
+MAX_PE_FILE_BYTES = 512 * 1024 * 1024
+MAX_PE_HEADER_OFFSET = 1024 * 1024
+MAX_PE_IMPORT_BYTES = 4096 * 20
+
+
 def windows_imports(path: Path) -> set[str]:
-    data = path.read_bytes()
-    if len(data) < 64 or data[:2] != b"MZ":
+    with path.open("rb") as binary:
+        size = os.fstat(binary.fileno()).st_size
+        if not 64 <= size <= MAX_PE_FILE_BYTES:
+            raise ValueError("invalid Windows file size")
+
+        def read_at(offset: int, length: int, label: str) -> bytes:
+            if offset < 0 or length > size - offset:
+                raise ValueError(f"truncated Windows {label}")
+            binary.seek(offset)
+            data = binary.read(length)
+            if len(data) != length:
+                raise ValueError(f"truncated Windows {label}")
+            return data
+
+        return read_windows_imports(read_at, size)
+
+
+def read_windows_imports(read_at: Callable[[int, int, str], bytes], size: int) -> set[str]:
+    dos = read_at(0, 64, "DOS header")
+    if dos[:2] != b"MZ":
         raise ValueError("invalid Windows DOS header")
-    pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
-    if pe_offset + 24 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\0\0":
+    pe_offset = struct.unpack_from("<I", dos, 0x3C)[0]
+    if not 64 <= pe_offset <= MAX_PE_HEADER_OFFSET:
+        raise ValueError("invalid Windows PE header offset")
+    pe = read_at(pe_offset, 24, "PE header")
+    if pe[:4] != b"PE\0\0":
         raise ValueError("invalid Windows PE header")
-    sections = struct.unpack_from("<H", data, pe_offset + 6)[0]
-    optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
-    optional = pe_offset + 24
-    if optional_size < 112 or optional + optional_size > len(data):
+    sections = struct.unpack_from("<H", pe, 6)[0]
+    if not 1 <= sections <= 96:
+        raise ValueError("invalid Windows section count")
+    optional_size = struct.unpack_from("<H", pe, 20)[0]
+    if not 112 <= optional_size <= 4096:
         raise ValueError("invalid Windows optional header")
-    if struct.unpack_from("<H", data, optional)[0] != 0x20B:
+    optional = read_at(pe_offset + 24, optional_size, "optional header")
+    if struct.unpack_from("<H", optional)[0] != 0x20B:
         raise ValueError("Windows llama-server must be PE32+")
-    directory_count = struct.unpack_from("<I", data, optional + 108)[0]
+    directory_count = struct.unpack_from("<I", optional, 108)[0]
     if not 2 <= directory_count <= (optional_size - 112) // 8:
         raise ValueError("invalid Windows data-directory table")
     if directory_count > 13 and any(
-        struct.unpack_from("<II", data, optional + 112 + 13 * 8)
+        struct.unpack_from("<II", optional, 112 + 13 * 8)
     ):
         raise ValueError("Windows llama-server must have no delay import directory")
-    import_rva, import_size = struct.unpack_from("<II", data, optional + 112 + 8)
+    import_rva, import_size = struct.unpack_from("<II", optional, 120)
     if not import_rva or not import_size:
         raise ValueError("Windows llama-server has no import directory")
-    section_table = optional + optional_size
-    if section_table + sections * 40 > len(data):
-        raise ValueError("truncated Windows section table")
-    section_info = [struct.unpack_from("<IIII", data, section_table + index * 40 + 8)
-                    for index in range(sections)]
+    section_offset = pe_offset + 24 + optional_size
+    section_table = read_at(section_offset, sections * 40, "section table")
+    header_end = section_offset + len(section_table)
+    section_info = []
+    for index in range(sections):
+        _, address, raw_size, raw_offset = struct.unpack_from("<IIII", section_table, index * 40 + 8)
+        if not raw_size:
+            continue
+        if raw_offset < header_end or raw_offset + raw_size > size:
+            raise ValueError("invalid Windows section raw range")
+        section_info.append((address, raw_size, raw_offset))
 
     def raw_range(rva: int) -> tuple[int, int]:
-        for _, address, raw_size, raw_offset in section_info:
-            if address <= rva < address + raw_size and raw_offset + raw_size <= len(data):
-                return raw_offset + rva - address, raw_offset + raw_size
-        raise ValueError(f"invalid Windows import RVA: {rva}")
+        matches = [(raw_offset + rva - address, raw_offset + raw_size)
+                   for address, raw_size, raw_offset in section_info
+                   if address <= rva < address + raw_size]
+        if len(matches) != 1:
+            raise ValueError(f"invalid Windows import RVA: {rva}")
+        return matches[0]
 
     imports = set()
     start, limit = raw_range(import_rva)
-    if import_size < 20 or start + import_size > limit:
+    if not 20 <= import_size <= MAX_PE_IMPORT_BYTES or start + import_size > limit:
         raise ValueError("invalid Windows import table size")
-    for pos in range(start, start + import_size - 19, 20):
-        descriptor = struct.unpack_from("<IIIII", data, pos)
+    table = read_at(start, import_size, "import table")
+    for pos in range(0, import_size - 19, 20):
+        descriptor = struct.unpack_from("<IIIII", table, pos)
         if not any(descriptor):
             return imports
         name_offset, name_limit = raw_range(descriptor[3])
-        end = data.find(b"\0", name_offset, min(name_offset + 256, name_limit))
-        if end <= name_offset:
+        name = read_at(name_offset, min(256, name_limit - name_offset), "import name")
+        end = name.find(b"\0")
+        if end <= 0:
             raise ValueError("unterminated Windows import name")
-        imports.add(data[name_offset:end].decode("ascii").lower())
+        imports.add(name[:end].decode("ascii").lower())
     raise ValueError("unterminated Windows import table")
 
 
