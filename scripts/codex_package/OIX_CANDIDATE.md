@@ -7,7 +7,7 @@ previous-attempt archives. The dispatch version must already be the exact
 version in the reviewed Cargo workspace, inherited by the CLI. The workflow
 requires the Open Interpreter brand configuration and builds with the
 reviewed lockfile; it does not stamp a version, modify Cargo inputs, or
-create a release tag. Each job requires the packaged command to print exactly
+create a release tag. Each job requires both packaged command paths to print exactly
 `interpreter <version>` before it uploads an archive.
 
 The matrix is `{aarch64,x86_64}` × `{apple-darwin,unknown-linux-musl,pc-windows-msvc}`.
@@ -17,8 +17,10 @@ Open Interpreter entrypoint and the otherwise unchanged package layout:
 - Root `codex-package.json` has `layoutVersion: 1`, `version`, `target`,
   `variant: "open-interpreter"`, `entrypoint`, `execServer`, `resourcesDir`,
   and `pathDir`. Descriptor fields are top-level.
-- `bin/`: `interpreter`, `codex-code-mode-host`, `codex-exec-server`;
+- `bin/`: `interpreter`, `i`, `codex-code-mode-host`, `codex-exec-server`;
   `codex-path/`: `rg`. Append `.exe` on Windows.
+  The alias is a regular copy of the entrypoint. The verifier requires
+  identical archived modes and compares streamed SHA-256 member digests.
 - `codex-resources/`: `bwrap` on Linux, or `codex-command-runner.exe`
   and `codex-windows-sandbox-setup.exe` on Windows. On macOS the directory
   may be empty.
@@ -44,7 +46,8 @@ CODEX_REPO_ROOT="$PWD" PYTHONPATH=scripts python3 -m codex_package.oix_candidate
 
 Supply the expected tuple from the authenticated successful candidate run, not
 from a downloaded file. The synthetic fixtures build all six layouts without
-running native code. Neither they nor candidate provenance establishes OS
+running native package binaries. A POSIX script fixture exercises both version
+paths. Neither the fixtures nor candidate provenance establishes OS
 code signing, runtime home isolation, engine or provider acceptance, downstream
 package binding, or installed identity. Check those independently before any
 release or consumer pin.

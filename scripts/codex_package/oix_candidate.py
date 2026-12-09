@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .cli import parse_package_version
 from .targets import HOST_RELEASE_TARGETS
+from .targets import PACKAGE_VARIANTS
 from .targets import TARGET_SPECS
 
 
@@ -19,6 +20,7 @@ MANIFESTS = ("codex-package_SHA256SUMS", "open-interpreter-package_SHA256SUMS")
 REPO = "openinterpreter/openinterpreter"
 WORKFLOW = ".github/workflows/oix-package-candidate.yml"
 REF = "refs/heads/main"
+VARIANT = PACKAGE_VARIANTS["open-interpreter"]
 
 
 def archive_name(target):
@@ -41,12 +43,16 @@ def validate_source_version(cargo_root, requested):
             f"requested version {requested!r} does not match reviewed workspace version {version!r}")
 
 
-def validate_packaged_version(entrypoint, requested):
+def validate_packaged_version(package_dir, target, requested):
+    spec = TARGET_SPECS[target]
     expected = f"interpreter {parse_package_version(requested)}".encode("ascii")
-    result = subprocess.run([str(entrypoint.resolve(strict=True)), "--version"],
-                            check=True, stdout=subprocess.PIPE, timeout=30)
-    require(result.stdout in (expected + b"\n", expected + b"\r\n"),
-            f"packaged executable must report exactly {expected.decode('ascii')!r}")
+    for name in (VARIANT.entrypoint_name(spec), VARIANT.alias_name(spec)):
+        path = package_dir.resolve(strict=True) / "bin" / name
+        require(path.is_file() and not path.is_symlink(), f"not a regular executable: {path}")
+        result = subprocess.run([str(path), "--version"],
+                                check=True, stdout=subprocess.PIPE, timeout=30)
+        require(result.stdout in (expected + b"\n", expected + b"\r\n"),
+                f"{name} must report exactly {expected.decode('ascii')!r}")
 
 
 def unique_object(pairs):
@@ -58,18 +64,20 @@ def unique_object(pairs):
 def validate_archive(path, target, version):
     spec = TARGET_SPECS[target]
     suffix = spec.exe_suffix
+    alias_name = f"bin/{VARIANT.alias_name(spec)}"
     metadata = {
         "layoutVersion": 1,
         "version": version,
         "target": target,
         "variant": "open-interpreter",
-        "entrypoint": f"bin/interpreter{suffix}",
+        "entrypoint": f"bin/{VARIANT.entrypoint_name(spec)}",
         "execServer": f"bin/codex-exec-server{suffix}",
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
     }
     executable = {
         metadata["entrypoint"],
+        alias_name,
         metadata["execServer"],
         f"bin/codex-code-mode-host{suffix}",
         f"codex-path/rg{suffix}",
@@ -104,6 +112,12 @@ def validate_archive(path, target, version):
             entry = entries.get(name)
             require(entry and entry.isreg() and entry.size > 0, f"{path.name}: missing executable {name}")
             require(spec.is_windows or entry.mode & 0o111, f"{path.name}: not executable: {name}")
+        primary, alias = entries[metadata["entrypoint"]], entries[alias_name]
+        require(primary.mode == alias.mode, f"{path.name}: alias mode differs from entrypoint")
+        with archive.extractfile(primary) as primary_stream, archive.extractfile(alias) as alias_stream:
+            require(hashlib.file_digest(primary_stream, "sha256").digest()
+                    == hashlib.file_digest(alias_stream, "sha256").digest(),
+                    f"{path.name}: alias bytes differ from entrypoint")
         descriptor = entries.get("codex-package.json")
         require(descriptor and descriptor.isreg() and descriptor.size <= 16_384,
                 f"{path.name}: missing or oversized metadata")
