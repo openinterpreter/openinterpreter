@@ -201,14 +201,48 @@ class LlamaServerArtifactTest(unittest.TestCase):
             struct.pack_into("<H", binary, 0x86, 1)
             struct.pack_into("<H", binary, 0x94, 240)
             struct.pack_into("<H", binary, 0x98, 0x20B)
+            struct.pack_into("<I", binary, 0x98 + 108, 16)
             struct.pack_into("<II", binary, 0x98 + 112 + 8, 0x1010, 40)
             struct.pack_into("<IIII", binary, 0x98 + 240 + 8, 0x200, 0x1000, 0x200, 0x200)
             struct.pack_into("<IIIII", binary, 0x210, 0, 0, 0, 0x1050, 0)
-            binary[0x250:0x261] = b"VCRUNTIME140.dll\0"
+            target = "x86_64-pc-windows-msvc"
+            for dll in (b"VCRUNTIME140.dll", b"vendorengine.dll"):
+                with self.subTest(dll=dll):
+                    binary[0x250:0x270] = dll.ljust(32, b"\0")
+                    path.write_bytes(binary)
+                    self.assertIn(dll.decode().lower(), artifacts.windows_imports(path))
+                    with self.assertRaisesRegex(ValueError, "non-standalone imports"):
+                        artifacts.check_closure(path, target)
+            binary[0x250:0x270] = b"KERNEL32.dll".ljust(32, b"\0")
             path.write_bytes(binary)
-            self.assertIn("vcruntime140.dll", artifacts.windows_imports(path))
-            with self.assertRaisesRegex(ValueError, "non-standalone imports"):
-                artifacts.check_closure(path, "x86_64-pc-windows-msvc")
+            artifacts.check_closure(path, target)
+            struct.pack_into("<II", binary, 0x98 + 112 + 13 * 8, 0x1100, 64)
+            path.write_bytes(binary)
+            with self.assertRaisesRegex(ValueError, "delay import"):
+                artifacts.check_closure(path, target)
+
+    def test_static_linux_input_rejects_even_matching_musl_interpreter(self) -> None:
+        for target, machine, arch in (
+            ("x86_64-unknown-linux-musl", 62, "x86_64"),
+            ("aarch64-unknown-linux-musl", 183, "aarch64"),
+        ):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "llama-server"
+                interp = f"/lib/ld-musl-{arch}.so.1\0".encode()
+                binary = bytearray(120)
+                binary[:6] = b"\x7fELF\x02\x01"
+                struct.pack_into("<H", binary, 18, machine)
+                struct.pack_into("<Q", binary, 32, 64)
+                struct.pack_into("<HH", binary, 54, 56, 1)
+                struct.pack_into("<I", binary, 64, 3)  # PT_INTERP
+                struct.pack_into("<Q", binary, 72, 120)
+                struct.pack_into("<Q", binary, 96, len(interp))
+                binary.extend(interp)
+                path.write_bytes(binary)
+                with self.assertRaisesRegex(RuntimeError, "no PT_INTERP"):
+                    artifacts.verify_llama_server_input(
+                        path, hashlib.sha256(binary).hexdigest(), artifacts.TARGET_SPECS[target]
+                    )
 
     def test_create_requires_each_binary_and_verified_notices(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

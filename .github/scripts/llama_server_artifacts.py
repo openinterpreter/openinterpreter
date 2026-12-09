@@ -134,40 +134,63 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Require explicit review of each additional dependency. In particular, CRT,
+# OpenMP, app-local DLLs and unrecognized API-set names are not accepted.
+WINDOWS_SYSTEM_IMPORTS = frozenset({
+    "advapi32.dll", "bcrypt.dll", "crypt32.dll", "dbghelp.dll", "iphlpapi.dll",
+    "kernel32.dll", "ntdll.dll", "ole32.dll", "psapi.dll", "secur32.dll",
+    "shell32.dll", "user32.dll", "userenv.dll", "version.dll", "winmm.dll",
+    "ws2_32.dll",
+})
+
+
 def windows_imports(path: Path) -> set[str]:
     data = path.read_bytes()
+    if len(data) < 64 or data[:2] != b"MZ":
+        raise ValueError("invalid Windows DOS header")
     pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
-    if data[pe_offset : pe_offset + 4] != b"PE\0\0":
+    if pe_offset + 24 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\0\0":
         raise ValueError("invalid Windows PE header")
     sections = struct.unpack_from("<H", data, pe_offset + 6)[0]
     optional_size = struct.unpack_from("<H", data, pe_offset + 20)[0]
     optional = pe_offset + 24
+    if optional_size < 112 or optional + optional_size > len(data):
+        raise ValueError("invalid Windows optional header")
     if struct.unpack_from("<H", data, optional)[0] != 0x20B:
         raise ValueError("Windows llama-server must be PE32+")
+    directory_count = struct.unpack_from("<I", data, optional + 108)[0]
+    if not 2 <= directory_count <= (optional_size - 112) // 8:
+        raise ValueError("invalid Windows data-directory table")
+    if directory_count > 13 and any(
+        struct.unpack_from("<II", data, optional + 112 + 13 * 8)
+    ):
+        raise ValueError("Windows llama-server must have no delay import directory")
     import_rva, import_size = struct.unpack_from("<II", data, optional + 112 + 8)
     if not import_rva or not import_size:
         raise ValueError("Windows llama-server has no import directory")
     section_table = optional + optional_size
+    if section_table + sections * 40 > len(data):
+        raise ValueError("truncated Windows section table")
     section_info = [struct.unpack_from("<IIII", data, section_table + index * 40 + 8)
                     for index in range(sections)]
 
-    def offset(rva: int) -> int:
-        for virtual_size, address, raw_size, raw_offset in section_info:
-            if address <= rva < address + max(virtual_size, raw_size):
-                result = raw_offset + rva - address
-                if result < len(data):
-                    return result
+    def raw_range(rva: int) -> tuple[int, int]:
+        for _, address, raw_size, raw_offset in section_info:
+            if address <= rva < address + raw_size and raw_offset + raw_size <= len(data):
+                return raw_offset + rva - address, raw_offset + raw_size
         raise ValueError(f"invalid Windows import RVA: {rva}")
 
     imports = set()
-    start = offset(import_rva)
-    for pos in range(start, min(start + import_size, len(data) - 19), 20):
+    start, limit = raw_range(import_rva)
+    if import_size < 20 or start + import_size > limit:
+        raise ValueError("invalid Windows import table size")
+    for pos in range(start, start + import_size - 19, 20):
         descriptor = struct.unpack_from("<IIIII", data, pos)
         if not any(descriptor):
             return imports
-        name_offset = offset(descriptor[3])
-        end = data.find(b"\0", name_offset)
-        if end < 0:
+        name_offset, name_limit = raw_range(descriptor[3])
+        end = data.find(b"\0", name_offset, min(name_offset + 256, name_limit))
+        if end <= name_offset:
             raise ValueError("unterminated Windows import name")
         imports.add(data[name_offset:end].decode("ascii").lower())
     raise ValueError("unterminated Windows import table")
@@ -222,12 +245,10 @@ def check_closure(path: Path, target: str) -> None:
         # The static MSVC CRT and no-OpenMP flags are enforced at build time;
         # inspect the import table as well so they cannot silently regress.
         imports = windows_imports(path)
-        forbidden = {"vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcrt.dll",
-                     "ucrtbase.dll", "libomp.dll", "llama-server-impl.dll"}
-        runtime_imports = {name for name in imports if name in forbidden or
-                           name.startswith(("api-ms-win-crt-", "libggml", "libllama"))}
-        if runtime_imports:
-            raise ValueError(f"Windows llama-server has non-standalone imports: {sorted(runtime_imports)}")
+        unexpected = imports - WINDOWS_SYSTEM_IMPORTS
+        if unexpected:
+            raise ValueError(f"Windows llama-server has non-standalone imports: {sorted(unexpected)}")
+        print(f"Windows llama-server {target} system DLL imports: {', '.join(sorted(imports))}")
 
 
 def check_binary(path: Path, target: str, sha256: str) -> None:
