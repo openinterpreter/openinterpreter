@@ -13,6 +13,7 @@ from unittest.mock import patch
 from codex_package import oix_candidate as candidate
 from codex_package.archive import write_archive
 from codex_package.layout import build_package_dir
+from codex_package.layout import copy_entrypoint_alias
 from codex_package.layout import validate_package_dir
 from codex_package.targets import PACKAGE_VARIANTS, TARGET_SPECS, PackageInputs
 
@@ -41,6 +42,7 @@ class OixCandidateTest(unittest.TestCase):
         )
         variant = PACKAGE_VARIANTS[variant_name]
         build_package_dir(package, "1.2.3", variant, spec, inputs)
+        copy_entrypoint_alias(package, variant, spec)
         validate_package_dir(package, variant, spec)
         return package
 
@@ -48,6 +50,14 @@ class OixCandidateTest(unittest.TestCase):
         archive = self.dist / candidate.archive_name(target)
         write_archive(package, archive, force=True)
         return archive
+
+    def test_stage_validation_rejects_alias_changed_before_archiving(self):
+        target = "x86_64-unknown-linux-musl"
+        package = self.package(target)
+        alias = package / "bin" / "i"
+        alias.write_bytes(b"modified after staging")
+        with self.assertRaisesRegex(RuntimeError, "alias bytes differ"):
+            validate_package_dir(package, candidate.VARIANT, TARGET_SPECS[target])
 
     def test_source_version_must_match_reviewed_workspace_and_be_inherited(self):
         cli = self.root / "cli"
