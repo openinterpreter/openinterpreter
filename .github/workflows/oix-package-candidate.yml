@@ -1,0 +1,156 @@
+name: Open Interpreter package candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Exact protected main commit to build
+        required: true
+        type: string
+      version:
+        description: Package semantic version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.repository == 'openinterpreter/openinterpreter' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.source == github.sha
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, runner: macos-15}
+          - {target: x86_64-apple-darwin, runner: macos-15-intel}
+          - {target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm}
+          - {target: x86_64-unknown-linux-musl, runner: ubuntu-24.04}
+          - {target: aarch64-pc-windows-msvc, runner: windows-11-arm}
+          - {target: x86_64-pc-windows-msvc, runner: windows-2025}
+    env:
+      TARGET: ${{ matrix.target }}
+      PACKAGE_VERSION: ${{ inputs.version }}
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.12"
+      - name: Check source and package identity before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          CODEX_REPO_ROOT="$PWD" PYTHONPATH=scripts python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+          from codex_package.cli import parse_package_version
+          parse_package_version(os.environ["PACKAGE_VERSION"])
+          with Path("brand/brand.toml").open("rb") as source:
+              product = tomllib.load(source)["product"]
+          if (product["command"], product["version_name"], product["home_dir_name"]) != (
+              "interpreter", "interpreter", ".openinterpreter"
+          ):
+              raise SystemExit("Open Interpreter branding must be integrated before candidate builds")
+          PY
+      - name: Enable long Git paths
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: git config --global core.longpaths true
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends binutils make pkg-config libcap-dev
+      - uses: ./.github/actions/build-cargo-package-binaries
+        with:
+          target: ${{ matrix.target }}
+          binaries: codex codex-code-mode-host codex-exec-server ${{ runner.os == 'Windows' && 'codex-command-runner codex-windows-sandbox-setup' || '' }}
+          locked: "true"
+      - name: Assemble and smoke-test the native package
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- codex-rs/Cargo.lock
+          exe=""
+          resource_args=()
+          release_dir="${CARGO_TARGET_DIR}/${TARGET}/release"
+          case "$RUNNER_OS" in
+            Linux) resource_args+=(--bwrap-bin "$release_dir/bwrap") ;;
+            Windows)
+              exe=".exe"
+              resource_args+=(
+                --codex-command-runner-bin "$release_dir/codex-command-runner.exe"
+                --codex-windows-sandbox-setup-bin "$release_dir/codex-windows-sandbox-setup.exe")
+              ;;
+          esac
+          package_dir="$RUNNER_TEMP/oix-package"
+          python scripts/build_codex_package.py --target "$TARGET" --variant open-interpreter \
+            --package-dir "$package_dir" --package-version "$PACKAGE_VERSION" \
+            --entrypoint-bin "$release_dir/codex$exe" \
+            --code-mode-host-bin "$release_dir/codex-code-mode-host$exe" \
+            --exec-server-bin "$release_dir/codex-exec-server$exe" \
+            "${resource_args[@]}" --archive-output "dist/open-interpreter-package-$TARGET.tar.gz"
+          version="$("$package_dir/bin/interpreter$exe" --version)"
+          [[ "$version" == interpreter\ * ]]
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: oix-package-${{ github.run_attempt }}-${{ matrix.target }}
+          path: dist/open-interpreter-package-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  attest:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: oix-package-${{ github.run_attempt }}-*
+          path: incoming
+      - name: Verify matrix outputs and prepare both manifests
+        shell: bash
+        env:
+          CODEX_REPO_ROOT: ${{ github.workspace }}
+          PYTHONPATH: scripts
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for package in incoming/oix-package-"$GITHUB_RUN_ATTEMPT"-*/; do
+            target="${package%/}"
+            target="${target##*/oix-package-$GITHUB_RUN_ATTEMPT-}"
+            name="open-interpreter-package-$target.tar.gz"
+            test -f "$package/$name" && test ! -e "dist/$name" || exit 1
+            mv "$package/$name" "dist/$name"
+            rmdir "$package"
+          done
+          python3 -m codex_package.oix_candidate prepare --dist dist --version "$PACKAGE_VERSION"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            dist/open-interpreter-package-*.tar.gz
+            dist/codex-package_SHA256SUMS
+            dist/open-interpreter-package_SHA256SUMS
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: oix-attested-candidate-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0

@@ -53,6 +53,11 @@ class PackageInputs:
 
 
 PACKAGE_VARIANTS: dict[str, PackageVariant] = {
+    "open-interpreter": PackageVariant(
+        name="open-interpreter",
+        cargo_bin="codex",
+        executable_stem="interpreter",
+    ),
     "codex": PackageVariant(
         name="codex",
         cargo_bin="codex",

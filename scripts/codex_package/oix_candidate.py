@@ -1,0 +1,163 @@
+"""Validate the six candidate archives and bind their original checksums."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import tarfile
+from pathlib import Path
+
+from .cli import parse_package_version
+from .targets import HOST_RELEASE_TARGETS
+from .targets import TARGET_SPECS
+
+
+TARGETS = sorted(set(HOST_RELEASE_TARGETS.values()))
+MANIFESTS = ("codex-package_SHA256SUMS", "open-interpreter-package_SHA256SUMS")
+REPO = "openinterpreter/openinterpreter"
+WORKFLOW = ".github/workflows/oix-package-candidate.yml"
+REF = "refs/heads/main"
+
+
+def archive_name(target):
+    return f"open-interpreter-package-{target}.tar.gz"
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), "duplicate JSON key")
+    return result
+
+
+def validate_archive(path, target, version):
+    spec = TARGET_SPECS[target]
+    suffix = spec.exe_suffix
+    metadata = {
+        "layoutVersion": 1,
+        "version": version,
+        "target": target,
+        "variant": "open-interpreter",
+        "entrypoint": f"bin/interpreter{suffix}",
+        "execServer": f"bin/codex-exec-server{suffix}",
+        "resourcesDir": "codex-resources",
+        "pathDir": "codex-path",
+    }
+    executable = {
+        metadata["entrypoint"],
+        metadata["execServer"],
+        f"bin/codex-code-mode-host{suffix}",
+        f"codex-path/rg{suffix}",
+    }
+    if spec.is_linux:
+        executable.add("codex-resources/bwrap")
+    if spec.is_windows:
+        executable.update(
+            ["codex-resources/codex-command-runner.exe",
+             "codex-resources/codex-windows-sandbox-setup.exe"]
+        )
+    directories = {"bin", "codex-path", "codex-resources"}
+    with tarfile.open(path, mode="r:gz") as archive:
+        entries = {}
+        seen = set()
+        for member in archive:
+            name = member.name
+            require(
+                re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name)
+                and not {".", ".."}.intersection(name.split("/"))
+                and name.casefold() not in seen
+                and (member.isdir() or member.isreg()),
+                f"{path.name}: invalid or duplicate archive member {name!r}",
+            )
+            entries[name] = member
+            seen.add(name.casefold())
+        unexpected = set(entries) - directories - executable - {"codex-package.json"}
+        require(not unexpected, f"{path.name}: unexpected archive members {sorted(unexpected)!r}")
+        for name in directories:
+            require(name in entries and entries[name].isdir(), f"{path.name}: missing directory {name}")
+        for name in executable:
+            entry = entries.get(name)
+            require(entry and entry.isreg() and entry.size > 0, f"{path.name}: missing executable {name}")
+            require(spec.is_windows or entry.mode & 0o111, f"{path.name}: not executable: {name}")
+        descriptor = entries.get("codex-package.json")
+        require(descriptor and descriptor.isreg() and descriptor.size <= 16_384,
+                f"{path.name}: missing or oversized metadata")
+        with archive.extractfile(descriptor) as stream:
+            actual = json.load(stream, object_pairs_hook=unique_object)
+        require(isinstance(actual, dict) and type(actual.get("layoutVersion")) is int
+                and all(actual.get(k) == v for k, v in metadata.items()),
+                f"{path.name}: package metadata disagrees with candidate")
+
+
+def checksum_rows(dist, version):
+    names = {archive_name(target) for target in TARGETS}
+    require({path.name for path in dist.glob("*.tar.gz")} == names,
+            "expected exactly the six candidate tar.gz archives")
+    rows = []
+    for target in TARGETS:
+        name = archive_name(target)
+        path = dist / name
+        require(path.is_file() and not path.is_symlink(), f"not a regular archive: {name}")
+        validate_archive(path, target, version)
+        with path.open("rb") as stream:
+            rows.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {name}\n")
+    return "".join(rows).encode("ascii")
+
+
+def verify_attestation(path, commit, run, attempt):
+    result = subprocess.run(
+        ["gh", "attestation", "verify", str(path), "--repo", REPO,
+         "--cert-identity", f"https://github.com/{REPO}/{WORKFLOW}@{REF}",
+         "--source-ref", REF, "--source-digest", commit, "--deny-self-hosted-runners",
+         "--format", "json"],
+        check=True, capture_output=True, text=True,
+    )
+    invocation = f"https://github.com/{REPO}/actions/runs/{run}/attempts/{attempt}"
+    verified = json.loads(result.stdout)
+    require(isinstance(verified, list) and any(
+        item.get("verificationResult", {}).get("signature", {})
+        .get("certificate", {}).get("runInvocationURI") == invocation
+        for item in verified if isinstance(item, dict)
+    ), f"{path.name}: no verified attestation from the exact candidate run attempt")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("prepare", "verify"))
+    parser.add_argument("--dist", type=Path, required=True)
+    parser.add_argument("--version", type=parse_package_version, required=True)
+    parser.add_argument("--commit")
+    parser.add_argument("--run")
+    parser.add_argument("--attempt")
+    args = parser.parse_args()
+    try:
+        if args.mode == "verify":
+            require(re.fullmatch(r"[0-9a-f]{40}", args.commit or "")
+                    and re.fullmatch(r"[1-9][0-9]*", args.run or "")
+                    and re.fullmatch(r"[1-9][0-9]*", args.attempt or ""),
+                    "verification requires the exact source commit, run and attempt")
+            for name in [*MANIFESTS, *(archive_name(t) for t in TARGETS)]:
+                path = args.dist / name
+                require(path.is_file() and not path.is_symlink(), f"not a regular file: {name}")
+                verify_attestation(path, args.commit, args.run, args.attempt)
+        rows = checksum_rows(args.dist, args.version)
+        if args.mode == "prepare":
+            require(not any((args.dist / name).exists() or (args.dist / name).is_symlink()
+                            for name in MANIFESTS), "refusing to overwrite manifests")
+            for name in MANIFESTS:
+                with (args.dist / name).open("xb") as output:
+                    output.write(rows)
+        else:
+            for name in MANIFESTS:
+                require((args.dist / name).read_bytes() == rows, f"{name}: checksum mismatch")
+    except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"candidate verification failed: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
