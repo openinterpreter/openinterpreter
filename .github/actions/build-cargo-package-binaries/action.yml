@@ -13,6 +13,9 @@ inputs:
   locked:
     description: Require the checked-in Cargo lockfile for the candidate build.
     default: "false"
+  candidate-brand:
+    description: Require the branding inputs to match the checked-out commit at Cargo build time.
+    default: "false"
 
 runs:
   using: composite
@@ -127,10 +130,14 @@ runs:
         TARGET: ${{ inputs.target }}
         BINARIES: ${{ inputs.binaries }}
         LOCKED: ${{ inputs.locked }}
+        CANDIDATE_BRAND: ${{ inputs.candidate-brand }}
       run: |
         set -euo pipefail
         build_args=()
         if [[ "$LOCKED" == "true" ]]; then build_args+=(--locked); fi
+        if [[ "$CANDIDATE_BRAND" == "true" ]]; then
+          build_args+=(--features codex-brand/candidate)
+        fi
         for binary in $BINARIES; do
           build_args+=(--bin "$binary")
         done

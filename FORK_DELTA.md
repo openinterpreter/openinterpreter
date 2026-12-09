@@ -20,7 +20,8 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 
 | Upstream path | Reason |
 | --- | --- |
-| `.github/actions/build-cargo-package-binaries/action.yml` | Allow the Open Interpreter candidate build to require the checked-in dependency lock. |
+| `.gitattributes` | Preserve exact checked-in branding input bytes on all candidate build hosts. |
+| `.github/actions/build-cargo-package-binaries/action.yml` | Allow the Open Interpreter candidate build to require the checked-in dependency lock and branding inputs. |
 | `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
 | `.github/workflows/bazel.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/blocking-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
@@ -39,7 +40,10 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `.github/workflows/v8-canary.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
-| `codex-rs/Cargo.toml` | Register the additive provider catalogue and Chat Completions compatibility crates. |
+| `codex-rs/Cargo.toml` | Register the additive provider catalogue, Chat Completions compatibility and build-time brand crates. |
+| `codex-rs/cli/Cargo.toml` | Link the build-time brand constants. |
+| `codex-rs/cli/src/main.rs` | Take the command name, `--version` name and product name in top-level help from the brand crate. |
+| `codex-rs/cli/src/snapshots/codex__exec_server_args_tests__exec_server_help_documents_remote_options.snap` | Expect the branded command and product name in exec-server help. |
 | `codex-rs/config/src/thread_config/remote.rs` | Make the Responses-only remote configuration fixture refuse unrepresentable wire protocols. |
 | `codex-rs/codex-api/src/common.rs` | Let wire adapters borrow the canonical serialized tool declarations. |
 | `codex-rs/codex-api/src/lib.rs` | Expose the native Messages request and client modules. |
@@ -52,6 +56,10 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/core/src/config/mod.rs` | Preserve the configured code-mode yield ceiling. |
 | `codex-rs/core/src/config/runtime_settings_tests.rs` | Load a host-shaped config with both a Chat provider and a code-mode maximum yield. |
 | `codex-rs/core/src/tools/code_mode/mod.rs` | Apply the configured yield ceiling without relaxing provider session limits. |
+| `codex-rs/exec-server-cli/Cargo.toml` | Link the build-time brand constants. |
+| `codex-rs/exec-server-cli/src/command.rs` | Take the product name in exec-server help from the brand crate. |
+| `codex-rs/exec/Cargo.toml` | Link the build-time brand constants. |
+| `codex-rs/exec/src/cli.rs` | Take the product name in exec help from the brand crate. |
 | `codex-rs/features/src/feature_configs.rs` | Accept the existing max_exec_yield_time_ms host setting. |
 | `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue. |
 | `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints. |
@@ -64,6 +72,8 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/models-manager/Cargo.toml` | Link the additive product compatibility profile. |
 | `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |
 | `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
+| `codex-rs/tui/Cargo.toml` | Link the build-time brand constants. |
+| `codex-rs/tui/src/cli.rs` | Take the product name in interactive help from the brand crate. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor explicit INTERPRETER_HOME on retained hosts while preserving upstream default and validation. |
 | `scripts/codex_package/layout.py` | Stage the Open Interpreter entrypoint alias as a regular byte copy; leave upstream variants unchanged. |
 | `scripts/codex_package/targets.py` | Assemble the Open Interpreter release layout without changing either upstream variant. |

@@ -3,3 +3,5 @@ codex-rs/hooks/schema/generated/** linguist-generated
 codex-rs/skills/src/assets/samples/create-statusline/references/statusline.d.ts linguist-generated
 third_party/voice/sources.json text eol=lf
 patches/v8_array_sort_elements_kind.patch text eol=lf
+brand/brand.toml text eol=lf
+brand/examples/example-fork.toml text eol=lf

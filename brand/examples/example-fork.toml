@@ -1,0 +1,33 @@
+# Example brand for a fork. Build it with
+#   BRAND_FILE=brand/examples/example-fork.toml cargo build -p codex-cli
+# The codex-brand crate also compiles this file in its tests, so it must stay
+# a valid brand file whose values all differ from brand/brand.toml.
+
+[product]
+name = "Example Code"
+short_name = "Example"
+vendor = "Example Org"
+command = "example"
+command_aliases = ["ex"]
+version_name = "example"
+home_dir_name = ".example-code"
+
+[package]
+asset_stem = "example-code-package"
+release_repository = "example-org/example-code"
+release_tag_prefix = "v"
+
+[urls]
+homepage = "https://example.com"
+docs = "https://example.com/docs"
+issues = "https://example.com/issues"
+releases = "https://example.com/releases/latest"
+latest_release_api = "https://example.com/api/releases/latest"
+install_sh = "https://example.com/install.sh"
+install_ps1 = "https://example.com/install.ps1"
+
+[upstream]
+name = "OpenAI Codex"
+short_name = "Codex"
+command = "codex"
+url = "https://github.com/openai/codex"

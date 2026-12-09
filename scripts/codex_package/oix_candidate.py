@@ -21,6 +21,8 @@ REPO = "openinterpreter/openinterpreter"
 WORKFLOW = ".github/workflows/oix-package-candidate.yml"
 REF = "refs/heads/main"
 VARIANT = PACKAGE_VARIANTS["open-interpreter"]
+BRAND_INPUT = "brand/brand.toml"
+BRAND_EXAMPLE = "brand/examples/example-fork.toml"
 
 
 def archive_name(target):
@@ -41,6 +43,26 @@ def validate_source_version(cargo_root, requested):
     require(cli_version == {"workspace": True}, "entrypoint must inherit the workspace version")
     require(version == requested,
             f"requested version {requested!r} does not match reviewed workspace version {version!r}")
+
+
+def validate_source_brand(repo_root, selected):
+    require(selected == BRAND_INPUT, "candidate BRAND_FILE must select brand/brand.toml")
+    reviewed = {}
+    for name in (BRAND_INPUT, BRAND_EXAMPLE):
+        path = repo_root / name
+        require(path.is_file() and not path.is_symlink() and path.resolve() == path.absolute(),
+                f"candidate branding input is not a regular repository file: {name}")
+        blob = subprocess.check_output(
+            ["git", "cat-file", "blob", f"HEAD:{name}"], cwd=repo_root,
+        )
+        require(path.read_bytes() == blob, f"candidate branding input differs from HEAD: {name}")
+        reviewed[name] = blob
+    product = tomllib.loads(reviewed[BRAND_INPUT].decode("utf-8"))["product"]
+    require(
+        (product["command"], product["version_name"], product["home_dir_name"])
+        == ("interpreter", "interpreter", ".openinterpreter"),
+        "Open Interpreter branding must be integrated before candidate builds",
+    )
 
 
 def validate_packaged_version(package_dir, target, requested):

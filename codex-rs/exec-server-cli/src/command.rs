@@ -27,12 +27,12 @@ pub struct ExecServerCommand {
     #[command(subcommand)]
     command: Option<ExecServerSubcommand>,
 
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
     #[arg(
         id = "exec_server_strict_config",
         long = "strict-config",
         default_value_t = false,
-        global = true
+        global = true,
+        help = format!("Error out when config.toml contains fields that are not recognized by this version of {}", codex_brand::SHORT_NAME)
     )]
     pub strict_config: bool,
 

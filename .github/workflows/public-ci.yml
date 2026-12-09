@@ -27,6 +27,10 @@ jobs:
         env:
           FORK_DELTA_BASE: 90b9cdaa1fb2c4dc87af6f3924aebf7eed024c1d
         run: python3 .github/scripts/check-fork-delta.py
+      - name: Report user-visible upstream product name
+        run: |
+          python3 -m unittest discover -s .github/scripts -p 'test_check_user_visible_brand.py'
+          python3 .github/scripts/check-user-visible-brand.py
       - name: Validate workflow YAML
         run: |
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |path| YAML.safe_load_file(path, aliases: true) }'
