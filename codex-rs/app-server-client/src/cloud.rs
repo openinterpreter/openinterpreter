@@ -4,6 +4,7 @@
 use crate::AppServerEvent;
 use crate::RequestResult;
 use crate::TypedRequestError;
+use crate::cloud_backend::CloudPluginCatalog;
 use crate::cloud_backend::CloudTitleClient;
 use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
@@ -45,6 +46,8 @@ pub enum CloudOperation {
     },
     /// Sent on the scoped channel after the caller has prepared the replacement view.
     CommitPreparedResume,
+    /// Select a continuously observed attachment without fetching another snapshot.
+    SelectLoadedThread(String),
     /// Environment selection stays on the private transport, outside the app-server wire.
     StartThreadWithEnvironment {
         request_id: RequestId,
@@ -149,9 +152,10 @@ pub struct CloudRequestHandle {
     native: Option<Arc<codex_cloud_client::Client>>,
     prepared_turns: Option<(Arc<str>, Arc<codex_cloud_client::Client>)>,
     title_client: Option<Arc<CloudTitleClient>>,
+    plugin_catalog: Option<Arc<CloudPluginCatalog>>,
 }
 
-/// Tracks only losses queued for delivery. The worker remains the sole owner
+/// Tracks disconnects and orderly releases queued for delivery. The worker remains the sole owner
 /// of the active attachment. A successful replacement supersedes earlier losses
 /// for that conversation, even if the replacement itself later ends.
 #[derive(Clone, Default)]
@@ -214,13 +218,17 @@ impl CloudClient {
         mpsc::Receiver<CloudCommand>,
         mpsc::UnboundedSender<AppServerEvent>,
     ) {
-        Self::channel_with_native(capacity, /*native*/ None, /*title_client*/ None)
+        Self::channel_with_native(
+            capacity, /*native*/ None, /*title_client*/ None,
+            /*plugin_catalog*/ None,
+        )
     }
 
     pub(super) fn channel_with_native(
         capacity: usize,
         native: Option<codex_cloud_client::Client>,
         title_client: Option<CloudTitleClient>,
+        plugin_catalog: Option<CloudPluginCatalog>,
     ) -> (
         Self,
         mpsc::Receiver<CloudCommand>,
@@ -238,6 +246,7 @@ impl CloudClient {
                     native: native.map(Arc::new),
                     prepared_turns: None,
                     title_client: title_client.map(Arc::new),
+                    plugin_catalog: plugin_catalog.map(Arc::new),
                 },
                 events: event_receiver,
             },
@@ -252,6 +261,13 @@ impl CloudClient {
 
     pub(crate) async fn next_event(&mut self) -> Option<AppServerEvent> {
         while let Some(event) = self.events.recv().await {
+            if let AppServerEvent::CloudInventoryChanged(Some(notification)) = &event
+                && let codex_app_server_protocol::ServerNotification::ThreadClosed(closed) =
+                    notification.as_ref()
+                && !self.stream_losses.should_deliver(&closed.thread_id)
+            {
+                continue;
+            }
             if let AppServerEvent::ThreadStreamDisconnected(error) = &event
                 && !self.stream_losses.should_deliver(&error.thread_id)
             {
@@ -562,6 +578,7 @@ impl CloudRequestHandle {
                 native: None,
                 prepared_turns,
                 title_client: None,
+                plugin_catalog: None,
             },
         ))
     }
@@ -571,6 +588,12 @@ impl CloudRequestHandle {
         let response = self.send(CloudOperation::CommitPreparedResume).await;
         let reused: Option<bool> = crate::decode_typed_response("thread/resume", response)?;
         Ok(reused.unwrap_or_default())
+    }
+
+    /// Makes a loaded stream writable. A miss leaves the foreground attachment in place.
+    pub async fn select_loaded_thread(&self, thread_id: String) -> Result<bool, TypedRequestError> {
+        let select = CloudOperation::SelectLoadedThread(thread_id);
+        crate::decode_typed_response("select loaded Cloud thread", self.send(select).await)
     }
 
     /// Returns a receiver when navigation retains the attachment. It identifies the
@@ -633,6 +656,13 @@ impl CloudRequestHandle {
         if let (Some(catalog), ClientRequest::ModelList { params, .. }) = (&self.native, &request) {
             // Keep the catalog HTTP state out of the shared request future.
             return Ok(Box::pin(Self::model_list(catalog, params)).await);
+        }
+        if let (Some(catalog), ClientRequest::PluginInstalled { params, .. }) =
+            (&self.plugin_catalog, &request)
+            && params.cwds.is_none()
+            && params.install_suggestion_plugin_names.is_none()
+        {
+            return Box::pin(catalog.installed()).await;
         }
         self.send(CloudOperation::Request(Box::new(request))).await
     }
