@@ -1336,6 +1336,13 @@ class FunctionDynamicToolNamespaceTool(BaseModel):
     description: str
     input_schema: Annotated[Any, Field(alias="inputSchema")]
     name: str
+    output_schema: Annotated[
+        Any | None,
+        Field(
+            alias="outputSchema",
+            description="JSON Schema for the `structuredContent` payload. Supply this for tools that return `structuredContent` on success and `errorMessage` on failure in Code Mode.",
+        ),
+    ] = None
     type: Annotated[Literal["function"], Field(title="FunctionDynamicToolNamespaceToolType")]
 
 
@@ -1351,6 +1358,13 @@ class FunctionDynamicToolSpec(BaseModel):
     description: str
     input_schema: Annotated[Any, Field(alias="inputSchema")]
     name: str
+    output_schema: Annotated[
+        Any | None,
+        Field(
+            alias="outputSchema",
+            description="JSON Schema for the `structuredContent` payload. Supply this for tools that return `structuredContent` on success and `errorMessage` on failure in Code Mode.",
+        ),
+    ] = None
     type: Annotated[Literal["function"], Field(title="FunctionDynamicToolSpecType")]
 
 
@@ -3442,6 +3456,9 @@ class PlanType(str, Enum):
     self_serve_business_usage_based = "self_serve_business_usage_based"
     business = "business"
     ent26 = "ent26"
+    hc_consumption = "hc_consumption"
+    law = "law"
+    finserv = "finserv"
     enterprise_cbp_automation = "enterprise_cbp_automation"
     enterprise_cbp_usage_based = "enterprise_cbp_usage_based"
     enterprise = "enterprise"
@@ -6971,6 +6988,14 @@ class TurnStartedThreadTimelineEntry(BaseModel):
     started_at: int | None = None
     turn_id: str
     type: Annotated[Literal["turnStarted"], Field(title="TurnStartedThreadTimelineEntryType")]
+
+
+class ThreadTurnSearchLink(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    title: str | None = None
+    url: str
 
 
 class ThreadUnarchiveParams(BaseModel):
@@ -11780,6 +11805,26 @@ class ThreadTokenUsageUpdatedNotification(BaseModel):
     turn_id: Annotated[str, Field(alias="turnId")]
 
 
+class WebSearchThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    links: list[ThreadTurnSearchLink]
+    queries: list[str]
+    query: Annotated[
+        str | None,
+        Field(
+            description="The search action's singular query, carried only on the item's first record."
+        ),
+    ] = None
+    type: Annotated[Literal["webSearch"], Field(title="WebSearchThreadTurnMetadataRecordType")]
+    viewed_url: Annotated[str | None, Field(alias="viewedUrl")] = None
+
+
+class ThreadTurnMetadataRecord(RootModel[WebSearchThreadTurnMetadataRecord]):
+    root: WebSearchThreadTurnMetadataRecord
+
+
 class ThreadTurnsListParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11794,7 +11839,7 @@ class ThreadTurnsListParams(BaseModel):
         TurnItemsView | None,
         Field(
             alias="itemsView",
-            description="How much item detail to include for each returned turn; defaults to summary.",
+            description="How much item detail to include for each returned turn; defaults to summary. With experimental API enabled, summary turns can also carry saved metadata.",
         ),
     ] = None
     limit: Annotated[int | None, Field(description="Optional turn page size.", ge=0)] = None
@@ -13094,6 +13139,28 @@ class ThreadItemsListResponse(BaseModel):
     ] = None
 
 
+class ThreadMetadataEntry(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    first_seen_ordinal: Annotated[
+        int,
+        Field(
+            alias="firstSeenOrdinal",
+            description="Rollout ordinal of the originating item or completion event.",
+        ),
+    ]
+    record: ThreadTurnMetadataRecord
+    source_item_id: Annotated[
+        str | None,
+        Field(
+            alias="sourceItemId",
+            description="Original history item for disclosure. Null for facts captured at turn completion.",
+        ),
+    ] = None
+    turn_id: Annotated[str, Field(alias="turnId")]
+
+
 class ThreadRealtimeEntry(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -13141,6 +13208,74 @@ class ThreadTimelineEntry(
         | TurnCompletedThreadTimelineEntry,
         Field(description="EXPERIMENTAL - one item or turn boundary in canonical rollout order."),
     ]
+
+
+class ThreadTurnMetadataPage(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[ThreadMetadataEntry]
+    next_cursor: Annotated[
+        str | None,
+        Field(
+            alias="nextCursor",
+            description="Continue with `thread/metadata/list` in the same scope. Null marks the end.",
+        ),
+    ] = None
+
+
+class ThreadTurnsListTurn(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_turn_id: Annotated[
+        str | None,
+        Field(
+            alias="clientTurnId",
+            description="Opaque identifier supplied by the caller when starting this turn, if any.",
+        ),
+    ] = None
+    completed_at: Annotated[
+        int | None,
+        Field(
+            alias="completedAt", description="Unix timestamp (in seconds) when the turn completed."
+        ),
+    ] = None
+    duration_ms: Annotated[
+        int | None,
+        Field(
+            alias="durationMs",
+            description="Duration between turn start and completion in milliseconds, if known.",
+        ),
+    ] = None
+    error: Annotated[
+        TurnError | None, Field(description="Error associated with a failed or interrupted turn.")
+    ] = None
+    id: Annotated[
+        str, Field(description="Identifier for this turn. Codex-generated turn IDs are UUIDv7.")
+    ]
+    items: Annotated[
+        list[ThreadItem], Field(description="Thread items currently included in this turn payload.")
+    ]
+    items_view: Annotated[
+        TurnItemsView | None,
+        Field(
+            alias="itemsView",
+            description="Describes how much of `items` has been loaded for this turn.",
+        ),
+    ] = "full"
+    root_turn_id: Annotated[
+        str | None,
+        Field(
+            alias="rootTurnId",
+            description="ID of the first turn in the chain of work that led to this turn. Pass this as `rootTurnId` when starting work on behalf of this turn. May be null in older history or a `review/start` response.",
+        ),
+    ] = None
+    started_at: Annotated[
+        int | None,
+        Field(alias="startedAt", description="Unix timestamp (in seconds) when the turn started."),
+    ] = None
+    status: TurnStatus
 
 
 class Turn(BaseModel):
@@ -14108,7 +14243,7 @@ class ThreadTurnsListResponse(BaseModel):
             description="Opaque cursor to pass as `cursor` when reversing `sortDirection`. This is only populated when the page contains at least one turn. Use it with the opposite `sortDirection` to include the anchor turn again and catch updates to that turn.",
         ),
     ] = None
-    data: list[Turn]
+    data: list[ThreadTurnsListTurn]
     next_cursor: Annotated[
         str | None,
         Field(

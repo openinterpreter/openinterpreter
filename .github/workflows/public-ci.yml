@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - name: Check declared upstream changes
         env:
-          FORK_DELTA_BASE: a288a05db820a4e4fa414141f69f8c1a3902d6b4
+          FORK_DELTA_BASE: 224bfd2556b0baeed9f9a739ae8ec001951a2075
         run: python3 .github/scripts/check-fork-delta.py
       - name: Validate workflow YAML
         run: |

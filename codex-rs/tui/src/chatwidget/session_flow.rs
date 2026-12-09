@@ -7,6 +7,29 @@ use crate::history_cell::ForkedThreadHistoryCell;
 use crate::style::accent_color;
 
 impl ChatWidget {
+    /// Voice transcripts, renames and goals can save a thread without a live turn.
+    pub(crate) fn has_persistable_activity(&self) -> bool {
+        self.is_agent_turn_running()
+            || self.last_turn_id().is_some()
+            || self.may_receive_realtime_transcripts()
+            || self.thread_name.is_some()
+            || self.current_goal_status.is_some()
+    }
+
+    /// Reconcile this task with retained account state before sending its initial or queued prompt.
+    pub(crate) fn schedule_backend_banner_fallback(&mut self, thread_id: ThreadId) -> bool {
+        if !self.should_prefetch_rate_limits()
+            || (self.current_model() != crate::model_catalog::LUNA_RESERVE_MODEL
+                && self.backend_banner_fallback().is_none())
+        {
+            return false;
+        }
+        self.hold_rate_limit_recovery();
+        self.app_event_tx
+            .send(AppEvent::ApplyBackendBannerFallback { thread_id });
+        true
+    }
+
     pub(crate) fn accept_startup_approval_policy(
         &mut self,
         app_policy: &mut Constrained<codex_protocol::protocol::AskForApproval>,
@@ -240,18 +263,8 @@ impl ChatWidget {
             .set_active_reasoning_effort_baseline(effort.as_ref());
         self.refresh_model_display();
         self.refresh_status_surfaces();
-        if previous_thread_id != self.thread_id
-            && self.should_prefetch_rate_limits()
-            && (self.current_model() == crate::model_catalog::LUNA_RESERVE_MODEL
-                || self.backend_banner_fallback().is_some())
-        {
-            // Reconcile this task with retained account state before sending its initial/queued
-            // prompt. Do not wait for the next usage poll after /new, /resume or a thread switch.
-            self.hold_rate_limit_recovery();
-            self.app_event_tx
-                .send(AppEvent::ApplyBackendBannerFallback {
-                    thread_id: session.thread_id,
-                });
+        if previous_thread_id != self.thread_id {
+            self.schedule_backend_banner_fallback(session.thread_id);
         }
         self.sync_service_tier_commands();
         self.sync_worktrees_enabled();

@@ -2862,6 +2862,7 @@ async fn spawn_agent_without_fork_from_paginated_parent_stays_fresh_and_paginate
             name: "echo".to_string(),
             description: "Return the supplied message.".to_string(),
             input_schema: serde_json::json!({"type": "object", "properties": {"message": {"type": "string"}}}),
+            output_schema: None,
             defer_loading: false,
         },
     )];
@@ -3781,7 +3782,7 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history() {
         !history_contains_text(history.raw_items(), "parent-private-release"),
         "a subagent must not inherit parent-local approval messages",
     );
-    let mut inherited_context = codex_history::RetainedContext::default();
+    let mut inherited_context = history.retained_context().empty_with_same_limits();
     inherited_context.reserve_order();
     assert_eq!(history.retained_context(), &inherited_context);
     assert!(
