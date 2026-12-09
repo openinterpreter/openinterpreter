@@ -10,6 +10,9 @@ inputs:
   build-mode:
     description: Release optimizations, or debug for faster package smoke builds.
     default: release
+  locked:
+    description: Require the checked-in Cargo lockfile for the candidate build.
+    default: "false"
 
 runs:
   using: composite
@@ -103,9 +106,12 @@ runs:
       working-directory: codex-rs
       env:
         TARGET: ${{ inputs.target }}
+        LOCKED: ${{ inputs.locked }}
       run: |
         set -euo pipefail
-        cargo build --target "${TARGET}" --release --timings --bin bwrap
+        lock_args=()
+        if [[ "$LOCKED" == "true" ]]; then lock_args+=(--locked); fi
+        cargo build "${lock_args[@]}" --target "${TARGET}" --release --timings --bin bwrap
 
         bwrap_path="${CARGO_TARGET_DIR}/${TARGET}/release/bwrap"
         # Codex embeds this digest at build time and verifies the packaged
@@ -120,9 +126,11 @@ runs:
       env:
         TARGET: ${{ inputs.target }}
         BINARIES: ${{ inputs.binaries }}
+        LOCKED: ${{ inputs.locked }}
       run: |
         set -euo pipefail
         build_args=()
+        if [[ "$LOCKED" == "true" ]]; then build_args+=(--locked); fi
         for binary in $BINARIES; do
           build_args+=(--bin "$binary")
         done
