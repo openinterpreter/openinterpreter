@@ -4551,6 +4551,7 @@ dependencies = [
  "serde",
  "tempfile",
  "toml 0.9.11+spec-1.1.0",
+ "url",
 ]
 
 [[package]]
@@ -4830,6 +4831,9 @@ dependencies = [
 [[package]]
 name = "codex-product-info"
 version = "0.0.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "codex-prompts"
@@ -5768,6 +5772,7 @@ dependencies = [
 name = "codex-utils-home-dir"
 version = "0.0.0"
 dependencies = [
+ "codex-product-info",
  "codex-utils-absolute-path",
  "dirs",
  "pretty_assertions",

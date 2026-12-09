@@ -2231,9 +2231,8 @@ impl ResponsesHttpExecutor<'_> {
             );
             tracing::Span::current().record("api.path", telemetry_endpoint);
             if !is_responses {
-                codex_http_client::validate_endpoint_url(
+                codex_model_provider_info::validate_compat_base_url(
                     &client_setup.api_provider.base_url,
-                    "base_url",
                 )
                 .map_err(CodexErr::InvalidRequest)?;
                 client_setup.redirect_policy = ClientRedirectPolicy::Reject;
@@ -2397,6 +2396,10 @@ impl ResponsesHttpExecutor<'_> {
                     .await
                 }
                 WireApi::Messages => {
+                    let max_tokens = codex_chat_wire_compat::messages_max_tokens(
+                        &client_setup.api_provider.base_url,
+                        &model_info.slug,
+                    );
                     MessagesCompatClient::new(
                         transport,
                         client_setup.api_provider,
@@ -2406,7 +2409,7 @@ impl ResponsesHttpExecutor<'_> {
                     .stream_request_with_observer(
                         request,
                         &prompt.base_instructions.text,
-                        /*max_tokens*/ 8192,
+                        max_tokens,
                         record_started,
                     )
                     .await

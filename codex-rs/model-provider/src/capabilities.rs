@@ -3,6 +3,7 @@
 use codex_api::is_azure_responses_provider;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::RemoteCompactionSupport;
+use codex_model_provider_info::WireApi;
 
 /// Optional provider-backed features that Codex may expose at runtime.
 ///
@@ -41,6 +42,16 @@ impl ProviderCapabilities {
                 RemoteCompactionSupport::Unsupported
             },
             ..Self::default()
+        };
+        // Hosted tools run on the Responses service. Chat and Messages servers
+        // would only see them as plain functions that nothing executes.
+        let defaults = match info.wire_api {
+            WireApi::Responses => defaults,
+            WireApi::Chat | WireApi::Messages => Self {
+                image_generation: false,
+                web_search: false,
+                ..defaults
+            },
         };
         let overrides = info.capabilities.unwrap_or_default();
         Self {
