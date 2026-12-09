@@ -548,7 +548,7 @@ pub(crate) async fn run_turn(
     // Pending input is drained into history before building the next model request.
     // However, we defer that drain until after sampling in two cases:
     // 1. At the start of a turn, so the fresh turn input in `input` gets sampled first.
-    // 2. After auto-compact, while a model/tool continuation is pending.
+    // 2. After auto-compact, unless the continuation was preempted or a steer is waiting.
 
     let mut next_step_context = Some(first_step_context);
     let mut guardian_budget_compacted = false;
@@ -839,14 +839,23 @@ pub(crate) async fn run_turn(
                             {
                                 return Ok(None);
                             }
-                            // After interrupted sampling, drain pending input even if compaction
-                            // leaves the estimated context above the token limit.
+                            // The sampling watcher stops before compaction. A later steer
+                            // can be queued without cancelling the step's token.
                             can_drain_pending_input = !model_needs_follow_up
                                 || mailbox_preempted
-                                || step_context
-                                    .preempt
-                                    .as_ref()
-                                    .is_some_and(CancellationToken::is_cancelled);
+                                || match &step_context.preempt {
+                                    Some(preempt) => {
+                                        preempt.is_cancelled()
+                                            || sess
+                                                .input_queue
+                                                .has_pending_user_input(
+                                                    &sess.active_turn,
+                                                    &turn_context.sub_id,
+                                                )
+                                                .await
+                                    }
+                                    None => false,
+                                };
                             continue;
                         }
                         Ok(_) => {}
@@ -3223,6 +3232,7 @@ async fn drain_in_flight(
     in_flight: &mut (impl Stream<Item = CodexResult<ResponseItemEnvelope>> + Unpin),
     sess: Arc<Session>,
     step_context: &StepContext,
+    tool_cancellation: &CancellationToken,
 ) {
     let turn_context = &step_context.turn;
     while let Some(res) = in_flight.next().await {
@@ -3234,12 +3244,8 @@ async fn drain_in_flight(
                     &envelope.item,
                 )
                 .await;
-                sess.record_annotated_conversation_items(
-                    turn_context,
-                    &step_context.settings.model_info,
-                    vec![envelope],
-                )
-                .await;
+                sess.record_step_items(step_context, vec![envelope], tool_cancellation)
+                    .await;
             }
             Err(err) => {
                 error_or_panic(format!("in-flight tool future failed during drain: {err}"));
@@ -4186,7 +4192,13 @@ async fn try_run_sampling_request(
             turn.id = %turn_context.sub_id,
         );
         let mut outputs = futures::stream::iter(completed_tools).chain(in_flight);
-        drain_in_flight(&mut outputs, Arc::clone(&sess), &step_context).await;
+        drain_in_flight(
+            &mut outputs,
+            Arc::clone(&sess),
+            &step_context,
+            tool_cancellation,
+        )
+        .await;
     }
 
     if should_emit_token_count {

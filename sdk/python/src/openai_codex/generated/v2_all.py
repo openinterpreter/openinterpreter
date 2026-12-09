@@ -6990,6 +6990,31 @@ class TurnStartedThreadTimelineEntry(BaseModel):
     type: Annotated[Literal["turnStarted"], Field(title="TurnStartedThreadTimelineEntryType")]
 
 
+class SteerInlineImageThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_id: Annotated[
+        str | None,
+        Field(
+            alias="clientId",
+            description="Original message ID supplied by the client, only at content index zero.",
+        ),
+    ] = None
+    content_index: Annotated[int, Field(alias="contentIndex", ge=0)]
+    type: Annotated[
+        Literal["steerInlineImage"], Field(title="SteerInlineImageThreadTurnMetadataRecordType")
+    ]
+
+
+class AttachmentThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    path: LegacyAppPathString
+    type: Annotated[Literal["attachment"], Field(title="AttachmentThreadTurnMetadataRecordType")]
+
+
 class ThreadTurnSearchLink(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9940,8 +9965,10 @@ class OtlpGrpcOtelExporter(BaseModel):
     otlp_grpc: Annotated[OtlpGrpc, Field(alias="otlp-grpc")]
 
 
-class OtelExporter(RootModel[OtelExporterValue | OtlpHttpOtelExporter | OtlpGrpcOtelExporter]):
-    root: OtelExporterValue | OtlpHttpOtelExporter | OtlpGrpcOtelExporter
+class OtelExporter(
+    RootModel[OtelExporterValue | Literal["gateway"] | OtlpHttpOtelExporter | OtlpGrpcOtelExporter]
+):
+    root: OtelExporterValue | Literal["gateway"] | OtlpHttpOtelExporter | OtlpGrpcOtelExporter
 
 
 class OtelRequirements(BaseModel):
@@ -11805,6 +11832,22 @@ class ThreadTokenUsageUpdatedNotification(BaseModel):
     turn_id: Annotated[str, Field(alias="turnId")]
 
 
+class SteerThreadTurnMetadataRecord(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    client_id: Annotated[
+        str | None,
+        Field(
+            alias="clientId",
+            description="Original message ID supplied by the client, only at content index zero.",
+        ),
+    ] = None
+    content_index: Annotated[int, Field(alias="contentIndex", ge=0)]
+    input: UserInput
+    type: Annotated[Literal["steer"], Field(title="SteerThreadTurnMetadataRecordType")]
+
+
 class WebSearchThreadTurnMetadataRecord(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11821,8 +11864,20 @@ class WebSearchThreadTurnMetadataRecord(BaseModel):
     viewed_url: Annotated[str | None, Field(alias="viewedUrl")] = None
 
 
-class ThreadTurnMetadataRecord(RootModel[WebSearchThreadTurnMetadataRecord]):
-    root: WebSearchThreadTurnMetadataRecord
+class ThreadTurnMetadataRecord(
+    RootModel[
+        SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    ]
+):
+    root: (
+        SteerThreadTurnMetadataRecord
+        | SteerInlineImageThreadTurnMetadataRecord
+        | AttachmentThreadTurnMetadataRecord
+        | WebSearchThreadTurnMetadataRecord
+    )
 
 
 class ThreadTurnsListParams(BaseModel):

@@ -259,7 +259,6 @@ mod clipboard;
 mod footer_selection;
 mod native_history;
 mod owned_transcript;
-mod passive_pane;
 mod pending_interactive_replay;
 mod permission_shortcuts;
 mod pets;
@@ -277,6 +276,7 @@ mod resize_reflow;
 mod resume_config;
 mod resume_preparation;
 mod right_click_paste;
+mod root_view;
 mod status_line_settings;
 mod statusline_picker;
 pub(crate) use right_click_paste::PasteEnvironment;
@@ -287,8 +287,6 @@ mod server_version_notice;
 mod session_lifecycle;
 mod session_picker;
 mod side;
-mod side_capture;
-mod side_companion;
 mod side_focus;
 mod side_pane;
 mod sidebar;
@@ -346,7 +344,6 @@ use self::platform_actions::*;
 use self::side::SideParentStatus;
 use self::side::SideParentStatusChange;
 use self::side::SideThreadState;
-use self::side_companion::SideCompanion;
 use self::startup_prompts::*;
 pub(crate) use self::thread_events::ThreadInterruptFailure;
 use self::thread_events::*;
@@ -668,7 +665,7 @@ pub(crate) struct App {
     windows_sandbox: WindowsSandboxState,
 
     threads: BackendThreads,
-    background_voice: Option<side_capture::BackgroundVoice>,
+    background_voice: Option<voice_owner::BackgroundVoice>,
     /// Track title generation across thread switches and deduplicate automatic requests.
     /// Each pending Cloud title or dynamic-tool reply holds a receiver until its write finishes.
     cloud_title_shutdown: tokio::sync::watch::Sender<()>,
@@ -709,7 +706,7 @@ pub(crate) struct App {
     /// modal's terminal input has not settled.
     startup_pending_protected_request: bool,
     /// Invalidates in-flight full rate-limit reads when a newer rolling hard stop arrives.
-    account_email_request_id: Option<uuid::Uuid>,
+    account_email_request_id: Option<Box<account_status::AccountEmailRequestId>>,
     rate_limit_hard_stop_generation: u64,
     rate_limit_refresh_state: rate_limit_refresh::RateLimitRefreshState,
     pending_mcp_login_start: Option<PendingMcpLoginStart>,
@@ -1293,14 +1290,10 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 }
                 let draft_cursor = self
-                    .threads
-                    .side_companions
-                    .get_mut(&current.passive_thread)
-                    .and_then(|pane| {
-                        let draft = &mut pane.display.draft;
-                        draft
-                            .handle_mouse(*press, Default::default())
-                            .then(|| draft.cursor())
+                    .view_for_thread(current.passive_thread)
+                    .and_then(|peer| {
+                        let (_, textarea) = peer.chat_widget.side_draft();
+                        textarea.preview_cursor_at(*press)
                     });
                 if let Err(err) = self.toggle_side_conversation(tui, app_server).await {
                     self.chat_widget.add_error_message(err.to_string());

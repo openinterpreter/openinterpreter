@@ -85,11 +85,8 @@ fn skill_candidate(skill: &SkillMetadata) -> Candidate {
 }
 
 fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
-    let (plugin_name, marketplace_name) = plugin
-        .config_name
-        .split_once('@')
-        .unwrap_or((plugin.config_name.as_str(), ""));
-    let mention_name = plugin_mention_name(plugin_name, plugin.display_name.as_str());
+    let (plugin_name, marketplace_name) = plugin_name_and_marketplace(plugin);
+    let mention_name = plugin_mention_name(plugin_name, &plugin.display_name);
     let mut search_terms = vec![plugin_name.to_string(), plugin.config_name.clone()];
     if plugin.display_name != plugin_name {
         search_terms.push(plugin.display_name.clone());
@@ -111,7 +108,19 @@ fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
     }
 }
 
-fn plugin_mention_name(plugin_name: &str, display_name: &str) -> String {
+pub(crate) fn plugin_name_and_marketplace(plugin: &PluginCapabilitySummary) -> (&str, &str) {
+    plugin.config_name.split_once('@').unwrap_or_else(|| {
+        (
+            plugin
+                .plugin_namespace
+                .as_deref()
+                .unwrap_or(&plugin.config_name),
+            "",
+        )
+    })
+}
+
+pub(crate) fn plugin_mention_name(plugin_name: &str, display_name: &str) -> String {
     let plugin_segments = split_plugin_name_segments(plugin_name);
     let display_segments = split_display_name_segments(display_name);
 

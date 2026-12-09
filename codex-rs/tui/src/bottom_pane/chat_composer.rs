@@ -1,4 +1,7 @@
+//! Numeric Vim prefixes stay in the textarea and keep counted operators in one undo transaction.
+//! Explicit paste and removing the shell prefix cancel bare counts before starting their edits.
 //! The chat composer is the bottom-pane text input state machine.
+//! Opening an editable Cloud mention query requests a background plugin catalog refresh.
 //! Rich registers retain original payloads across draft clears and composer replacement;
 //! only the live register transfers, not undo or repeat history. Copies receive fresh IDs and labels
 //! before ordinary attachment pruning, including after each semantic repeat action.
@@ -730,7 +733,7 @@ pub(crate) struct ChatComposer {
     undo_keys: Vec<KeyBinding>,
     redo_keys: Vec<KeyBinding>,
     editor_keymap: Arc<EditorKeymap>,
-    vim_normal_keymap: VimNormalKeymap,
+    vim_normal_keymap: Arc<VimNormalKeymap>,
 }
 
 /// A resolved legacy `$` target plus any catalog built while disambiguating shell syntax.
@@ -980,6 +983,10 @@ impl ChatComposer {
         self.sync_popups();
     }
 
+    pub(super) fn set_cloud_plugin_refresh(&mut self, enabled: bool) {
+        self.popups.refresh_cloud_plugins = enabled;
+    }
+
     pub fn set_plugin_mentions(&mut self, plugins: Option<Vec<PluginCapabilitySummary>>) {
         self.plugins = plugins;
         self.refresh_mentions_v2_popup_candidates();
@@ -989,10 +996,11 @@ impl ChatComposer {
     pub(crate) fn set_task_mentions_enabled(&mut self, enabled: bool) {
         self.task_mentions = enabled.then(Vec::new);
         self.refresh_mentions_v2_popup_candidates();
-        if enabled
-            && matches!(self.popups.active, ActivePopup::MentionV2(_))
-            && let Some(query) = self.current_mentions_v2_token()
-            && !query.is_empty()
+        // Reselecting an editor resumes its open search.
+        if matches!(
+            self.popups.active,
+            ActivePopup::File(_) | ActivePopup::MentionV2(_)
+        ) && let Some(query) = self.popups.current_file_query.clone()
         {
             self.app_event_tx.send(AppEvent::StartFileSearch(query));
         }
@@ -1182,6 +1190,10 @@ impl ChatComposer {
         self.footer.reasoning_up_key =
             keymap.primary_hint(KeymapContext::Chat, "increase_reasoning_effort");
         self.footer.toggle_voice_key = keymap.primary_hint(KeymapContext::Chat, "toggle_voice");
+    }
+
+    pub(crate) fn cancel_vim_count(&mut self) {
+        self.draft.textarea.cancel_vim_count();
     }
 
     /// Return the contexts whose handlers can consume the next composer key.
@@ -1683,7 +1695,7 @@ impl ChatComposer {
         self.attachments
             .reset_local_images(local_image_paths, &mut self.draft.textarea);
 
-        self.bind_mentions_from_snapshot(mention_bindings);
+        self.draft.bind_mentions_from_snapshot(mention_bindings);
         self.draft.textarea.set_cursor(/*pos*/ 0);
         self.sync_popups();
     }
@@ -2886,7 +2898,7 @@ impl ChatComposer {
     /// bindable mention matches. The query-independent catalog built during that check is carried
     /// forward only when the selected target is also ambiguous.
     fn current_mention_target(&self) -> Option<MentionCompletionTarget> {
-        if !self.mentions_enabled() {
+        if !self.mentions_enabled() && !self.popups.refresh_cloud_plugins {
             return None;
         }
         let mentions: OnceCell<Vec<MentionItem>> = OnceCell::new();
@@ -3113,52 +3125,6 @@ impl ChatComposer {
                 ))
             })
             .unzip()
-    }
-
-    fn bind_mentions_from_snapshot(&mut self, mention_bindings: Vec<MentionBinding>) {
-        self.draft.mention_bindings.clear();
-        if mention_bindings.is_empty() {
-            return;
-        }
-
-        let text = self.draft.textarea.text().to_string();
-        let mut scan_from = 0usize;
-        for binding in mention_bindings {
-            let token = format!("{}{}", binding.sigil, binding.mention);
-            let range = if crate::task_mentions::valid_thread_path(&binding.path).is_some() {
-                self.draft
-                    .textarea
-                    .text_element_snapshots()
-                    .into_iter()
-                    .find(|element| element.range.start >= scan_from && element.text == token)
-                    .map(|element| element.range)
-            } else {
-                find_next_mention_token_range(text.as_str(), token.as_str(), scan_from)
-            };
-            let Some(range) = range else {
-                continue;
-            };
-
-            let id = if let Some(id) = self.draft.textarea.add_element_range(range.clone()) {
-                Some(id)
-            } else {
-                self.draft
-                    .textarea
-                    .element_id_for_exact_range(range.clone())
-            };
-
-            if let Some(id) = id {
-                self.draft.mention_bindings.insert(
-                    id,
-                    ComposerMentionBinding {
-                        sigil: binding.sigil,
-                        mention: binding.mention,
-                        path: binding.path,
-                    },
-                );
-                scan_from = range.end;
-            }
-        }
     }
 
     fn plugin_at_mention_highlights(&self) -> Vec<(Range<usize>, Style)> {
@@ -3960,6 +3926,10 @@ impl ChatComposer {
             && self.draft.textarea.is_delete_backward_key(input)
             && self.draft.textarea.cursor() == 0
         {
+            if self.draft.textarea.keymap_context() == KeymapContext::VimNormal {
+                self.cancel_vim_count();
+                self.finish_edit();
+            }
             let started_edit = self.begin_direct_edit();
             if self.draft.textarea.is_vim_replace_mode() {
                 self.draft.textarea.input(input);
@@ -3973,10 +3943,12 @@ impl ChatComposer {
 
         let prefix_insertion_revision = self.draft.textarea.prefix_insertion_revision();
         self.begin_vim_edit(input);
-        if self.draft.textarea.is_vim_normal_mode()
-            && !self.draft.textarea.is_vim_operator_pending()
+        if self.draft.textarea.keymap_context() == KeymapContext::VimNormal
             && self.vim_normal_keymap.repeat_last_change.is_pressed(input)
         {
+            if self.draft.textarea.consume_vim_count(input) {
+                return (InputResult::None, true);
+            }
             self.draft.textarea.set_cursor(self.draft.textarea.cursor());
             if let Some(edits) = self.draft.textarea.begin_vim_repeat() {
                 for edit in edits {
@@ -4114,6 +4086,18 @@ impl ChatComposer {
     }
 
     pub(crate) fn sync_popups(&mut self) {
+        // Track queries independently of rows so an empty catalog can recover.
+        let previous = self.popups.active_plugin_query.take();
+        self.sync_popup_state();
+        if self.popups.refresh_cloud_plugins
+            && self.popups.active_plugin_query.is_some()
+            && previous != self.popups.active_plugin_query
+        {
+            self.app_event_tx.send(AppEvent::RefreshCloudPluginPicker);
+        }
+    }
+
+    fn sync_popup_state(&mut self) {
         self.sync_slash_command_elements();
         if self.history_search.is_some() || self.draft.textarea.vim_query().is_some() {
             if self.popups.current_file_query.is_some() {
@@ -4357,6 +4341,7 @@ impl ChatComposer {
             return;
         }
 
+        self.popups.active_plugin_query = Some('$');
         let mentions = prebuilt_mentions.unwrap_or_else(|| self.mention_items());
         if mentions.is_empty() {
             self.popups.active = ActivePopup::None;
@@ -4387,6 +4372,7 @@ impl ChatComposer {
             return;
         }
 
+        self.popups.active_plugin_query = Some('@');
         if query.is_empty() {
             self.app_event_tx
                 .send(AppEvent::StartFileSearch(String::new()));
@@ -4452,10 +4438,8 @@ impl ChatComposer {
             && let Some(plugins) = self.plugins.as_ref()
         {
             for plugin in plugins {
-                let (plugin_name, marketplace_name) = plugin
-                    .config_name
-                    .split_once('@')
-                    .unwrap_or((plugin.config_name.as_str(), ""));
+                let (plugin_name, marketplace_name) =
+                    super::mentions_v2::plugin_name_and_marketplace(plugin);
                 let mut capability_labels = Vec::new();
                 if plugin.has_skills {
                     capability_labels.push("skills".to_string());
@@ -4679,7 +4663,11 @@ fn is_mention_name_char_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
 }
 
-fn find_next_mention_token_range(text: &str, token: &str, from: usize) -> Option<Range<usize>> {
+pub(crate) fn find_next_mention_token_range(
+    text: &str,
+    token: &str,
+    from: usize,
+) -> Option<Range<usize>> {
     if token.is_empty() || from >= text.len() {
         return None;
     }
@@ -7924,6 +7912,14 @@ mod tests {
                     has_skills: true,
                     mcp_server_names: vec!["sample".to_string()],
                     app_connector_ids: vec![AppConnectorId("calendar".to_string())],
+                }, PluginCapabilitySummary {
+                    config_name: "plugins~Plugin_sample_cloud".to_string(),
+                    display_name: "Sample ZCloud".to_string(),
+                    plugin_namespace: Some("sample-zcloud".to_string()),
+                    description: Some("Installed in ChatGPT".to_string()),
+                    has_skills: false,
+                    mcp_server_names: Vec::new(),
+                    app_connector_ids: Vec::new(),
                 }]));
             },
         );
@@ -8013,32 +8009,53 @@ mod tests {
         assert!(matches!(&composer.popups.active,
             ActivePopup::MentionV2(popup) if popup.selected().is_some()));
 
-        let history = HistoryEntry::new(
-            "[@sample](plugin://sample@test) @sample [@sample](thread://task-123)x".to_string(),
-        );
-        composer.set_text_content_with_mention_bindings(
-            history.text,
-            history.text_elements,
-            Vec::new(),
-            history.mention_bindings,
-        );
-        assert_eq!(
-            composer.mention_bindings(),
-            ["plugin://sample@test", "thread://task-123"]
-                .into_iter()
-                .map(|path| MentionBinding {
-                    sigil: '@',
-                    mention: "sample".to_string(),
-                    path: path.to_string(),
-                })
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            composer.draft.textarea.text_element_snapshots()[1]
-                .range
-                .start,
-            "@sample @sample ".len()
-        );
+        for (plugin_path, legacy_structured) in [
+            ("plugin://sample@test", false),
+            ("plugin://plugins~Plugin_sample", false),
+            ("plugin://plugins~Plugin_sample", true),
+        ] {
+            let plugin = if legacy_structured {
+                "@sample".into()
+            } else {
+                format!("[@sample]({plugin_path})")
+            };
+            let mut history =
+                HistoryEntry::new(format!("{plugin} @sample [@sample](thread://task-123)x"));
+            let expected = [plugin_path, "thread://task-123"].map(|path| MentionBinding {
+                sigil: '@',
+                mention: "sample".into(),
+                path: path.into(),
+            });
+            if legacy_structured {
+                history.mention_bindings.insert(0, expected[0].clone());
+            }
+            composer.set_text_content_with_mention_bindings(
+                history.text,
+                history.text_elements,
+                Vec::new(),
+                history.mention_bindings,
+            );
+            assert_eq!(composer.mention_bindings(), expected);
+            let elements = composer.draft.textarea.text_element_snapshots();
+            assert_eq!(elements[1].range.start, "@sample @sample ".len());
+        }
+    }
+
+    #[test]
+    fn cloud_picker_queries_refresh_even_with_empty_catalog() {
+        let (mut composer, mut rx) = new_test_composer();
+        composer.set_mentions_v2_enabled(/*enabled*/ true);
+        composer.set_cloud_plugin_refresh(/*enabled*/ true);
+        for sigil in ["@", "@", "$", "$"] {
+            composer.insert_str(sigil);
+            composer.insert_str("cal");
+            composer.set_plugin_mentions(Some(Vec::new()));
+            let count = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter(|event| matches!(event, AppEvent::RefreshCloudPluginPicker))
+                .count();
+            assert_eq!(count, 1);
+            composer.insert_str(" ");
+        }
     }
 
     #[test]
@@ -8104,13 +8121,14 @@ mod tests {
         composer.set_text_content("@foo".to_string(), Vec::new(), Vec::new());
 
         assert!(matches!(composer.popups.active, ActivePopup::MentionV2(_)));
+        composer.set_task_mentions_enabled(/*enabled*/ false);
         let queries = std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|event| match event {
                 AppEvent::StartFileSearch(query) => Some(query),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(queries, vec![String::new(), "foo".to_string()]);
+        assert_eq!(queries, ["", "foo", "foo"]);
     }
 
     #[test]

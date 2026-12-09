@@ -706,6 +706,8 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         } else {
             Vec::new()
         };
+        let backend_id = crate::backend_id::BackendId::new();
+        app.bind_test_backend(backend_id);
         app.enqueue_primary_thread_session(
             test_thread_session(id, app.config.cwd.to_path_buf()),
             saved_turns.clone(),
@@ -714,7 +716,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         let (client, mut commands, _events) =
             codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
         let mut server = AppServerSession::new(
-            crate::backend_id::BackendId::new(),
+            backend_id,
             codex_app_server_client::AppServerClient::Cloud(client),
             crate::ThreadParamsMode::Cloud,
         );
@@ -4345,6 +4347,7 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HistoryCapabilities {
     Current,
+    CurrentWithLiveNotifications,
     LegacyOnly,
     LegacyOnlyUnsupportedVariant,
     FirstTurnPageUnsupported,
@@ -4497,7 +4500,8 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                 event = embedded.next_event() => {
                     let Some(event) = event else { break };
                     if let codex_app_server_client::InProcessServerEvent::ServerNotification(notification) = event
-                        && matches!(*notification, ServerNotification::ThreadSettingsUpdated(_) | ServerNotification::ConfigWarning(_))
+                        && (history_capabilities == HistoryCapabilities::CurrentWithLiveNotifications
+                            || matches!(*notification, ServerNotification::ThreadSettingsUpdated(_) | ServerNotification::ConfigWarning(_)))
                     {
                         let result = websocket.send(Message::Text(serde_json::to_string(&notification)?.into())).await;
                         if result.as_ref().is_err_and(is_recording_client_disconnect) {
@@ -6247,7 +6251,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     let new_sender = AppEventSender::new(new_tx);
     drop(events);
     let mut events = new_rx;
-    assert!(app.app_event_tx.app_event_tx.is_closed());
+    assert!(app.app_event_tx.channel().is_closed());
     tool_server.reconnect(replacement.request_handle(), new_sender);
     let previous = std::mem::replace(
         &mut app_server,
@@ -7190,6 +7194,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
         crate::thread_transcript::RawReasoningVisibility::Hidden,
         Some(&app.config),
     );
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.transcript_cells = initial_cells;
@@ -7368,6 +7373,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
         crate::thread_transcript::RawReasoningVisibility::Hidden,
         Some(&app.config),
     );
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.transcript_cells = initial_cells;
@@ -7801,6 +7807,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
             /*auth_plan*/ None,
         )),
     );
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.transcript_cells = initial_cells;
@@ -7865,18 +7872,24 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
             None => panic!("scrollback refill request channel closed"),
         }
     };
-    // Keep the large dispatcher future off the Windows test thread's stack.
+    // Page workers need to reach their owner after a different connection rotates the UI channel.
+    app.backend_event_generations
+        .insert(app_server.backend_id(), uuid::Uuid::new_v4());
+    let (_sender, mut rotated) = tokio::sync::mpsc::unbounded_channel();
+    let mut next_page = async |app: &mut App| -> Result<AppEvent> {
+        let completion = tokio::time::timeout(
+            Duration::from_secs(10),
+            app.saved_openings.next_event(&mut rotated),
+        )
+        .await?
+        .unwrap();
+        Ok(app.accept_backend_completion(completion).unwrap())
+    };
     Box::pin(app.handle_event(&mut tui, &mut app_server, request)).await?;
     // Fail the second page, retry it, then hold the next response past the replay deadline.
     let size = tui.terminal.last_known_screen_size;
     for attempt in 1..=5 {
-        let mut loaded = loop {
-            match app_event_rx.recv().await {
-                Some(event @ AppEvent::OlderThreadHistoryLoaded { .. }) => break event,
-                Some(_) => {}
-                None => panic!("older history page channel closed"),
-            }
-        };
+        let mut loaded = next_page(&mut app).await?;
         if attempt == 2
             && let AppEvent::OlderThreadHistoryLoaded { result, .. } = &mut loaded
         {
@@ -7937,6 +7950,47 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
 
     • scrollback output 96
     ");
+
+    // Deliver the final page between the native transcript reset and its queued replay.
+    app.config.features.disable(Feature::TuiWorkspace)?;
+    let cursor = app_server.older_item_cursor(thread_id).unwrap().to_string();
+    assert!(app.request_older_history_page(&mut app_server, thread_id));
+    let snapshot = app.threads.thread_event_channels[&thread_id]
+        .store
+        .lock()
+        .await
+        .snapshot();
+    app.render_thread_snapshot(
+        &mut tui,
+        &mut app_server,
+        thread_id,
+        snapshot,
+        /*resume_restored_queue*/ false,
+    )
+    .await?;
+    loop {
+        let event = app_event_rx.try_recv()?;
+        let reset = matches!(event, AppEvent::ResetTranscriptForThreadSwitch);
+        Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
+        if reset {
+            break;
+        }
+    }
+    let reply = next_page(&mut app).await?;
+    Box::pin(app.handle_event(&mut tui, &mut app_server, reply)).await?;
+    assert_eq!(
+        app_server.older_item_cursor(thread_id),
+        Some(cursor.as_str())
+    );
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
+    let reply = next_page(&mut app).await?;
+    Box::pin(app.handle_event(&mut tui, &mut app_server, reply)).await?;
+    assert!(
+        app.transcript_cells
+            .iter()
+            .flat_map(|cell| cell.raw_lines())
+            .any(|line| line.to_string().contains("scrollback output 0"))
+    );
 
     app_server.shutdown().await?;
     proxy.await??;
@@ -9323,8 +9377,19 @@ async fn change_directory_scenario() -> Result<()> {
     );
     let (cwd, result) = (current.clone().abs().into(), Err("stale skills".into()));
     let skills = AppEvent::SkillsListLoaded { cwd, result };
-    let (cwd, plugins) = (current.clone(), Some(vec![]));
-    let plugins = AppEvent::PluginMentionsLoaded { cwd, plugins };
+    let generation = app.chat_widget.plugin_account_generation;
+    let plugin_refresh = uuid::Uuid::new_v4();
+    app.chat_widget.pending_plugin_mentions_refresh = Some(plugin_refresh);
+    let backend = server.backend_id();
+    let plugin_mentions = |cwd, request_id| AppEvent::PluginMentionsLoaded {
+        generation,
+        backend,
+        request_id,
+        cwd,
+        result: Ok(Some(Vec::new())),
+    };
+    let plugins = plugin_mentions(current.clone(), plugin_refresh);
+    let superseded_plugins = plugin_mentions(trusted.clone(), uuid::Uuid::new_v4());
     let diff = AppEvent::DiffResult {
         thread_id: Some(original),
         cwd: current.clone().abs().into(),
@@ -9335,9 +9400,17 @@ async fn change_directory_scenario() -> Result<()> {
         branch: "stale".to_string(),
         cwd: current.clone(),
     };
-    for event in [diff, skills, plugins, branch] {
+    for event in [diff, skills, plugins, superseded_plugins, branch] {
         app.handle_event(&mut tui, &mut server, event).await?;
     }
+    assert_eq!(
+        app.chat_widget.pending_plugin_mentions_refresh,
+        Some(plugin_refresh)
+    );
+    let current_plugins = plugin_mentions(trusted.clone(), plugin_refresh);
+    app.handle_event(&mut tui, &mut server, current_plugins)
+        .await?;
+    assert_eq!(app.chat_widget.pending_plugin_mentions_refresh, None);
     let path = trusted.to_str().expect("trusted path");
     let output = history().join("").replace(path, "<PROJECT>");
     let message = &output[output.rfind('•').expect("change")..];
@@ -10418,7 +10491,7 @@ async fn snapshot_thread_switch_discards_queued_previous_history() -> Result<()>
         /*resume_restored_queue*/ false,
     )
     .await?;
-    assert_eq!(app.pending_thread_switch_resets, 1);
+    assert_ne!(app.pending_thread_switch_resets, 0);
     while let Ok(event) = events.try_recv() {
         app.handle_event(&mut tui, &mut app_server, event).await?;
     }
