@@ -54,6 +54,8 @@ SELECT
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
 FROM thread_goals
@@ -82,9 +84,11 @@ INSERT INTO thread_goals (
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(thread_id) DO UPDATE SET
     goal_id = excluded.goal_id,
     objective = excluded.objective,
@@ -92,6 +96,8 @@ ON CONFLICT(thread_id) DO UPDATE SET
     token_budget = excluded.token_budget,
     tokens_used = excluded.tokens_used,
     time_used_seconds = excluded.time_used_seconds,
+    mission_revision = excluded.mission_revision,
+    lifecycle_revision = excluded.lifecycle_revision,
     created_at_ms = excluded.created_at_ms,
     updated_at_ms = excluded.updated_at_ms
             "#,
@@ -103,6 +109,8 @@ ON CONFLICT(thread_id) DO UPDATE SET
         .bind(goal.token_budget)
         .bind(goal.tokens_used)
         .bind(goal.time_used_seconds)
+        .bind(goal.mission_revision)
+        .bind(goal.lifecycle_revision)
         .bind(datetime_to_epoch_millis(goal.created_at))
         .bind(datetime_to_epoch_millis(goal.updated_at))
         .execute(&mut *transaction)
@@ -175,9 +183,11 @@ INSERT INTO thread_goals (
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
-) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 1, ?, ?)
 ON CONFLICT(thread_id) DO UPDATE SET
     goal_id = excluded.goal_id,
     objective = excluded.objective,
@@ -185,6 +195,8 @@ ON CONFLICT(thread_id) DO UPDATE SET
     token_budget = excluded.token_budget,
     tokens_used = 0,
     time_used_seconds = 0,
+    mission_revision = 1,
+    lifecycle_revision = 1,
     created_at_ms = excluded.created_at_ms,
     updated_at_ms = excluded.updated_at_ms
 RETURNING
@@ -195,6 +207,8 @@ RETURNING
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
             "#,
@@ -232,9 +246,11 @@ INSERT INTO thread_goals (
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
-) VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
+) VALUES (?, ?, ?, ?, ?, 0, 0, 1, 1, ?, ?)
 ON CONFLICT(thread_id) DO UPDATE SET
     goal_id = excluded.goal_id,
     objective = excluded.objective,
@@ -242,6 +258,8 @@ ON CONFLICT(thread_id) DO UPDATE SET
     token_budget = excluded.token_budget,
     tokens_used = 0,
     time_used_seconds = 0,
+    mission_revision = 1,
+    lifecycle_revision = 1,
     created_at_ms = excluded.created_at_ms,
     updated_at_ms = excluded.updated_at_ms
 WHERE thread_goals.status = 'complete'
@@ -253,6 +271,8 @@ RETURNING
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
             "#,
@@ -291,6 +311,8 @@ RETURNING
 UPDATE thread_goals
 SET
     objective = COALESCE(?, objective),
+    mission_revision = mission_revision + 1,
+    lifecycle_revision = lifecycle_revision + 1,
     status = CASE
         WHEN status = ? AND ? IN (?, ?) THEN status
         WHEN ? = 'active' AND ? IS NOT NULL AND tokens_used >= ? THEN ?
@@ -326,6 +348,8 @@ WHERE thread_id = ?
 UPDATE thread_goals
 SET
     objective = COALESCE(?, objective),
+    mission_revision = CASE WHEN ? IS NOT NULL THEN mission_revision + 1 ELSE mission_revision END,
+    lifecycle_revision = lifecycle_revision + 1,
     status = CASE
         WHEN status = ? AND ? IN (?, ?) THEN status
         WHEN ? = 'active' AND token_budget IS NOT NULL AND tokens_used >= token_budget THEN ?
@@ -336,6 +360,7 @@ WHERE thread_id = ?
   AND (? IS NULL OR goal_id = ?)
             "#,
                 )
+                .bind(objective)
                 .bind(objective)
                 .bind(crate::ThreadGoalStatus::BudgetLimited.as_str())
                 .bind(status.as_str())
@@ -357,6 +382,8 @@ WHERE thread_id = ?
 UPDATE thread_goals
 SET
     objective = COALESCE(?, objective),
+    mission_revision = mission_revision + 1,
+    lifecycle_revision = lifecycle_revision + 1,
     token_budget = ?,
     status = CASE
         WHEN status = 'active' AND ? IS NOT NULL AND tokens_used >= ? THEN ?
@@ -386,6 +413,8 @@ WHERE thread_id = ?
 UPDATE thread_goals
 SET
     objective = ?,
+    mission_revision = mission_revision + 1,
+    lifecycle_revision = lifecycle_revision + 1,
     updated_at_ms = ?
 WHERE thread_id = ?
   AND (? IS NULL OR goal_id = ?)
@@ -419,6 +448,134 @@ WHERE thread_id = ?
         self.get_thread_goal(thread_id).await
     }
 
+    /// Applies an external Goal mutation with a complete identity/revision CAS.
+    /// The conditional UPDATE is one SQLite statement, so objective, budget,
+    /// status and both revisions cannot be split across a stale read/write.
+    pub async fn update_thread_goal_cas(
+        &self,
+        thread_id: ThreadId,
+        update: GoalUpdate,
+        expected_goal_id: &str,
+        expected_status: crate::ThreadGoalStatus,
+        expected_mission_revision: i64,
+        expected_lifecycle_revision: i64,
+    ) -> anyhow::Result<Option<crate::ThreadGoal>> {
+        let GoalUpdate {
+            objective,
+            status,
+            token_budget,
+            expected_goal_id: _,
+        } = update;
+        let objective_changed = objective.is_some();
+        let token_budget_changed = token_budget.is_some();
+        if !objective_changed && !token_budget_changed && status.is_none() {
+            return Ok(self.get_thread_goal(thread_id).await?.filter(|goal| {
+                goal.goal_id == expected_goal_id
+                    && goal.status == expected_status
+                    && goal.mission_revision == expected_mission_revision
+                    && goal.lifecycle_revision == expected_lifecycle_revision
+            }));
+        }
+        let new_token_budget = token_budget.flatten();
+        let now_ms = datetime_to_epoch_millis(Utc::now());
+        let result = sqlx::query(
+            r#"
+UPDATE thread_goals
+SET
+    objective = CASE WHEN ? THEN ? ELSE objective END,
+    mission_revision = CASE WHEN ? THEN mission_revision + 1 ELSE mission_revision END,
+    lifecycle_revision = lifecycle_revision + 1,
+    status = CASE
+        WHEN ? IS NOT NULL THEN
+            CASE
+                WHEN status = 'budget_limited' AND ? IN ('paused', 'blocked') THEN status
+                WHEN ? = 'active'
+                    AND (CASE WHEN ? THEN ? ELSE token_budget END) IS NOT NULL
+                    AND tokens_used >= (CASE WHEN ? THEN ? ELSE token_budget END)
+                    THEN 'budget_limited'
+                ELSE ?
+            END
+        WHEN ? THEN
+            CASE
+                WHEN status = 'active' AND ? IS NOT NULL AND tokens_used >= ?
+                    THEN 'budget_limited'
+                ELSE status
+            END
+        ELSE status
+    END,
+    token_budget = CASE WHEN ? THEN ? ELSE token_budget END,
+    updated_at_ms = ?
+WHERE thread_id = ?
+  AND goal_id = ?
+  AND status = ?
+  AND mission_revision = ?
+  AND lifecycle_revision = ?
+            "#,
+        )
+        .bind(objective_changed)
+        .bind(objective)
+        .bind(objective_changed)
+        .bind(status.map(|status| status.as_str()))
+        .bind(status.map(|status| status.as_str()))
+        .bind(status.map(|status| status.as_str()))
+        .bind(token_budget_changed)
+        .bind(new_token_budget)
+        .bind(token_budget_changed)
+        .bind(new_token_budget)
+        .bind(status.map(|status| status.as_str()))
+        .bind(token_budget_changed)
+        .bind(new_token_budget)
+        .bind(new_token_budget)
+        .bind(token_budget_changed)
+        .bind(new_token_budget)
+        .bind(now_ms)
+        .bind(thread_id.to_string())
+        .bind(expected_goal_id)
+        .bind(expected_status.as_str())
+        .bind(expected_mission_revision)
+        .bind(expected_lifecycle_revision)
+        .execute_with_busy_retry(self.pool.as_ref())
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.get_thread_goal(thread_id).await
+    }
+
+    /// Deletes a Goal only when the caller's complete identity snapshot is
+    /// still current. Its managed-document metadata goes with it through the
+    /// `ON DELETE CASCADE` reference.
+    pub async fn delete_thread_goal_cas(
+        &self,
+        thread_id: ThreadId,
+        expected_goal_id: &str,
+        expected_status: crate::ThreadGoalStatus,
+        expected_mission_revision: i64,
+        expected_lifecycle_revision: i64,
+    ) -> anyhow::Result<Option<crate::ThreadGoal>> {
+        let row = sqlx::query(
+            r#"
+DELETE FROM thread_goals
+WHERE thread_id = ?
+  AND goal_id = ?
+  AND status = ?
+  AND mission_revision = ?
+  AND lifecycle_revision = ?
+RETURNING
+    thread_id, goal_id, objective, status, token_budget, tokens_used,
+    time_used_seconds, mission_revision, lifecycle_revision, created_at_ms, updated_at_ms
+            "#,
+        )
+        .bind(thread_id.to_string())
+        .bind(expected_goal_id)
+        .bind(expected_status.as_str())
+        .bind(expected_mission_revision)
+        .bind(expected_lifecycle_revision)
+        .fetch_optional_write(self.pool.as_ref())
+        .await?;
+        row.map(|row| thread_goal_from_row(&row)).transpose()
+    }
+
     pub async fn pause_active_thread_goal(
         &self,
         thread_id: ThreadId,
@@ -446,6 +603,7 @@ WHERE thread_id = ?
 UPDATE thread_goals
 SET
     status = ?,
+    lifecycle_revision = lifecycle_revision + 1,
     updated_at_ms = ?
 WHERE thread_id = ?
   AND (
@@ -487,6 +645,8 @@ RETURNING
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
             "#,
@@ -595,6 +755,8 @@ RETURNING
     token_budget,
     tokens_used,
     time_used_seconds,
+    mission_revision,
+    lifecycle_revision,
     created_at_ms,
     updated_at_ms
             "#,
@@ -712,6 +874,8 @@ mod tests {
         let expected = crate::ThreadGoal {
             status: crate::ThreadGoalStatus::Paused,
             token_budget: Some(200_000),
+            mission_revision: goal.mission_revision + 1,
+            lifecycle_revision: goal.lifecycle_revision + 1,
             updated_at: updated.updated_at,
             ..goal.clone()
         };
@@ -780,6 +944,101 @@ mod tests {
         assert_eq!(Some(0), replaced.token_budget);
         assert_eq!(0, replaced.tokens_used);
         assert_eq!(0, replaced.time_used_seconds);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_revision_ignores_accounting_but_advances_on_mission_change() {
+        let runtime = test_runtime().await;
+        let thread_id = test_thread_id();
+        upsert_test_thread(&runtime, thread_id).await;
+
+        let goal = runtime
+            .thread_goals()
+            .replace_thread_goal(
+                thread_id,
+                "stable mission",
+                crate::ThreadGoalStatus::Active,
+                /*token_budget*/ None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(1, goal.lifecycle_revision);
+
+        let accounted = runtime
+            .thread_goals()
+            .account_thread_goal_usage(
+                thread_id,
+                /*time_delta_seconds*/ 7,
+                /*token_delta*/ 11,
+                GoalAccountingMode::ActiveStatusOnly,
+                Some(goal.goal_id.as_str()),
+            )
+            .await
+            .unwrap();
+        let accounted = match accounted {
+            GoalAccountingOutcome::Updated(goal) => goal,
+            GoalAccountingOutcome::Unchanged(_) => panic!("usage should update"),
+        };
+        assert_eq!(goal.goal_id, accounted.goal_id);
+        assert_eq!(goal.lifecycle_revision, accounted.lifecycle_revision);
+        assert_eq!(11, accounted.tokens_used);
+        assert_eq!(7, accounted.time_used_seconds);
+
+        let edited = runtime
+            .thread_goals()
+            .update_thread_goal(
+                thread_id,
+                GoalUpdate {
+                    objective: Some("edited mission".to_string()),
+                    status: None,
+                    token_budget: None,
+                    expected_goal_id: Some(goal.goal_id.clone()),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.goal_id, edited.goal_id);
+        assert_eq!(goal.lifecycle_revision + 1, edited.lifecycle_revision);
+    }
+
+    #[tokio::test]
+    async fn mission_identity_survives_same_mission_completion() {
+        let runtime = test_runtime().await;
+        let thread_id = test_thread_id();
+        upsert_test_thread(&runtime, thread_id).await;
+
+        let goal = runtime
+            .thread_goals()
+            .replace_thread_goal(
+                thread_id,
+                "complete the admitted task",
+                crate::ThreadGoalStatus::Active,
+                /*token_budget*/ None,
+            )
+            .await
+            .unwrap();
+
+        let completed = runtime
+            .thread_goals()
+            .update_thread_goal(
+                thread_id,
+                GoalUpdate {
+                    objective: None,
+                    status: Some(crate::ThreadGoalStatus::Complete),
+                    token_budget: None,
+                    expected_goal_id: Some(goal.goal_id.clone()),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(goal.goal_id, completed.goal_id);
+        assert_eq!(goal.objective, completed.objective);
+        assert_eq!(goal.mission_revision, completed.mission_revision);
+        assert_eq!(goal.lifecycle_revision + 1, completed.lifecycle_revision);
+        assert_eq!(crate::ThreadGoalStatus::Complete, completed.status);
     }
 
     #[tokio::test]
@@ -1012,6 +1271,8 @@ mod tests {
             objective: "draft the report clearly".to_string(),
             status: crate::ThreadGoalStatus::Paused,
             token_budget: Some(200),
+            mission_revision: accounted.mission_revision + 1,
+            lifecycle_revision: accounted.lifecycle_revision + 1,
             updated_at: updated.updated_at,
             ..accounted
         };
@@ -1090,6 +1351,7 @@ mod tests {
             .expect("active goal should be paused");
         let expected = crate::ThreadGoal {
             status: crate::ThreadGoalStatus::Paused,
+            lifecycle_revision: goal.lifecycle_revision + 1,
             updated_at: paused.updated_at,
             ..goal
         };
@@ -1149,6 +1411,7 @@ mod tests {
             .expect("active goal should become usage limited");
         let expected = crate::ThreadGoal {
             status: crate::ThreadGoalStatus::UsageLimited,
+            lifecycle_revision: goal.lifecycle_revision + 1,
             updated_at: usage_limited.updated_at,
             ..goal
         };
@@ -1179,6 +1442,7 @@ mod tests {
             .expect("budget-limited goal should become usage limited");
         let expected = crate::ThreadGoal {
             status: crate::ThreadGoalStatus::UsageLimited,
+            lifecycle_revision: budget_limited.lifecycle_revision + 1,
             updated_at: usage_limited.updated_at,
             ..budget_limited
         };
@@ -1530,6 +1794,7 @@ mod tests {
             .expect("goal should exist");
 
         let expected = crate::ThreadGoal {
+            lifecycle_revision: budget_limited.lifecycle_revision + 1,
             updated_at: blocked.updated_at,
             ..budget_limited
         };

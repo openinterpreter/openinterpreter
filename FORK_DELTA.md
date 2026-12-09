@@ -63,6 +63,10 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/models-manager/Cargo.toml` | Link the additive product compatibility profile. |
 | `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |
 | `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
+| `codex-rs/state/src/model/thread_goal.rs` | Expose the Goal mission and lifecycle revisions recorded by existing homes. |
+| `codex-rs/state/src/runtime/goals.rs` | Advance Goal mission and lifecycle revisions as existing homes expect and add compare-and-set update and delete. |
+| `codex-rs/state/src/runtime/queued_items.rs` | Never list, edit, reorder, count or dispatch queue rows that an earlier runtime claimed or settled. |
+| `codex-rs/state/src/sqlite.rs` | Back up an existing runtime database before migrating it forward. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor explicit INTERPRETER_HOME on retained hosts while preserving upstream default and validation. |
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
 | `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |
