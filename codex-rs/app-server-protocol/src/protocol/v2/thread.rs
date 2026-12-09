@@ -11,6 +11,7 @@ use super::ThreadRealtimeItem;
 use super::ThreadSection;
 use super::ThreadSectionAppearance;
 use super::ThreadSource;
+use super::ThreadTurnMetadataPage;
 use super::Turn;
 use super::TurnEnvironmentParams;
 use super::TurnError;
@@ -62,7 +63,10 @@ pub enum ThreadStartSource {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadStartParams {
-    /// Select MCP with true or native web search with false. Omit to use existing routing.
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
     #[experimental("thread/start.useSearchMcp")]
     #[ts(optional = nullable)]
     pub use_search_mcp: Option<bool>,
@@ -320,6 +324,22 @@ pub struct ThreadSettingsUpdateParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadSettingsUpdateResponse {}
 
+/// Add a prepared environment to a thread during the specified active turn.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export_to = "v2/")]
+pub struct ThreadEnvironmentAttachParams {
+    pub thread_id: String,
+    pub turn_id: String,
+    pub environment_id: String,
+    pub cwd: LegacyAppPathString,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadEnvironmentAttachResponse {}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -381,7 +401,10 @@ pub struct ThreadSettingsUpdatedNotification {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadResumeParams {
-    /// Select MCP with true or native web search with false. Omit to use existing routing.
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
     #[experimental("thread/resume.useSearchMcp")]
     #[ts(optional = nullable)]
     pub use_search_mcp: Option<bool>,
@@ -560,7 +583,7 @@ pub struct TurnsPage {
 impl From<ThreadTurnsListResponse> for TurnsPage {
     fn from(response: ThreadTurnsListResponse) -> Self {
         Self {
-            data: response.data,
+            data: response.data.into_iter().map(|entry| entry.turn).collect(),
             next_cursor: response.next_cursor,
             backwards_cursor: response.backwards_cursor,
         }
@@ -581,7 +604,10 @@ impl From<ThreadTurnsListResponse> for TurnsPage {
 ///
 /// Prefer using thread_id whenever possible.
 pub struct ThreadForkParams {
-    /// Select MCP with true or native web search with false. Omit to use existing routing.
+    /// Select MCP with true or native web search with false.
+    /// If Apps is unavailable or managed settings require standalone search,
+    /// Core uses native routing, including its existing hosted fallback.
+    /// Omit to use existing routing.
     #[experimental("thread/fork.useSearchMcp")]
     #[ts(optional = nullable)]
     pub use_search_mcp: Option<bool>,
@@ -1993,15 +2019,38 @@ pub struct ThreadTurnsListParams {
     #[ts(optional = nullable)]
     pub sort_direction: Option<SortDirection>,
     /// How much item detail to include for each returned turn; defaults to summary.
+    /// With experimental API enabled, summary turns can also carry saved metadata.
     #[ts(optional = nullable)]
     pub items_view: Option<TurnItemsView>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadTurnsListTurn {
+    #[serde(flatten)]
+    pub turn: Turn,
+    /// First page of metadata for this turn. Null means metadata is unavailable.
+    /// An empty page with no continuation means extraction found no records.
+    /// Continue via `thread/metadata/list` with this turn ID and the page's cursor.
+    #[experimental("thread/turns/list.metadata")]
+    pub metadata: Option<ThreadTurnMetadataPage>,
+}
+
+impl From<Turn> for ThreadTurnsListTurn {
+    fn from(turn: Turn) -> Self {
+        Self {
+            turn,
+            metadata: None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ThreadTurnsListResponse {
-    pub data: Vec<Turn>,
+    pub data: Vec<ThreadTurnsListTurn>,
     /// Opaque cursor to pass to the next call to continue after the last turn.
     /// if None, there are no more turns to return.
     pub next_cursor: Option<String>,

@@ -4005,6 +4005,7 @@ async fn start_new_context_window_persists_checkpoint_state(clear_tools: bool) {
             name: "check_release".into(),
             description: "Check the release.".into(),
             input_schema: json!({"type": "object", "properties": {}}),
+            output_schema: None,
             defer_loading: false,
         },
     )];
@@ -4825,6 +4826,12 @@ fn success_flag_true_with_no_error_and_content_used() {
 
 async fn open_thread_persistence(session: &mut Session) -> PathBuf {
     let config = session.get_config().await;
+    let history_mode = session
+        .state
+        .lock()
+        .await
+        .session_configuration
+        .history_mode;
     let live_thread = LiveThread::create(
         Arc::clone(&session.services.thread_store),
         CreateThreadParams {
@@ -4843,7 +4850,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             dynamic_tools: session.dynamic_tools().await.to_vec(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
-            history_mode: Default::default(),
+            history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
             last_inherited_turn_id: None,

@@ -156,6 +156,9 @@ mod dynamic_tools;
 #[path = "scenarios_audio_file_tests.rs"]
 mod audio_file;
 
+#[path = "scenarios_audio_recovery_tests.rs"]
+mod audio_recovery;
+
 #[path = "scenarios_restored_history_prewarm.rs"]
 mod restored_history_prewarm;
 
@@ -2130,6 +2133,7 @@ async fn child_completion_wakes_parent_after_final_answer() -> Result<()> {
                 name: "check_release".to_string(),
                 description: "Check whether the release is ready.".to_string(),
                 input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
+                output_schema: None,
                 defer_loading: false,
             })],
             environments: Some(vec![test.executor_environment().request()]),
@@ -2974,6 +2978,7 @@ async fn astra_continues_after_input_yields_a_code_mode_cell() -> Result<()> {
                 name: "check_release".into(),
                 description: "Check whether the release is ready.".into(),
                 input_schema: json!({"type": "object", "properties": {}}),
+                output_schema: None,
                 defer_loading: false,
             })],
             ..StartThreadOptions::new(test.config.clone())
@@ -3435,7 +3440,6 @@ async fn guardian_elastic_budgeting_request_history() -> Result<()> {
     const ENTRY_TOKENS: usize = 128;
     const TRANSCRIPT_ENTRIES_PER_SECTION: usize = 2;
     const SECTION_TOKENS: usize = ENTRY_TOKENS * TRANSCRIPT_ENTRIES_PER_SECTION;
-    const DEFAULT_SECTION_TOKENS: usize = 900;
     const REPEATS: usize = 64;
     const SELECTED_EXEC_TOKENS: usize = 256;
     skip_if_no_network!(Ok(()));
@@ -3490,7 +3494,7 @@ async fn guardian_elastic_budgeting_request_history() -> Result<()> {
     )
     .await;
     let entry_limits = codex_guardian_context::ElasticSectionLimits::new;
-    let mut policy = codex_guardian_context::ElasticBudgetConfig {
+    let policy = codex_guardian_context::ElasticBudgetConfig {
         sections: [
             (
                 codex_guardian_context::ElasticSection::TranscriptMessages,
@@ -3506,15 +3510,6 @@ async fn guardian_elastic_budgeting_request_history() -> Result<()> {
         .into(),
         ..Default::default()
     };
-    // Skills are absent in sync requests and release their entire reservation.
-    let skills_minimum = codex_guardian_context::DEFAULT_MAX_INPUT_TOKENS
-        - usize::try_from(policy.total_minimum_tokens())?
-        + DEFAULT_SECTION_TOKENS
-        - SELECTED_EXEC_TOKENS;
-    policy.sections.insert(
-        codex_guardian_context::ElasticSection::TrustedSkills,
-        entry_limits(skills_minimum, DEFAULT_SECTION_TOKENS)?,
-    );
     let settings = format!(
         r#"[features.guardianv2]
 sync_elastic_budgeting = true
@@ -4192,10 +4187,6 @@ async fn list_agent_models_returns_spawn_choices(expose_tiers: bool, snapshot: &
                 .features
                 .enable(Feature::MultiAgentV2)
                 .expect("enable V2");
-            config
-                .features
-                .enable(Feature::ModelCatalogLookup)
-                .expect("enable lookup");
             config
                 .features
                 .disable(Feature::UltrafastMode)
