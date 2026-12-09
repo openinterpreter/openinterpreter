@@ -3,8 +3,12 @@
 `oix-package-candidate.yml` builds on protected `main` only, for the exact
 dispatch source SHA. It produces a workflow artifact, not a GitHub release.
 All six jobs must succeed in the same attempt; a partial rerun cannot reuse
-previous-attempt archives. The build checks for the Open Interpreter brand
-configuration and smoke-tests the packaged command's version identity.
+previous-attempt archives. The dispatch version must already be the exact
+version in the reviewed Cargo workspace, inherited by the CLI. The workflow
+requires the Open Interpreter brand configuration and builds with the
+reviewed lockfile; it does not stamp a version, modify Cargo inputs, or
+create a release tag. Each job requires the packaged command to print exactly
+`interpreter <version>` before it uploads an archive.
 
 The matrix is `{aarch64,x86_64}` × `{apple-darwin,unknown-linux-musl,pc-windows-msvc}`.
 Each target emits `open-interpreter-package-<target>.tar.gz`, with the

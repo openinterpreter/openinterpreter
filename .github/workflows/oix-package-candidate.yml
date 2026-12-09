@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       version:
-        description: Package semantic version
+        description: Semantic version already present in the reviewed Cargo workspace
         required: true
         type: string
 
@@ -51,8 +51,8 @@ jobs:
           import os
           import tomllib
           from pathlib import Path
-          from codex_package.cli import parse_package_version
-          parse_package_version(os.environ["PACKAGE_VERSION"])
+          from codex_package.oix_candidate import validate_source_version
+          validate_source_version(Path("codex-rs"), os.environ["PACKAGE_VERSION"])
           with Path("brand/brand.toml").open("rb") as source:
               product = tomllib.load(source)["product"]
           if (product["command"], product["version_name"], product["home_dir_name"]) != (
@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff --exit-code -- codex-rs/Cargo.lock
+          git diff --exit-code HEAD -- codex-rs/Cargo.toml codex-rs/cli/Cargo.toml codex-rs/Cargo.lock
           exe=""
           resource_args=()
           release_dir="${CARGO_TARGET_DIR}/${TARGET}/release"
@@ -98,8 +98,14 @@ jobs:
             --code-mode-host-bin "$release_dir/codex-code-mode-host$exe" \
             --exec-server-bin "$release_dir/codex-exec-server$exe" \
             "${resource_args[@]}" --archive-output "dist/open-interpreter-package-$TARGET.tar.gz"
-          version="$("$package_dir/bin/interpreter$exe" --version)"
-          [[ "$version" == interpreter\ * ]]
+          CODEX_REPO_ROOT="$PWD" PYTHONPATH=scripts python - \
+            "$package_dir/bin/interpreter$exe" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+          from codex_package.oix_candidate import validate_packaged_version
+          validate_packaged_version(Path(sys.argv[1]), os.environ["PACKAGE_VERSION"])
+          PY
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
         with:
           name: oix-package-${{ github.run_attempt }}-${{ matrix.target }}

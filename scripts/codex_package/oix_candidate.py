@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import tarfile
+import tomllib
 from pathlib import Path
 
 from .cli import parse_package_version
@@ -27,6 +28,25 @@ def archive_name(target):
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def validate_source_version(cargo_root, requested):
+    parse_package_version(requested)
+    with (cargo_root / "Cargo.toml").open("rb") as source:
+        version = tomllib.load(source).get("workspace", {}).get("package", {}).get("version")
+    with (cargo_root / "cli" / "Cargo.toml").open("rb") as source:
+        cli_version = tomllib.load(source).get("package", {}).get("version")
+    require(cli_version == {"workspace": True}, "entrypoint must inherit the workspace version")
+    require(version == requested,
+            f"requested version {requested!r} does not match reviewed workspace version {version!r}")
+
+
+def validate_packaged_version(entrypoint, requested):
+    expected = f"interpreter {parse_package_version(requested)}".encode("ascii")
+    result = subprocess.run([str(entrypoint.resolve(strict=True)), "--version"],
+                            check=True, stdout=subprocess.PIPE, timeout=30)
+    require(result.stdout in (expected + b"\n", expected + b"\r\n"),
+            f"packaged executable must report exactly {expected.decode('ascii')!r}")
 
 
 def unique_object(pairs):

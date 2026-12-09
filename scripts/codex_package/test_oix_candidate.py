@@ -47,6 +47,33 @@ class OixCandidateTest(unittest.TestCase):
         write_archive(package, archive, force=True)
         return archive
 
+    def test_source_version_must_match_reviewed_workspace_and_be_inherited(self):
+        cli = self.root / "cli"
+        cli.mkdir()
+        (self.root / "Cargo.toml").write_text(
+            '[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8")
+        manifest = cli / "Cargo.toml"
+        manifest.write_text("[package]\nversion.workspace = true\n", encoding="utf-8")
+        candidate.validate_source_version(self.root, "1.2.3")
+        with self.assertRaisesRegex(ValueError, "does not match reviewed workspace"):
+            candidate.validate_source_version(self.root, "1.2.4")
+        manifest.write_text('[package]\nversion = "1.2.4"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must inherit"):
+            candidate.validate_source_version(self.root, "1.2.3")
+
+    def test_smoke_requires_exact_packaged_name_and_version(self):
+        with patch.object(candidate.subprocess, "run") as run:
+            for output in (b"interpreter 1.2.3\n", b"interpreter 1.2.3\r\n"):
+                run.return_value = SimpleNamespace(stdout=output)
+                candidate.validate_packaged_version(self.binary, "1.2.3")
+            run.assert_called_with([str(self.binary.resolve()), "--version"], check=True,
+                                   stdout=candidate.subprocess.PIPE, timeout=30)
+            for output in (b"interpreter 0.0.0\n", b"codex 1.2.3\n",
+                           b"interpreter 1.2.3 extra\n", b"interpreter 1.2.3\n\n"):
+                with self.subTest(output=output), self.assertRaisesRegex(ValueError, "exactly"):
+                    run.return_value = SimpleNamespace(stdout=output)
+                    candidate.validate_packaged_version(self.binary, "1.2.3")
+
     def test_six_targets_and_identical_manifest_aliases(self):
         expected = {}
         self.assertEqual(len(candidate.TARGETS), 6)
