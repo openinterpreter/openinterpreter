@@ -261,13 +261,17 @@ class LlamaServerArtifactTest(unittest.TestCase):
                         artifacts.windows_imports(path)
 
     @staticmethod
-    def static_elf_fixture(machine: int) -> bytearray:
-        binary = bytearray(120)
+    def static_elf_fixture(machine: int, elf_type: int = 2) -> bytearray:
+        binary = bytearray(136)
         binary[:7] = b"\x7fELF\x02\x01\x01"
-        struct.pack_into("<HHI", binary, 16, 2, machine, 1)
+        entry = 0x400080 if elf_type == 2 else 0x80
+        struct.pack_into("<HHIQ", binary, 16, elf_type, machine, 1, entry)
         struct.pack_into("<Q", binary, 32, 64)
         struct.pack_into("<HHH", binary, 52, 64, 56, 1)
-        struct.pack_into("<IIQQQQQQ", binary, 64, 1, 5, 0, 0, 0, 120, 120, 0)
+        struct.pack_into("<IIQQQQQQ", binary, 64, 1, 5, 128, entry, entry, 8, 16, 1)
+        binary[128:136] = bytes.fromhex(
+            "1f2003d5c0035fd6" if machine == 183 else "90c3909090909090"
+        )
         return binary
 
     def test_static_linux_input_requires_valid_program_table(self) -> None:
@@ -289,11 +293,36 @@ class LlamaServerArtifactTest(unittest.TestCase):
                                 path, hashlib.sha256(invalid).hexdigest(), spec
                             )
                 for offset, fmt, value, error in (
-                    (68, "<I", 4, "no executable ELF load segment"),
-                    (72, "<Q", 8, "invalid ELF load segment"),
+                    (68, "<I", 4, "entry point is not in a file-backed executable ELF segment"),
+                    (72, "<Q", 136, "invalid ELF load segment"),
                 ):
                     with self.subTest(offset=offset, value=value):
                         invalid = bytearray(valid)
+                        struct.pack_into(fmt, invalid, offset, value)
+                        path.write_bytes(invalid)
+                        with self.assertRaisesRegex(RuntimeError, error):
+                            artifacts.verify_llama_server_input(
+                                path, hashlib.sha256(invalid).hexdigest(), spec
+                            )
+
+    def test_static_linux_input_requires_executable_type_and_file_backed_entry(self) -> None:
+        for target, machine in (("x86_64-unknown-linux-musl", 62), ("aarch64-unknown-linux-musl", 183)):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "llama-server"
+                spec = artifacts.TARGET_SPECS[target]
+                for elf_type in (2, 3):  # ET_EXEC, static PIE (ET_DYN without PT_INTERP)
+                    valid = self.static_elf_fixture(machine, elf_type)
+                    path.write_bytes(valid)
+                    artifacts.verify_llama_server_input(path, hashlib.sha256(valid).hexdigest(), spec)
+                for offset, fmt, value, error in (
+                    (16, "<H", 1, "ELF executable type"),
+                    (24, "<Q", 0, "entry point"),
+                    (24, "<Q", 0x40007F, "entry point"),
+                    (24, "<Q", 0x400088, "entry point"),  # first zero-fill byte
+                    (24, "<Q", 0x400090, "entry point"),  # outside the mapping
+                ):
+                    with self.subTest(offset=offset, value=value):
+                        invalid = self.static_elf_fixture(machine)
                         struct.pack_into(fmt, invalid, offset, value)
                         path.write_bytes(invalid)
                         with self.assertRaisesRegex(RuntimeError, error):
@@ -311,7 +340,7 @@ class LlamaServerArtifactTest(unittest.TestCase):
                 interp = f"/lib/ld-musl-{arch}.so.1\0".encode()
                 binary = self.static_elf_fixture(machine)
                 struct.pack_into("<I", binary, 64, 3)  # PT_INTERP
-                struct.pack_into("<Q", binary, 72, 120)
+                struct.pack_into("<Q", binary, 72, len(binary))
                 struct.pack_into("<Q", binary, 96, len(interp))
                 binary.extend(interp)
                 path.write_bytes(binary)

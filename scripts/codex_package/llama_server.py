@@ -76,10 +76,13 @@ def verify_llama_server_input(
 
 
 def verify_static_elf_interpreter(binary, header: bytes) -> None:
-    """A standalone static executable cannot request an ELF interpreter."""
+    """Require a static executable with an entry point in file-backed code."""
     if len(header) < 64:
         raise RuntimeError("llama-server has a truncated ELF header.")
-    program_offset = struct.unpack_from("<Q", header, 32)[0]
+    elf_type = struct.unpack_from("<H", header, 16)[0]
+    if elf_type not in (2, 3):  # ET_EXEC, ET_DYN (static PIE)
+        raise RuntimeError("llama-server has an unsupported ELF executable type.")
+    entry_point, program_offset = struct.unpack_from("<QQ", header, 24)
     entry_size = struct.unpack_from("<H", header, 54)[0]
     entry_count = struct.unpack_from("<H", header, 56)[0]
     binary.seek(0, 2)
@@ -88,17 +91,20 @@ def verify_static_elf_interpreter(binary, header: bytes) -> None:
             or program_offset + entry_size * entry_count > size):
         raise RuntimeError("llama-server has an invalid ELF program header table.")
     binary.seek(program_offset)
-    executable_load = False
+    executable_entry = False
     for _ in range(entry_count):
         entry = binary.read(56)
         if len(entry) != 56:
             raise RuntimeError("llama-server has a truncated ELF program header table.")
-        kind, flags, offset, _, _, file_size, memory_size, _ = struct.unpack("<IIQQQQQQ", entry)
+        kind, flags, offset, address, _, file_size, memory_size, _ = struct.unpack(
+            "<IIQQQQQQ", entry
+        )
         if kind == 3:  # PT_INTERP
             raise RuntimeError("Static llama-server must have no PT_INTERP program header.")
         if kind == 1:  # PT_LOAD
             if file_size > memory_size or (file_size and offset + file_size > size):
                 raise RuntimeError("llama-server has an invalid ELF load segment.")
-            executable_load |= bool(flags & 1 and file_size)  # PF_X
-    if not executable_load:
-        raise RuntimeError("llama-server has no executable ELF load segment.")
+            if flags & 1 and entry_point and 0 <= entry_point - address < file_size:  # PF_X
+                executable_entry = True
+    if not executable_entry:
+        raise RuntimeError("llama-server entry point is not in a file-backed executable ELF segment.")
