@@ -6,6 +6,7 @@ use codex_client::ByteStream;
 use codex_client::StreamResponse;
 use codex_http_client::CodexHeaderMap;
 use codex_protocol::ResponseItemId;
+use codex_protocol::error::ResponseIncompleteError;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ReasoningItemContent;
 use codex_protocol::models::ResponseItem;
@@ -57,6 +58,15 @@ struct AnthropicStreamState {
     pending_blocks: BTreeMap<i64, PendingBlock>,
     completed_blocks: BTreeMap<i64, ResponseItem>,
     next_completed_block_index: i64,
+    /// A tool call whose input never became valid JSON, kept until the stop
+    /// reason says whether the output limit cut it off.
+    truncated_tool_use: Option<TruncatedToolUse>,
+}
+
+#[derive(Debug)]
+struct TruncatedToolUse {
+    partial_output: Value,
+    parse_error: ApiError,
 }
 
 #[derive(Debug)]
@@ -135,7 +145,8 @@ struct AnthropicContentBlockStart {
 
 #[derive(Debug, Deserialize)]
 struct AnthropicDelta {
-    #[serde(rename = "type")]
+    // `message_delta` carries a delta without a type (only the stop reason).
+    #[serde(default, rename = "type")]
     delta_type: String,
     #[serde(default)]
     text: Option<String>,
@@ -145,6 +156,8 @@ struct AnthropicDelta {
     partial_json: Option<String>,
     #[serde(default)]
     signature: Option<String>,
+    #[serde(default)]
+    stop_reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +246,7 @@ async fn process_anthropic_event(
                 state.pending_blocks.clear();
                 state.completed_blocks.clear();
                 state.next_completed_block_index = 0;
+                state.truncated_tool_use = None;
                 state.message_id = Some(message.id.clone());
                 state.server_model = message.model.clone();
                 update_usage(state, message.usage.as_ref());
@@ -425,16 +439,33 @@ async fn process_anthropic_event(
                     id,
                     name,
                     input_json,
-                } => ResponseItem::FunctionCall {
-                    encrypted_content: None,
-                    status: None,
-                    id: None,
-                    name,
-                    namespace: None,
-                    arguments: normalize_tool_arguments(&input_json)?,
-                    call_id: id,
-                    encrypted_function_args: None,
-                    internal_chat_message_metadata_passthrough: None,
+                } => match normalize_tool_arguments(&input_json) {
+                    Ok(arguments) => ResponseItem::FunctionCall {
+                        encrypted_content: None,
+                        status: None,
+                        id: None,
+                        name,
+                        namespace: None,
+                        arguments,
+                        call_id: id,
+                        encrypted_function_args: None,
+                        internal_chat_message_metadata_passthrough: None,
+                    },
+                    Err(parse_error) => {
+                        // Never emit a call with unparseable input. The stop reason
+                        // decides whether this is a truncated turn or a bad stream.
+                        state.truncated_tool_use = Some(TruncatedToolUse {
+                            partial_output: serde_json::json!({
+                                "type": "tool_use",
+                                "status": "incomplete",
+                                "id": id,
+                                "name": name,
+                                "partial_input": input_json,
+                            }),
+                            parse_error,
+                        });
+                        return Ok(false);
+                    }
                 },
             };
             state.completed_blocks.insert(index, item);
@@ -444,8 +475,22 @@ async fn process_anthropic_event(
         }
         "message_delta" => {
             update_usage(state, event.usage.as_ref());
+            match event
+                .delta
+                .as_ref()
+                .and_then(|delta| delta.stop_reason.as_deref())
+            {
+                Some("max_tokens") => return Err(output_limit_reached(state)),
+                Some("model_context_window_exceeded") => {
+                    return Err(ApiError::ContextWindowExceeded);
+                }
+                _ => {}
+            }
         }
         "message_stop" => {
+            if let Some(truncated) = state.truncated_tool_use.take() {
+                return Err(truncated.parse_error);
+            }
             if state.message_id.is_none()
                 || !state.pending_blocks.is_empty()
                 || !state.completed_blocks.is_empty()
@@ -503,6 +548,47 @@ async fn flush_completed_blocks(
         }
     }
     Ok(false)
+}
+
+/// The provider stopped at the request's output token limit. Surface it like a
+/// Responses `response.incomplete` with reason `max_output_tokens`: a terminal
+/// incomplete turn, never a normal completion and never a retried stream error.
+fn output_limit_reached(state: &mut AnthropicStreamState) -> ApiError {
+    let mut partial_output: Vec<Value> = state
+        .truncated_tool_use
+        .take()
+        .map(|truncated| truncated.partial_output)
+        .into_iter()
+        .collect();
+    partial_output.extend(
+        std::mem::take(&mut state.pending_blocks)
+            .into_values()
+            .map(|block| match block {
+                PendingBlock::Text { text } => {
+                    serde_json::json!({"type": "text", "status": "incomplete", "text": text})
+                }
+                PendingBlock::Thinking { text, .. } => {
+                    serde_json::json!({"type": "thinking", "status": "incomplete", "thinking": text})
+                }
+                PendingBlock::ToolUse {
+                    id,
+                    name,
+                    input_json,
+                } => serde_json::json!({
+                    "type": "tool_use",
+                    "status": "incomplete",
+                    "id": id,
+                    "name": name,
+                    "partial_input": input_json,
+                }),
+            }),
+    );
+    ApiError::ResponseIncomplete(Box::new(ResponseIncompleteError {
+        partial_output,
+        reason: "max_output_tokens".to_string(),
+        response_id: state.message_id.clone(),
+        token_usage: build_token_usage(state),
+    }))
 }
 
 fn is_anthropic_context_window_error(message: &str) -> bool {
@@ -838,6 +924,103 @@ mod tests {
         ])
         .await;
         assert!(matches!(events.last(), Some(Err(ApiError::Stream(_)))));
+    }
+
+    fn assert_output_limit_reached(
+        event: Option<&Result<ResponseEvent, ApiError>>,
+        response_id: &str,
+    ) -> Vec<Value> {
+        match event {
+            Some(Err(ApiError::ResponseIncomplete(incomplete))) => {
+                assert_eq!(incomplete.reason, "max_output_tokens");
+                assert_eq!(incomplete.response_id.as_deref(), Some(response_id));
+                assert_eq!(
+                    incomplete
+                        .token_usage
+                        .as_ref()
+                        .map(|usage| usage.output_tokens),
+                    Some(32_000)
+                );
+                incomplete.partial_output.clone()
+            }
+            other => panic!("expected an incomplete response, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn max_tokens_stop_after_text_is_an_incomplete_turn_not_completion() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_text\",\"usage\":{\"input_tokens\":10}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The answer is cut\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":32000}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(ResponseEvent::Completed { .. })))
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Ok(ResponseEvent::OutputItemDone(ResponseItem::Message { .. }))
+        )));
+        let partial = assert_output_limit_reached(events.last(), "msg_text");
+        assert!(partial.is_empty(), "{partial:?}");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_stop_inside_tool_use_is_incomplete_and_emits_no_call() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"usage\":{\"input_tokens\":10}}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_cut\",\"name\":\"apply_patch\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"input\\\":\\\"*** Begin Patch\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":32000}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            Ok(ResponseEvent::OutputItemDone(
+                ResponseItem::FunctionCall { .. }
+            ))
+        )));
+        let partial = assert_output_limit_reached(events.last(), "msg_tool");
+        assert_eq!(partial.len(), 1);
+        assert_eq!(partial[0]["id"], "toolu_cut");
+        assert_eq!(partial[0]["status"], "incomplete");
+        assert_eq!(partial[0]["partial_input"], "{\"input\":\"*** Begin Patch");
+    }
+
+    #[tokio::test]
+    async fn unparseable_tool_input_without_max_tokens_stays_a_stream_error() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bad\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_bad\",\"name\":\"Bash\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(matches!(events.last(), Some(Err(ApiError::Stream(_)))));
+    }
+
+    #[tokio::test]
+    async fn end_turn_stop_reason_completes_normally() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(matches!(
+            events.last(),
+            Some(Ok(ResponseEvent::Completed { response_id, .. })) if response_id == "msg_ok"
+        ));
     }
 
     #[tokio::test]

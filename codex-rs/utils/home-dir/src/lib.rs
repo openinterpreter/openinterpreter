@@ -1,11 +1,16 @@
+use codex_product_info::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use dirs::home_dir;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 
-/// Returns the path to the Codex configuration directory, which can be
-/// specified by a nonempty `INTERPRETER_HOME` or `CODEX_HOME`, in that order.
-/// Without either override, defaults to `~/.codex`.
+/// Returns the path to the configuration directory.
+///
+/// A nonempty `INTERPRETER_HOME` always wins. Open Interpreter (see
+/// [`Product::current`]) otherwise defaults to `~/.openinterpreter` and
+/// deliberately ignores `CODEX_HOME`, so the two products never share
+/// config, caches or credentials. Any other build honours a nonempty
+/// `CODEX_HOME` and defaults to `~/.codex`, as upstream does.
 ///
 /// - An explicit path must exist and be a directory. The
 ///   value will be canonicalized and this function will Err otherwise.
@@ -14,13 +19,22 @@ use std::path::PathBuf;
 pub fn find_codex_home() -> std::io::Result<AbsolutePathBuf> {
     let interpreter_home = std::env::var_os("INTERPRETER_HOME");
     let codex_home = std::env::var_os("CODEX_HOME");
-    find_codex_home_from_env(interpreter_home.as_deref(), codex_home.as_deref())
+    find_codex_home_from_env(
+        Product::current(),
+        interpreter_home.as_deref(),
+        codex_home.as_deref(),
+    )
 }
 
 fn find_codex_home_from_env(
+    product: Product,
     interpreter_home: Option<&OsStr>,
     codex_home: Option<&OsStr>,
 ) -> std::io::Result<AbsolutePathBuf> {
+    let open_interpreter = product == Product::OpenInterpreter;
+    // Open Interpreter never reads CODEX_HOME: sharing the Codex home would
+    // leak Codex config, update caches and credentials into this product.
+    let codex_home = if open_interpreter { None } else { codex_home };
     // A bad explicit override must fail closed, not select a different user's home.
     let override_path = [
         ("INTERPRETER_HOME", interpreter_home),
@@ -68,7 +82,11 @@ fn find_codex_home_from_env(
                     "Could not find home directory",
                 )
             })?;
-            p.push(".codex");
+            p.push(if open_interpreter {
+                ".openinterpreter"
+            } else {
+                ".codex"
+            });
             AbsolutePathBuf::from_absolute_path(p)
         }
     }
@@ -77,6 +95,7 @@ fn find_codex_home_from_env(
 #[cfg(test)]
 mod tests {
     use super::find_codex_home_from_env;
+    use codex_product_info::Product;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use dirs::home_dir;
     use pretty_assertions::assert_eq;
@@ -93,7 +112,7 @@ mod tests {
             .to_str()
             .expect("missing codex home path should be valid utf-8");
 
-        let err = find_codex_home_from_env(None, Some(OsStr::new(missing_str)))
+        let err = find_codex_home_from_env(Product::Codex, None, Some(OsStr::new(missing_str)))
             .expect_err("missing CODEX_HOME");
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(
@@ -111,7 +130,7 @@ mod tests {
             .to_str()
             .expect("file codex home path should be valid utf-8");
 
-        let err = find_codex_home_from_env(None, Some(OsStr::new(file_str)))
+        let err = find_codex_home_from_env(Product::Codex, None, Some(OsStr::new(file_str)))
             .expect_err("file CODEX_HOME");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(
@@ -128,8 +147,8 @@ mod tests {
             .to_str()
             .expect("temp codex home path should be valid utf-8");
 
-        let resolved =
-            find_codex_home_from_env(None, Some(OsStr::new(temp_str))).expect("valid CODEX_HOME");
+        let resolved = find_codex_home_from_env(Product::Codex, None, Some(OsStr::new(temp_str)))
+            .expect("valid CODEX_HOME");
         let expected = temp_home
             .path()
             .canonicalize()
@@ -140,7 +159,8 @@ mod tests {
 
     #[test]
     fn find_codex_home_without_env_uses_default_home_dir() {
-        let resolved = find_codex_home_from_env(None, None).expect("default CODEX_HOME");
+        let resolved =
+            find_codex_home_from_env(Product::Codex, None, None).expect("default CODEX_HOME");
         let mut expected = home_dir().expect("home dir");
         expected.push(".codex");
         let expected = AbsolutePathBuf::from_absolute_path(expected).expect("absolute home");
@@ -152,6 +172,55 @@ mod tests {
         let interpreter = TempDir::new().expect("interpreter home");
         let codex = TempDir::new().expect("codex home");
         let resolved = find_codex_home_from_env(
+            Product::Codex,
+            Some(interpreter.path().as_os_str()),
+            Some(codex.path().as_os_str()),
+        )
+        .expect("valid INTERPRETER_HOME");
+        assert_eq!(
+            resolved,
+            AbsolutePathBuf::from_absolute_path(interpreter.path().canonicalize().unwrap())
+                .unwrap()
+        );
+        let missing = interpreter.path().join("missing");
+        let error = find_codex_home_from_env(
+            Product::Codex,
+            Some(missing.as_os_str()),
+            Some(codex.path().as_os_str()),
+        )
+        .expect_err("bad INTERPRETER_HOME must not fall back");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains("INTERPRETER_HOME"));
+    }
+
+    #[test]
+    fn open_interpreter_defaults_to_openinterpreter_and_ignores_codex_home() {
+        let codex = TempDir::new().expect("codex home");
+        let resolved = find_codex_home_from_env(
+            Product::OpenInterpreter,
+            None,
+            Some(codex.path().as_os_str()),
+        )
+        .expect("default home");
+        let mut expected = home_dir().expect("home dir");
+        expected.push(".openinterpreter");
+        assert_eq!(
+            resolved,
+            AbsolutePathBuf::from_absolute_path(expected).expect("absolute home")
+        );
+
+        // A broken CODEX_HOME is not even inspected.
+        let missing = codex.path().join("missing");
+        find_codex_home_from_env(Product::OpenInterpreter, None, Some(missing.as_os_str()))
+            .expect("CODEX_HOME is ignored");
+    }
+
+    #[test]
+    fn open_interpreter_honours_interpreter_home() {
+        let interpreter = TempDir::new().expect("interpreter home");
+        let codex = TempDir::new().expect("codex home");
+        let resolved = find_codex_home_from_env(
+            Product::OpenInterpreter,
             Some(interpreter.path().as_os_str()),
             Some(codex.path().as_os_str()),
         )
@@ -163,9 +232,8 @@ mod tests {
         );
         let missing = interpreter.path().join("missing");
         let error =
-            find_codex_home_from_env(Some(missing.as_os_str()), Some(codex.path().as_os_str()))
-                .expect_err("bad INTERPRETER_HOME must not fall back");
+            find_codex_home_from_env(Product::OpenInterpreter, Some(missing.as_os_str()), None)
+                .expect_err("bad INTERPRETER_HOME must fail closed");
         assert_eq!(error.kind(), ErrorKind::NotFound);
-        assert!(error.to_string().contains("INTERPRETER_HOME"));
     }
 }

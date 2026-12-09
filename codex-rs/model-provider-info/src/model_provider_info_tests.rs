@@ -232,6 +232,8 @@ fn bundled_chat_entries_do_not_replace_openai_or_responses_defaults() {
     assert_eq!(deepseek.env_key.as_deref(), Some("DEEPSEEK_API_KEY"));
     assert!(!deepseek.requires_openai_auth);
     assert!(deepseek.validate().is_ok());
+    // No bundled entry without a runtime behind it.
+    assert!(!providers.contains_key("local"));
 }
 
 #[test]
@@ -284,19 +286,76 @@ fn explicitly_configured_chat_endpoint_takes_precedence_over_bundled_default() {
     )
     .expect("explicit provider override");
     assert_eq!(merged["deepseek"], override_info);
-    assert!(
-        merge_configured_model_providers(
-            providers,
-            HashMap::from([(
-                "deepseek".to_string(),
-                ModelProviderInfo {
-                    requires_openai_auth: true,
-                    ..override_info
-                },
-            )]),
-        )
-        .is_err()
-    );
+}
+
+#[test]
+fn compat_wires_accept_lan_http_while_responses_keeps_upstream_rules() {
+    for wire_api in ["chat", "messages"] {
+        let provider_toml = format!(
+            r#"
+name = "LAN server"
+base_url = "http://192.168.1.20:8000/v1"
+wire_api = "{wire_api}"
+"#
+        );
+        let provider = toml::from_str::<ModelProviderInfo>(&provider_toml).unwrap();
+        provider
+            .validate()
+            .unwrap_or_else(|err| panic!("{wire_api}: {err}"));
+        let mut service_name = provider.clone();
+        service_name.base_url = Some("http://vllm:8000/v1".to_string());
+        assert!(service_name.validate().is_ok(), "{wire_api}");
+        let mut with_userinfo = provider.clone();
+        with_userinfo.base_url = Some("http://user:secret@vllm:8000/v1".to_string());
+        assert!(with_userinfo.validate().is_err(), "{wire_api}");
+        let mut with_query = provider;
+        with_query.base_url = Some("http://vllm:8000/v1?key=1".to_string());
+        assert!(with_query.validate().is_err(), "{wire_api}");
+    }
+    // Responses providers are not routed through the compatibility rule.
+    let responses = ModelProviderInfo {
+        name: "LAN Responses".to_string(),
+        base_url: Some("http://192.168.1.20:8000/v1".to_string()),
+        ..ModelProviderInfo::default()
+    };
+    assert_eq!(responses.wire_api, WireApi::Responses);
+    assert_eq!(responses.validate(), Ok(()));
+}
+
+#[test]
+fn configured_provider_with_a_bundled_id_loads_and_replaces_the_bundled_entry() {
+    // Host-shaped config: providers that reuse bundled catalogue IDs, one on a
+    // LAN endpoint, one on Responses with first-party auth.
+    let config_toml = r#"
+[deepseek]
+name = "DeepSeek via LAN proxy"
+base_url = "http://10.0.0.5:4000/v1"
+env_key = "DEEPSEEK_API_KEY"
+wire_api = "chat"
+
+[anthropic]
+name = "Anthropic gateway"
+base_url = "http://claude-gateway:8080/v1"
+wire_api = "messages"
+
+[openrouter]
+name = "OpenRouter through a Responses gateway"
+base_url = "https://gateway.example.test/v1"
+requires_openai_auth = true
+"#;
+    let configured: HashMap<String, ModelProviderInfo> = toml::from_str(config_toml).unwrap();
+    for (id, provider) in &configured {
+        provider
+            .validate()
+            .unwrap_or_else(|err| panic!("{id}: {err}"));
+    }
+    let merged =
+        merge_configured_model_providers(built_in_model_providers(None), configured.clone())
+            .expect("configured providers with bundled IDs must load");
+    for (id, provider) in configured {
+        assert_eq!(merged[&id], provider, "{id}");
+    }
+    assert_eq!(merged["openrouter"].wire_api, WireApi::Responses);
 }
 
 #[test]
