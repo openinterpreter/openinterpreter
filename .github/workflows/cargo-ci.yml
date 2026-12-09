@@ -75,6 +75,8 @@ jobs:
           find "${CARGO_TARGET_DIR:?}" -type d \( -path '*/build/v8-*' -o -path '*/.fingerprint/v8-*' \) -prune -exec rm -rf {} +
       - name: Check Rust formatting
         run: cargo fmt -- --config imports_granularity=Item --check
+      - name: Test branding under a forced Cargo configuration override
+        run: python3 brand/test_candidate_inputs.py
       - name: Build workspace, Linux helper, and all test targets
         run: cargo build --workspace --all-targets --target "$CODEX_CI_TARGET" --profile ci-test --locked
       - name: Check the generated config schema

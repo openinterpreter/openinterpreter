@@ -21,7 +21,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | Upstream path | Reason |
 | --- | --- |
 | `.gitattributes` | Preserve exact checked-in branding input bytes on all candidate build hosts. |
-| `.github/actions/build-cargo-package-binaries/action.yml` | Allow the Open Interpreter candidate build to require the checked-in dependency lock. |
+| `.github/actions/build-cargo-package-binaries/action.yml` | Allow the Open Interpreter candidate build to require the checked-in dependency lock and branding inputs. |
 | `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
 | `.github/workflows/bazel.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/blocking-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |

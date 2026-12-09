@@ -70,6 +70,7 @@ jobs:
           target: ${{ matrix.target }}
           binaries: codex codex-code-mode-host codex-exec-server ${{ runner.os == 'Windows' && 'codex-command-runner codex-windows-sandbox-setup' || '' }}
           locked: "true"
+          candidate-brand: "true"
       - name: Assemble and smoke-test the native package
         shell: bash
         run: |

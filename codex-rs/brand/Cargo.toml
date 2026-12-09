@@ -13,6 +13,9 @@ doctest = false
 [lints]
 workspace = true
 
+[features]
+candidate = []
+
 [build-dependencies]
 toml = { workspace = true }
 
