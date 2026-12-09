@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -61,6 +62,35 @@ class OixCandidateTest(unittest.TestCase):
         manifest.write_text('[package]\nversion = "1.2.4"\n', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "must inherit"):
             candidate.validate_source_version(self.root, "1.2.3")
+
+    def test_source_brand_rejects_overrides_and_changed_tracked_inputs(self):
+        root = self.root.resolve()
+        primary = root / candidate.BRAND_INPUT
+        example = root / candidate.BRAND_EXAMPLE
+        example.parent.mkdir(parents=True)
+        brand = (b'[product]\ncommand = "interpreter"\nversion_name = "interpreter"\n'
+                 b'home_dir_name = ".openinterpreter"\n')
+        primary.write_bytes(brand)
+        example.write_bytes(b"# example fixture\n")
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+        git("init", "-q")
+        git("add", "--", candidate.BRAND_INPUT, candidate.BRAND_EXAMPLE)
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture")
+        candidate.validate_source_brand(root, candidate.BRAND_INPUT)
+        for selected in (None, "brand/examples/example-fork.toml", str(primary)):
+            with self.subTest(selected=selected), self.assertRaisesRegex(ValueError, "BRAND_FILE"):
+                candidate.validate_source_brand(root, selected)
+        primary.write_bytes(brand + b"# change even with identical product keys\n")
+        with self.assertRaisesRegex(ValueError, "differs from HEAD: brand/brand.toml"):
+            candidate.validate_source_brand(root, candidate.BRAND_INPUT)
+        primary.write_bytes(brand)
+        example.write_bytes(b"# modified example\n")
+        with self.assertRaisesRegex(ValueError, "differs from HEAD: brand/examples/"):
+            candidate.validate_source_brand(root, candidate.BRAND_INPUT)
 
     def test_smoke_requires_exact_packaged_name_and_version(self):
         with patch.object(candidate.subprocess, "run") as run:
