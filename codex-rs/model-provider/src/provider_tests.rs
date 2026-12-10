@@ -738,6 +738,38 @@ fn amazon_bedrock_provider_returns_bedrock_account_state() {
 }
 
 #[tokio::test]
+async fn each_minimax_preset_lists_m4_once_with_its_input_modalities() {
+    let mut providers = codex_model_provider_info::built_in_model_providers(None);
+    let client = HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault);
+    for id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        let provider = providers.remove(id).expect("bundled MiniMax provider");
+        let catalog = create_model_provider(provider, None)
+            .models_manager_without_cache(None)
+            .raw_model_catalog(RefreshStrategy::Online, client.clone())
+            .await;
+        let mut matches = catalog
+            .models
+            .iter()
+            .filter(|model| model.slug == "MiniMax-M4");
+        let m4 = matches
+            .next()
+            .unwrap_or_else(|| panic!("{id} is missing M4"));
+        assert!(matches.next().is_none(), "{id} lists M4 twice");
+        assert_eq!(m4.visibility, ModelVisibility::List);
+        assert_eq!(m4.context_window, Some(1_000_000));
+        assert_eq!(
+            m4.input_modalities,
+            [InputModality::Text, InputModality::Image]
+        );
+    }
+}
+
+#[tokio::test]
 async fn chat_catalog_is_scoped_to_the_bundled_endpoint_and_explicit_catalog_wins() {
     let info = codex_model_provider_info::built_in_model_providers(/*openai_base_url*/ None)
         .remove("deepseek")

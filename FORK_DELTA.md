@@ -67,7 +67,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/model-provider/src/auth.rs` | Send explicit API keys to the direct Messages API as a sensitive x-api-key header. |
 | `codex-rs/model-provider/src/auth_tests.rs` | Test direct Messages key header precedence and sensitivity. |
 | `codex-rs/model-provider/src/provider.rs` | Use provider-scoped bundled models for compatibility transports without first-party discovery or runtime auth. |
-| `codex-rs/model-provider/src/provider_tests.rs` | Cover Chat catalog scoping and explicit model-catalog precedence. |
+| `codex-rs/model-provider/src/provider_tests.rs` | Cover Chat catalog scoping, explicit model-catalog precedence, and the bundled MiniMax picker entries. |
 | `codex-rs/model-provider/src/request_setup.rs` | Select the direct Messages API-key scheme without changing bearer or OAuth paths. |
 | `codex-rs/models-manager/Cargo.toml` | Link the additive product compatibility profile. |
 | `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |

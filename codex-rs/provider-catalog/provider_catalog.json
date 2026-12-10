@@ -29145,6 +29145,18 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "minimax \u2022 Reasoning \u2022 Tool calling \u2022 Image input",
+          "reasoning": true,
+          "input_modalities": [
+            "text",
+            "image"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
@@ -29245,6 +29257,18 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "minimax \u2022 Reasoning \u2022 Tool calling \u2022 Image input",
+          "reasoning": true,
+          "input_modalities": [
+            "text",
+            "image"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
@@ -29345,6 +29369,18 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "minimax \u2022 Reasoning \u2022 Tool calling \u2022 Image input",
+          "reasoning": true,
+          "input_modalities": [
+            "text",
+            "image"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
@@ -29445,6 +29481,18 @@
           ],
           "context_window": 1000000,
           "priority": 7
+        },
+        {
+          "id": "MiniMax-M4",
+          "display_name": "MiniMax-M4",
+          "description": "minimax \u2022 Reasoning \u2022 Tool calling \u2022 Image input",
+          "reasoning": true,
+          "input_modalities": [
+            "text",
+            "image"
+          ],
+          "context_window": 1000000,
+          "priority": 8
         }
       ]
     },
