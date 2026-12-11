@@ -11,6 +11,7 @@ use crate::backend_id::BackendId;
 use codex_app_server_client::CloudRecoveryRelease;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ThreadItem;
+use codex_config::config_toml::is_reserved_model_provider_id;
 use std::io;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -34,9 +35,7 @@ pub(super) struct RuntimeOverrides {
 }
 
 pub(super) fn needs_remote_provider_config(mode: crate::ThreadParamsMode, provider: &str) -> bool {
-    mode == crate::ThreadParamsMode::Remote
-        && !codex_model_provider_info::built_in_model_providers(/*openai_base_url*/ None)
-            .contains_key(provider)
+    mode == crate::ThreadParamsMode::Remote && !is_reserved_model_provider_id(provider)
 }
 
 /// The settings source for a resume attempt.
@@ -1050,14 +1049,28 @@ impl App {
             .parked_stores
             .contains_key(&key)
             .then(|| app_server.history_pagination(thread_id));
-        let resume = crate::boxed_future!(app_server.resume_thread_for_navigation(
+        let resume = crate::boxed_future!(app_server.prepare_thread_for_navigation(
             local_settings,
             config.clone(),
             thread_id,
             model,
             permissions,
         ));
-        let resumed = match self.wait_for_opening_task(tui, resume).await {
+        let prepared = self.wait_for_opening_task(tui, resume).await;
+        let resumed = match prepared {
+            Ok(crate::app_server_session::PreparedNavigation::Attached(resumed)) => Ok(*resumed),
+            Ok(crate::app_server_session::PreparedNavigation::Cloud(candidate)) => {
+                // After posting the commit we must finish adopting its stream, even on Back.
+                if let Some(opening) = &mut self.agents_overview.cloud_open {
+                    opening.set_phase(super::cloud_open::Phase::Committing);
+                    tui.frame_requester().schedule_frame();
+                }
+                self.wait_for_opening_task(tui, app_server.commit_cloud_navigation(*candidate))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let resumed = match resumed {
             Ok(resumed) => resumed,
             Err(error) => {
                 let Some(mut view) = ThreadOpenState::from_error(&error, thread_id) else {
@@ -1108,9 +1121,8 @@ impl App {
             self.add_session_picker_error("This task is still being archived.".into());
             return Err(AppRunControl::Continue);
         }
-        if let Some(owner) = self.backend_registry.owner(target_session.thread_id)
-            && let Err(error) = target_session.ensure_backend(owner)
-        {
+        let key = target_session.backend_id.thread(target_session.thread_id);
+        if let Err(error) = self.check_thread_owner(key) {
             self.add_session_picker_error(error.to_string());
             return Err(AppRunControl::Continue);
         }
@@ -1175,6 +1187,9 @@ impl App {
         };
         let (resumed, view) = match resumed {
             Ok(opened) => opened,
+            Err(err) if err.is::<super::cloud_open::Canceled>() => {
+                return Err(AppRunControl::Continue);
+            }
             Err(err) if err.is::<thread_open::HistoryReadError>() => {
                 self.add_session_picker_error(err.to_string());
                 return Err(AppRunControl::Continue);
@@ -1192,7 +1207,7 @@ impl App {
             && needs_remote_provider_config(app_server.thread_params_mode(), provider)
         {
             // The server may have changed credentials under the same ID since the last chat.
-            // Without a current definition, this chat can only use turn-derived quota.
+            // A live thread can still override the provider returned by config/read.
             resume_config.model_providers.remove(provider);
             if let Ok(defaults) = crate::config_update::read_effective_config_with_optional_layers(
                 &app_server.request_handle(),

@@ -136,7 +136,7 @@ pub enum Feature {
     TuiMultiBackend,
     /// Enable workspace behavior for side conversations in the owned TUI.
     TuiWorkspace,
-    /// Enable experimental MCP status line providers.
+    /// Enable custom MCP status line providers.
     TuiExtensionsStatusLine,
     /// Enable negotiated zstd compression for app-server WebSocket and UDS connections.
     AppServerWebSocketCompression,
@@ -171,7 +171,7 @@ pub enum Feature {
     CodeModeHostOutputTruncation,
     /// Establish the code-mode host connection during session startup.
     CodeModePrewarm,
-    /// Warm persisted thread history before the first generation on cold resume.
+    /// Use a base warm-up on cold resume after history restoration.
     RestoredHistoryPrewarm,
     /// Terminate active code mode cells when their turn is interrupted.
     CodeModeInterrupt,
@@ -219,6 +219,8 @@ pub enum Feature {
     WebSearchIndexedDefault,
     /// Expose the extension-backed standalone web search tool.
     StandaloneWebSearch,
+    /// Prefer Search MCP for eligible local CLI thread launches.
+    PreferSearchMcp,
     /// Request the legacy Landlock mode of the Linux sandbox.
     UseLegacyLandlock,
     /// Experimental shell snapshotting.
@@ -241,6 +243,8 @@ pub enum Feature {
     CwdRelativeTurnDiffs,
     /// Enable runtime metrics snapshots via a manual reader.
     RuntimeMetrics,
+    /// Reuse completed executor config reads during MCP discovery.
+    ReuseExecutorConfigForMcp,
     /// Record the causes consumed by successful MCP runtime refreshes.
     McpRefreshReasonTelemetry,
     /// Capture internal direct-tool dependency paths for turn attribution.
@@ -469,6 +473,10 @@ pub enum Feature {
     OmitSkillDescriptions,
     /// Show only the root alias for host skills with a predictable relative path.
     CompressSkillPaths,
+    /// Resolve skill names and bundled resources across host, Cloud, and executor.
+    HostSkillsRead,
+    /// Advertise host skill names without filesystem paths in the model prompt.
+    PathlessHostSkills,
     /// Removed compatibility flag for shadow skill ranking.
     SkillSearch,
     /// Append skill additions and edits within a cumulative context budget.
@@ -1280,7 +1288,7 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "tui_multi_backend",
         stage: Stage::Experimental {
             name: "Local and Cloud tasks",
-            menu_description: "Restart a local macOS or Linux TUI for /agents.",
+            menu_description: "Restart locally. /agents shows Cloud if available.",
             announcement: "",
         },
         default_enabled: false,
@@ -1288,12 +1296,8 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::TuiExtensionsStatusLine,
         key: "tui_extensions_statusline",
-        stage: Stage::Experimental {
-            name: "Custom status line",
-            menu_description: "Restart the TUI, then use /statusline.",
-            announcement: "",
-        },
-        default_enabled: false,
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::AppServerWebSocketCompression,
@@ -1595,6 +1599,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        id: Feature::PreferSearchMcp,
+        key: "prefer_search_mcp",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
         id: Feature::StandaloneWebSearch,
         key: "standalone_web_search",
         stage: Stage::UnderDevelopment,
@@ -1615,6 +1625,12 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::RuntimeMetrics,
         key: "runtime_metrics",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::ReuseExecutorConfigForMcp,
+        key: "reuse_executor_config_for_mcp",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
@@ -2343,6 +2359,18 @@ pub const FEATURES: &[FeatureSpec] = &[
     FeatureSpec {
         id: Feature::CompressSkillPaths,
         key: "compress_skill_paths",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::HostSkillsRead,
+        key: "host_skills_read",
+        stage: Stage::UnderDevelopment,
+        default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::PathlessHostSkills,
+        key: "pathless_host_skills",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
     },

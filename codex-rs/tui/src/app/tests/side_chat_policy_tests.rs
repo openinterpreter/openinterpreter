@@ -309,6 +309,7 @@ async fn saved_chat_parent(
         .await?;
     app.local_settings = app.local_settings.clone().for_tui(tui);
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.bind_test_backend(server.backend_id());
     let parent = server.start_thread(&app.config).await?.session.thread_id;
     ask(&mut server, &model, parent, "Main-only prompt").await?;
     server.thread_set_name(parent, "Main plan".into()).await?;
@@ -349,8 +350,14 @@ async fn a_side_history_page_survives_another_backends_reconnect() -> Result<()>
     check_background_side_chat(SideDeparture::Reconnected).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_a_selected_side_for_another_root_preserves_its_editor() -> Result<()> {
+    check_background_side_chat(SideDeparture::Child).await
+}
+
 enum SideDeparture {
     Parent,
+    Child,
     Lagged,
     Reconnected,
 }
@@ -367,13 +374,13 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
     let mut source = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let owner = source.backend_id();
     let other_owner = other.backend_id();
-    app.app_server_backend_id = Some(owner);
+    app.bind_test_backend(owner);
     app.backend_registry.connect(&source);
     app.backend_registry.connect(&other);
     let started = source.start_thread(&app.config).await?;
     let parent = started.session.thread_id;
     ask(&mut source, &model, parent, "Parent").await?;
-    app.backend_registry.register_started(owner, &started)?;
+    app.claim_thread_owner(owner.thread(parent))?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     enable_side_retention(&mut app)?;
@@ -434,11 +441,14 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
             backwards_cursor: None,
         }),
     };
-    app.select_agent_thread(&mut tui, &mut source, parent)
-        .await?;
-    drain_app_events(&mut app, &mut tui, &mut source, &mut events).await?;
+    if !matches!(departure, SideDeparture::Child) {
+        app.select_agent_thread(&mut tui, &mut source, parent)
+            .await?;
+        drain_app_events(&mut app, &mut tui, &mut source, &mut events).await?;
+    }
     app.enqueue_thread_notification(child, turn_started_notification(child, "side-turn"))
         .await?;
+    app.drain_active_thread_events(&mut tui).await?;
 
     let target = |backend_id, thread_id| crate::resume_picker::SessionTarget {
         backend_id,
@@ -472,7 +482,7 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
         callback("Late side callback");
     }
     let slot = backends.slot(owner).unwrap();
-    let (source, inputs) = backends.session_and_parked_inputs(slot);
+    let source = backends.session_at(slot);
     let gap = lagged.then_some(AppServerEvent::Lagged { skipped: 1 });
     let apps = matches!(departure, SideDeparture::Parent).then(|| {
         AppServerEvent::ServerNotification(Box::new(ServerNotification::AppListUpdated(
@@ -487,8 +497,6 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
     for event in gap.into_iter().chain(apps).chain(notifications) {
         app.handle_polled_backend_event(
             source,
-            other_owner,
-            inputs,
             AppServerSessionEvent {
                 backend_id: owner,
                 event,
@@ -504,7 +512,7 @@ async fn check_background_side_chat(departure: SideDeparture) -> Result<()> {
     if lagged {
         assert!(source.take_deferred_history_page(child).is_none());
     }
-    let other = backends.session_at_mut(backends.displayed);
+    let other = backends.session_at_mut(backends.registered_slot(app.selected_backend_id()));
     drain_app_events(&mut app, &mut tui, other, &mut events).await?;
     let answers = |view: &ThreadView, text: &str| {
         view.transcript_cells
@@ -713,6 +721,7 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
 
     let cycle = TuiEvent::Key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.bind_test_backend(server.backend_id());
     let resumed = server
         .resume_thread(
             &app.local_settings,
@@ -742,10 +751,9 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
     assert!(app.chat_widget.opening_dot.is_none());
     assert_eq!(app.sidebar().unwrap().discovery.request(), Some(stale));
     assert_eq!(app.current_displayed_thread_id(), Some(parent));
+    app.bind_test_backend(crate::backend_id::BackendId::new());
     app.handle_polled_backend_event(
         &server,
-        crate::backend_id::BackendId::new(),
-        &mut Default::default(),
         AppServerSessionEvent {
             backend_id: server.backend_id(),
             event: unarchive(),
@@ -755,6 +763,7 @@ async fn scrollback_cycles_saved_side_chats_after_resume() -> Result<()> {
     assert_eq!(app.sidebar().unwrap().discovery.request(), None);
 
     // On the displayed backend the same change retries the cycle. Esc cancels it.
+    app.bind_test_backend(server.backend_id());
     boxed_future!(app.handle_tui_event(&mut tui, &mut server, cycle.clone())).await?;
     let stale = app.sidebar().unwrap().discovery.request().unwrap();
     app.handle_app_server_event(&server, unarchive()).await;
@@ -912,7 +921,7 @@ async fn reselecting_a_rebound_side_chat_restores_evicted_history() -> Result<()
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let (mut server, model, parent) = Box::pin(saved_chat_parent(&mut app, &tui)).await?;
-    app.app_server_backend_id = Some(server.backend_id());
+    app.bind_test_backend(server.backend_id());
     let started = server
         .resume_thread(
             &app.local_settings,

@@ -85,6 +85,11 @@ Each entry contains `turnId`, a nullable `sourceItemId`, `firstSeenOrdinal`
 and a typed `record`. One item can produce several entries across pages.
 Use `thread/items/read` with the source item ID for details.
 
+A `fileEdits` record carries one patch's ordered paths and preceding command
+working directory. Only a file's last occurrence carries its net added and
+removed lines. Both counts are null for a full revert. Missing or ambiguous
+counts and records larger than their source require the original turn items.
+
 ## Listing records and continuing a summary
 
 Call `thread/metadata/list` with `threadId` to page through turns from newest
@@ -210,6 +215,40 @@ ignore irrelevant thread IDs or suppress the method with `optOutNotificationMeth
 Revisions are equality tokens, not clocks: never compare or merge them across
 threads or hosts. When concurrent responses disagree, refresh with `thread/read`.
 Refresh the list after reconnecting to recover changes missed while disconnected.
+
+# Deferred images (experimental)
+
+Clients with `experimentalApi` can set `deferImages: true` on
+`thread/items/list` or paginated `thread/turns/list` summaries. An `imageRef` can
+replace an inline `url` or `result`. Images stay inline on NFS.
+Omitting the flag or sending `false` keeps the usual inline response.
+File IDs, remote URLs and local paths stay unchanged.
+
+For example, a user image at content index 1 can appear as
+
+```json
+{
+  "type": "image",
+  "imageRef": {
+    "turnId": "T1",
+    "itemId": "I1",
+    "index": 1,
+    "width": 384,
+    "height": 256,
+    "sourceKey": "M1:0"
+  }
+}
+```
+
+Use `width` and `height`, when present, to reserve space for the image.
+The read `index` counts all content entries. For uploads, `sourceKey` combines
+`clientUserMessageId` and the zero-based image position, including file IDs,
+remote URLs and local images. Here `M1:0` identifies the first image in message
+`M1`. Generated images and messages without a client ID have a null key.
+
+On a cache miss, call `thread/images/read` with the thread ID, `turnId`, `itemId`,
+`index` and, when present, `sourceKey`. It returns the original `url` for an
+upload or `result` for a generated image (index 0).
 
 # Guardian circuit-breaker errors
 
@@ -767,6 +806,9 @@ server's startup attempt, even when notifications arrive together. It is null
 when there is no new measurement, including for reused connections, `starting`
 and `cancelled`. Older servers omit the field.
 
+Remote control skips these notifications for the ChatGPT iOS and Android
+clients. They can still request `mcpServerStatus/list`.
+
 # MCP server status
 
 For HTTP servers, `mcpServerStatus/list` returns the full configured endpoint in
@@ -1039,15 +1081,23 @@ current non-project configuration. Pass `threadId` to select a loaded thread's
 provider, including any thread-specific provider definition. The returned
 limits are shared by the provider account across threads.
 
-A provider with `usage_url` uses its own credentials and skips ChatGPT usage
-and reset credits. Provider errors never fall back to a different account.
-A first-party thread reads ChatGPT account limits.
+For managed `[gateway]` configurations, Codex derives `<base_url>/v1/usage/me`.
+Custom providers with `requires_openai_auth = true` use the OpenAI API key
+or ChatGPT login for usage, alongside any configured gateway OAuth credentials.
+Only configure a trusted `usage_url` because it receives those credentials.
+Built-in OpenAI, GCP, and Bedrock providers do not support `usage_url`.
 
-If the thread's provider has neither `usage_url` nor first-party authentication, the
-request fails with code `-32600` and `error.data.reason` set to
-`"usageUnavailable"`. Clients can hide usage for that thread and should not
-retry without `threadId`, which could return a different account's limits.
-Unknown threads and gateway request failures do not carry this reason. Omitting
+A provider with `usage_url` skips ChatGPT usage and reset credits. Provider
+errors never fall back to a different account. A first-party thread reads
+ChatGPT account limits.
+
+The request fails with code `-32600` and `error.data.reason` set to
+`"usageUnavailable"` if the managed gateway's derived usage endpoint returns
+HTTP 404 or if the thread's provider has neither `usage_url` nor first-party
+authentication. Clients can hide usage and should not retry a thread request
+without `threadId`, which could return a different account's limits.
+Unknown threads, explicitly configured usage URLs returning HTTP 404, and
+other gateway failures do not carry this reason. Omitting
 `threadId` or passing `null` preserves the existing account backend behavior
 when the default provider has no `usage_url`.
 
@@ -1063,6 +1113,15 @@ whether the cap has been reached. Both rolling windows stay null.
 
 ChatGPT spend controls also carry `unit` (`"credit"` or `"usd"`). When an
 older server omits it, clients should assume `"credit"`.
+
+# Gateway spend-limit errors
+
+When a gateway rejects inference with HTTP 429, `error.type: "usage_limit_reached"`
+and `error.code: "spend_limit_reached"`, the turn fails without retrying.
+The `error` notification and the failed turn both carry
+`codexErrorInfo: "gatewaySpendLimitExceeded"`. Display the supplied `TurnError.message`
+as plain text so users see the gateway's instructions. Codex supplies a default
+message when the gateway omits its message or sends only whitespace.
 
 # Item history anchors
 

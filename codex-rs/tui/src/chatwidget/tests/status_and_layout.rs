@@ -886,20 +886,52 @@ async fn configured_pet_load_is_deferred_until_after_construction() {
 }
 
 #[tokio::test]
-async fn prefetch_rate_limits_is_gated_on_chatgpt_auth_provider() {
+async fn rate_limit_source_requires_account_auth_or_an_attached_gateway() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    assert!(!chat.should_prefetch_rate_limits());
+    assert_eq!(chat.rate_limit_source(), None);
 
     // The server requires auth even if the local provider does not.
     chat.config.model_provider.requires_openai_auth = false;
     set_chatgpt_auth(&mut chat);
-    assert!(chat.should_prefetch_rate_limits());
+    assert_eq!(chat.rate_limit_source(), Some(RateLimitSource::Account));
 
     // Conversely, a local OpenAI provider cannot enable usage for a different server.
     chat.config.model_provider.requires_openai_auth = true;
     chat.requires_openai_auth = false;
-    assert!(!chat.should_prefetch_rate_limits());
+    assert_eq!(chat.rate_limit_source(), None);
+
+    chat.has_chatgpt_account = false;
+    chat.config.model_provider_id = "gateway".to_owned();
+    let mut provider = codex_model_provider_info::ModelProviderInfo {
+        name: "Gateway".to_owned(),
+        ..Default::default()
+    };
+    chat.config
+        .model_providers
+        .insert("gateway".to_owned(), provider.clone());
+    assert_eq!(chat.rate_limit_source(), None);
+    provider.usage_url = Some("https://gateway.example.com/v1/usage/me".into());
+    chat.config
+        .model_providers
+        .insert("gateway".to_owned(), provider);
+    assert_eq!(chat.rate_limit_source(), None);
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    let source = chat.rate_limit_source().expect("attached gateway");
+    assert_eq!(
+        source,
+        RateLimitSource::Provider {
+            thread_id,
+            provider_id: "gateway".into()
+        }
+    );
+    assert_eq!(
+        chat.rate_limit_refresh_interval(&source),
+        std::time::Duration::from_secs(/*secs*/ 60)
+    );
+    chat.read_only_history = true;
+    assert_eq!(chat.rate_limit_source(), None);
 }
 
 #[tokio::test]
@@ -1319,9 +1351,8 @@ async fn rolling_rate_limit_snapshot_preserves_prior_individual_limit() {
         .individual_limit
         .as_ref()
         .expect("rolling updates should preserve monthly limits");
-    assert_eq!(individual_limit.used, "8,000");
-    assert_eq!(individual_limit.limit, "25,000");
-    assert_eq!(individual_limit.percent_remaining, 68.0);
+    assert_eq!(individual_limit.details, "8,000 of 25,000 credits used");
+    assert_eq!(individual_limit.percent_remaining, Some(68.0));
 
     chat.on_rate_limit_snapshot(Some(snapshot(/*percent*/ 30.0)));
     let display = chat
@@ -1495,6 +1526,115 @@ async fn rate_limit_switch_prompt_skips_when_on_lower_cost_model() {
         chat.rate_limit_switch_prompt,
         RateLimitSwitchPromptState::Idle
     ));
+}
+
+#[tokio::test]
+async fn provider_monthly_spend_warns_once_per_threshold_and_refreshes_the_notice() {
+    let (mut chat, mut events, _) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.config.model_provider_id = "gateway".into();
+    let resets_at = (chrono::Local::now() + chrono::Duration::days(/*days*/ 10)).timestamp();
+    let mut usage = RateLimitSnapshot {
+        limit_id: Some("gateway".into()),
+        limit_name: Some("Gateway".into()),
+        normal_model_slug: None,
+        primary: None,
+        secondary: None,
+        credits: None,
+        individual_limit: Some(SpendControlLimitSnapshot {
+            unit: SpendControlUnit::Usd,
+            used: "0.00".into(),
+            limit: "100.00".into(),
+            remaining_percent: 100,
+            resets_at,
+        }),
+        spend_control_reached: Some(false),
+        plan_type: None,
+        rate_limit_reached_type: None,
+    };
+    let mut transcript = Vec::new();
+    for (used, should_warn) in [
+        (69, false),
+        (70, true),
+        (80, false),
+        (85, true),
+        (85, false),
+        (90, false),
+        // The notice can disappear and return without repeating a warning for this period.
+        (69, false),
+        (90, false),
+    ] {
+        let limit = usage.individual_limit.as_mut().unwrap();
+        limit.used = format!("{used}.00");
+        limit.remaining_percent = 100 - used;
+        chat.on_provider_usage_read(&usage);
+        let warnings = drain_insert_history_transcript(&mut events);
+        assert_eq!(warnings.len(), usize::from(should_warn));
+        transcript.extend(warnings.concat());
+        let notice = chat.usage_notice(/*width*/ 88).map(|line| line.to_string());
+        if used < 70 {
+            assert_eq!(notice, None);
+        } else {
+            assert!(notice.unwrap().contains(&format!("{}% left", 100 - used)));
+        }
+    }
+    insta::assert_snapshot!(lines_to_single_string(&transcript), @"
+    ⚠ Monthly spend is at 70% ($70.00 of $100.00 used). Run /status for details.
+    ⚠ Monthly spend is at 85% ($85.00 of $100.00 used). Run /status for details.
+    ");
+    let notice = chat.usage_notice(/*width*/ 88).unwrap().to_string();
+    insta::assert_snapshot!(notice, @"⚠ monthly spend limit: 10% left · /status");
+
+    // When a more urgent rolling warning clears, the monthly notice becomes visible again.
+    let mut rolling = snapshot(/*percent*/ 96.0);
+    rolling.primary.as_mut().unwrap().window_duration_mins = Some(300);
+    chat.on_rolling_rate_limit_snapshot(rolling.clone());
+    assert!(
+        chat.usage_notice(/*width*/ 88)
+            .unwrap()
+            .to_string()
+            .contains("5h limit")
+    );
+    rolling.primary.as_mut().unwrap().used_percent = 10;
+    chat.on_rolling_rate_limit_snapshot(rolling);
+    assert_eq!(chat.usage_notice(/*width*/ 88).unwrap().to_string(), notice);
+    let _ = drain_insert_history_transcript(&mut events);
+
+    // A new period can jump across both thresholds on the first poll.
+    let limit = usage.individual_limit.as_mut().unwrap();
+    limit.resets_at += 2_592_000;
+    limit.used = "99.999".into();
+    limit.remaining_percent = 0;
+    chat.on_provider_usage_read(&usage);
+    let warnings = drain_insert_history_transcript(&mut events);
+    insta::assert_snapshot!(lines_to_single_string(&warnings.concat()), @"⚠ Monthly spend is at >99% (<$0.01 left of $100.00). Run /status for details.");
+    let compact = chat.usage_notice(/*width*/ 42).unwrap().to_string();
+    insta::assert_snapshot!(compact, @"⚠ monthly spend <1% left");
+
+    usage.spend_control_reached = Some(true);
+    chat.on_provider_usage_read(&usage);
+    assert!(chat.usage_notice(/*width*/ 88).is_none());
+    assert!(drain_insert_history_transcript(&mut events).is_empty());
+
+    usage.spend_control_reached = Some(false);
+    let limit = usage.individual_limit.as_mut().unwrap();
+    limit.limit = "120.00".into();
+    limit.remaining_percent = 17;
+    chat.on_provider_usage_read(&usage);
+    assert_eq!(drain_insert_history_transcript(&mut events).len(), 1);
+
+    let limit = usage.individual_limit.as_mut().unwrap();
+    limit.limit = "200.00".into();
+    limit.remaining_percent = 50;
+    chat.on_provider_usage_read(&usage);
+    assert!(chat.usage_notice(/*width*/ 88).is_none());
+    assert!(drain_insert_history_transcript(&mut events).is_empty());
+
+    let limit = usage.individual_limit.as_mut().unwrap();
+    limit.limit = "unlimited".into();
+    limit.remaining_percent = 100;
+    chat.on_provider_usage_read(&usage);
+    assert!(chat.usage_notice(/*width*/ 88).is_none());
+    assert!(drain_insert_history_transcript(&mut events).is_empty());
 }
 
 #[tokio::test]
@@ -2373,6 +2513,34 @@ async fn workspace_owner_limit_states_render_state_specific_messages() {
         "workspace_owner_limit_state_messages",
         rendered_cases.join("\n---\n")
     );
+}
+
+#[tokio::test]
+async fn gateway_spend_limit_keeps_guidance_despite_stale_workspace_state() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let mut limits = snapshot(/*percent*/ 100.0);
+    limits.rate_limit_reached_type = Some(RateLimitReachedType::WorkspaceOwnerUsageLimitReached);
+    chat.on_rate_limit_snapshot(Some(limits));
+
+    handle_error(
+        &mut chat,
+        "Ask in \x1b[31m#ai-access\x1b[0m or visit https://example.com/budget?team=a&b=2\nThen request access.",
+        Some(CodexErrorInfo::GatewaySpendLimitExceeded),
+    );
+
+    let mut terminal =
+        Terminal::new(TestBackend::new(/*width*/ 80, /*height*/ 2)).expect("terminal");
+    while let Ok(event) = rx.try_recv() {
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            terminal
+                .draw(|frame| cell.render(frame.area(), frame.buffer_mut()))
+                .expect("render gateway error");
+        }
+    }
+    insta::assert_snapshot!(terminal.backend().to_string(), @r#"
+    "■ Ask in #ai-access or visit https://example.com/budget?team=a&b=2              "
+    "Then request access.                                                            "
+    "#);
 }
 
 #[tokio::test]

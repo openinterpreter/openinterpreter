@@ -1,6 +1,7 @@
 use super::bedrock_auth::BedrockProviderConfig;
 use super::bedrock_auth::clear_user_model_provider_if_bedrock;
 use super::bedrock_auth::prepare_bedrock_provider;
+use super::config_processor::ReloadScope;
 use super::config_processor::map_error as map_config_error;
 use super::config_processor::refresh_guardian_policy;
 use super::*;
@@ -1001,7 +1002,8 @@ impl AccountRequestProcessor {
             payload.error = Some(error.to_string());
         }
         if logged_in && auth_changes.borrow().owner_generation == owner_generation {
-            refresh_guardian_policy(&self.thread_manager).await;
+            refresh_guardian_policy(&self.config_manager, &self.thread_manager, ReloadScope::All)
+                .await;
         }
         if logged_in && auth_changes.borrow().owner_generation == owner_generation {
             Self::maybe_refresh_plugin_caches_for_current_config(
@@ -1078,7 +1080,7 @@ impl AccountRequestProcessor {
         self.model_catalog.invalidate().await;
         *self.workspace_routing.lock().await = None;
 
-        refresh_guardian_policy(&self.thread_manager).await;
+        refresh_guardian_policy(&self.config_manager, &self.thread_manager, ReloadScope::All).await;
         Self::maybe_refresh_plugin_caches_for_current_config(
             &self.config_manager,
             &self.thread_manager,
@@ -1229,12 +1231,7 @@ impl AccountRequestProcessor {
                 return usage::read(&config, Arc::clone(&self.auth_manager)).await;
             }
             if !provider_uses_first_party_auth_path(&config.model_provider) {
-                let mut error = invalid_request(format!(
-                    "usage is unavailable for model provider `{}`",
-                    config.model_provider_id
-                ));
-                error.data = Some(serde_json::json!({ "reason": "usageUnavailable" }));
-                return Err(error);
+                return Err(usage::unavailable(&config.model_provider_id));
             }
         }
 

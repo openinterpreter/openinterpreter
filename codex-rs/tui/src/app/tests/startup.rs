@@ -1041,17 +1041,7 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     crossterm::event::buffer_input(b"\x1b]10;")?;
     app.render_startup_frame(&mut tui, &app_event_rx)?;
     assert!(app.begin_reconnect());
-    let connected = super::super::reconnect::reconnect(
-        app_server.backend_id(),
-        app.app_server_target.clone(),
-        app.config.clone(),
-        app.local_settings.clone(),
-        /*thread_id*/ None,
-        /*remote_cwd*/ None,
-        app_server.thread_tool_transport(),
-        super::super::reconnect::ReconnectPresentation::Overview,
-    )
-    .await?;
+    let connected = app.prepare_reconnect(&app_server).await?;
     app.finish_reconnect(
         &mut tui,
         &mut app_server,
@@ -1835,7 +1825,7 @@ async fn check_subagent_approval_routing(routing: ApprovalRouting) -> Result<()>
     Ok(())
 }
 
-async fn send_failed_mcp_startup(
+pub(super) async fn send_failed_mcp_startup(
     app: &mut App,
     app_server: &AppServerSession,
     thread_id: ThreadId,
@@ -1943,6 +1933,7 @@ fn stale_startup_thread_started_removes_local_routing_state() -> Result<()> {
             );
             assert_eq!(app.threads.agent_navigation.get(&stale_thread_id), None);
             assert_eq!(app.active_thread_id(), Some(primary_thread_id));
+            app.bind_test_backend(app_server.backend_id());
             let mut backends =
                 crate::app::backend_sessions::BackendSessions::from_initial(app_server, Vec::new());
             app.release_abandoned_startup(&mut backends).await;
@@ -2238,7 +2229,7 @@ async fn check_provider_resume_retries(reopen_via: ProviderResumeRoute) -> Resul
             Box::pin(app.select_agents_overview_thread(&mut tui, &mut server, other_id)).await?;
             assert_eq!(app.chat_widget.thread_id(), Some(other_id));
             assert!(
-                app.agents_overview.input_states[&thread_id]
+                app.threads.input_states[&app.thread_view_key(thread_id)]
                     .provider_error
                     .is_some()
             );

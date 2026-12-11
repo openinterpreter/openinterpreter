@@ -711,9 +711,13 @@ async fn sandbox_ignores_missing_writable_roots_under_bwrap() {
     let missing_root = tempdir.path().join("missing");
     std::fs::create_dir(&existing_root).expect("create existing root");
 
+    let loop_root = tempdir.path().join("loop");
+    std::os::unix::fs::symlink("loop", &loop_root).expect("looping mount source");
+    let marker = existing_root.join("marker");
+    let file = marker.to_str().unwrap();
     let output = run_cmd_result_with_writable_roots(
-        &["bash", "-lc", "printf sandbox-ok"],
-        &[existing_root, missing_root],
+        &["sh", "-c", r#"printf sandbox-ok > "$0""#, file],
+        &[existing_root, missing_root, loop_root],
         LONG_TIMEOUT_MS,
         /*use_legacy_landlock*/ false,
         /*network_access*/ true,
@@ -721,8 +725,8 @@ async fn sandbox_ignores_missing_writable_roots_under_bwrap() {
     .await
     .expect("sandboxed command should execute");
 
-    assert_eq!(output.exit_code, 0);
-    assert_eq!(output.stdout.text, "sandbox-ok");
+    assert_eq!(output.exit_code, 0, "{}", output.stderr.text);
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "sandbox-ok");
 }
 
 #[tokio::test]
@@ -1153,6 +1157,72 @@ async fn sandbox_blocks_codex_symlink_replacement_attack() {
         ".codex symlink replacement should be denied",
     );
     assert_ne!(codex_output.exit_code, 0);
+
+    // Drop the original checkout on resume. Its target and all names leading to
+    // it must stay in place, without sealing siblings or a temp grant inside a pivot.
+    let project = AbsolutePathBuf::try_from(tmpdir.path()).unwrap();
+    let shared_dir = tempfile::tempdir().unwrap();
+    let shared = AbsolutePathBuf::try_from(shared_dir.path()).unwrap();
+    let team = shared.join("group/team");
+    let settings = team.join("settings");
+    let nested = team.join("pivot/nested");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::remove_file(&dot_codex).unwrap();
+    symlink(&settings, &dot_codex).unwrap();
+    let owner = PermissionProfile::workspace_write_with(
+        std::slice::from_ref(&shared),
+        NetworkSandboxPolicy::Enabled,
+        /*exclude_tmpdir_env_var*/ false,
+        /*exclude_slash_tmp*/ true,
+    )
+    .materialize_project_roots_with_workspace_roots(std::slice::from_ref(&project));
+    let run = async |grant: FileSystemPath, script: &str| {
+        let mut policy = FileSystemSandboxPolicy::read_only();
+        policy.entries.push(FileSystemSandboxEntry::new(
+            grant,
+            FileSystemAccessMode::Write,
+        ));
+        let saved =
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Enabled);
+        let resumed =
+            codex_protocol::intersect_effective_permission_profiles(&owner, &saved, &project)
+                .unwrap();
+        let mut env = create_env_from_core_vars();
+        env.insert("TMPDIR".into(), nested.display().to_string());
+        let output = run_cmd_result_with_permission_profile_for_cwd(
+            &["/bin/sh", "-ec", script],
+            shared.clone(),
+            resumed,
+            env,
+            LONG_TIMEOUT_MS,
+            /*use_legacy_landlock*/ false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr.text);
+    };
+    run(
+        shared.clone().into(),
+        r#"
+mkdir group/team/public
+mv group/team/public group/team/edit
+printf ok > group/team/edit/file
+if (printf wrong > group/team/settings/file); then exit 12; fi
+for dir in group/team group; do
+    if mv "$dir" "$dir-old"; then mv "$dir-old" "$dir"; exit 13; fi
+done"#,
+    )
+    .await;
+    std::fs::remove_file(&dot_codex).unwrap();
+    symlink(team.as_path().join("pivot/../settings"), &dot_codex).unwrap();
+    run(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::Tmpdir,
+        },
+        r#"printf ok > "$TMPDIR/file""#,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1885,6 +1955,7 @@ mod daemon_sockets_tests;
 
 #[tokio::test]
 async fn pinned_inner_helper_uses_saved_path_only_when_proc_is_hidden() {
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
     if should_skip_bwrap_tests().await {
@@ -1893,8 +1964,15 @@ async fn pinned_inner_helper_uses_saved_path_only_when_proc_is_hidden() {
     let temp = tempfile::tempdir().unwrap();
     let saved = temp.path().join("codex-linux-sandbox");
     codex_utils_cargo_bin::write_executable(&saved, "#!/bin/sh\nexit 73\n").unwrap();
+    let helper = codex_linux_sandbox_exe();
+    // This test starts the standalone helper directly, so supply the enabled launch's sealing result.
+    let mut seal_bwrap = codex_linux_sandbox::prepare_bundled_bwrap(&helper);
+    let (bundle, allow_unsealed) = match seal_bwrap() {
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => (None, true),
+        result => (result.expect("capture bundled bwrap"), false),
+    };
     let proc_control = |proc_flag: Option<&str>, script: &str| {
-        let output = std::process::Command::new(codex_linux_sandbox_exe())
+        let output = std::process::Command::new(&helper)
             .args(proc_flag)
             .args(["--sandbox-policy-cwd", "/", "--permission-profile"])
             .arg(serde_json::to_string(&PermissionProfile::read_only()).unwrap())
@@ -1934,7 +2012,15 @@ test "$pid" = "$$" || exit 73"#,
         }
         let profile =
             PermissionProfile::from_runtime_permissions(policy, NetworkSandboxPolicy::Restricted);
-        let output = std::process::Command::new(codex_linux_sandbox_exe())
+        let mut command = std::process::Command::new(&helper);
+        if let Some(bundle) = &bundle {
+            let fd = bundle.as_raw_fd();
+            codex_utils_pty::attach_fds(&mut command, &[fd]);
+            command.arg(format!("--bundled-bwrap-fd={fd}"));
+        } else if allow_unsealed {
+            command.arg("--allow-unsealed-bwrap");
+        }
+        let output = command
             .arg0(&saved)
             .arg("--pin-inner-helper-with-fallback")
             .arg(&saved)
@@ -1950,7 +2036,7 @@ read -r pid comm state parent rest < /proc/self/stat
 test ! -r "/proc/$parent/exe""#,
                 "sh",
             ])
-            .arg(codex_linux_sandbox_exe())
+            .arg(&helper)
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(expected), "{output:?}");

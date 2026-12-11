@@ -44,10 +44,6 @@ impl Wake for WakeCount {
 #[test_case(ExecutionCancellationTiming::AcceptedReview; "accepted_review")]
 #[test_case(ExecutionCancellationTiming::TurnFinished; "turn_finishes_during_review")]
 #[tokio::test]
-#[allow(
-    clippy::await_holding_invalid_type,
-    reason = "hold the commit lock to cancel execution after the review decision is accepted"
-)]
 async fn execution_cancellation_respects_network_approval_boundary(
     timing: ExecutionCancellationTiming,
 ) {
@@ -214,14 +210,14 @@ async fn execution_cancellation_respects_network_approval_boundary(
                         .is_pending()
                 );
             }
-            let commit_guard = service.session_policy_commit_lock.lock().await;
+            let commit_permit = service.session_policy_commit.acquire().await.unwrap();
             session
                 .notify_approval(
                     &approval.effective_approval_id(),
                     ReviewDecision::ApprovedForSession,
                 )
                 .await;
-            // Consume the approval and stop at the held policy commit lock.
+            // Consume the approval and stop while waiting for the commit permit.
             assert!(poll!(decision.as_mut()).is_pending());
             // The visible prompt closed, but the queued execution still holds tool results.
             assert!(*session.subscribe_elicitation_pause_state().borrow());
@@ -229,7 +225,7 @@ async fn execution_cancellation_respects_network_approval_boundary(
             assert!(poll!(decision.as_mut()).is_pending());
             assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
             queued = Some((waiter, timing, started, wakes));
-            drop(commit_guard);
+            drop(commit_permit);
             NetworkDecision::Allow
         }
     };
@@ -507,18 +503,14 @@ async fn session_approved_hosts_preserve_protocol_and_port_scope() {
 }
 
 #[tokio::test]
-async fn sync_session_approved_hosts_to_replaces_existing_target_hosts() {
+async fn session_policy_readers_wait_for_commit_and_replace_stale_grants() {
     let source = NetworkApprovalService::default();
-    {
-        let mut approved_hosts = source.session_approved_hosts.lock().await;
-        approved_hosts.insert(HostApprovalKey {
-            environment_id: "local".to_string(),
-            host: "source.example.com".to_string(),
-            protocol: "https",
-            port: 443,
-        });
-    }
-
+    let key = HostApprovalKey {
+        environment_id: "local".to_string(),
+        host: "source.example.com".to_string(),
+        protocol: "https",
+        port: 443,
+    };
     let target = NetworkApprovalService::default();
     {
         let mut approved_hosts = target.session_approved_hosts.lock().await;
@@ -530,24 +522,25 @@ async fn sync_session_approved_hosts_to_replaces_existing_target_hosts() {
         });
     }
 
-    source.sync_session_approved_hosts_to(&target).await;
+    let permit = source.session_policy_commit.acquire().await.unwrap();
+    let decision = source.session_host_decision(&key);
+    let snapshot = source.sync_session_approved_hosts_to(&target);
+    tokio::pin!(decision, snapshot);
+    assert!(poll!(decision.as_mut()).is_pending());
+    assert!(poll!(snapshot.as_mut()).is_pending());
 
-    let copied = target
+    source
         .session_approved_hosts
         .lock()
         .await
-        .iter()
-        .cloned()
-        .collect::<Vec<_>>();
+        .insert(key.clone());
+    drop(permit);
 
+    let (decision, ()) = tokio::join!(decision, snapshot);
+    assert_eq!(decision, Some(NetworkDecision::Allow));
     assert_eq!(
-        copied,
-        vec![HostApprovalKey {
-            environment_id: "local".to_string(),
-            host: "source.example.com".to_string(),
-            protocol: "https",
-            port: 443,
-        }]
+        *target.session_approved_hosts.lock().await,
+        HashSet::from([key.clone()])
     );
 }
 

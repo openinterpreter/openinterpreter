@@ -947,8 +947,30 @@ impl ModelClient {
                 url.set_scheme("https")
                     .map_err(|_| CodexErr::InvalidRequest("invalid realtime URL".into()))?;
             }
+            // The voice WebSocket defaults to OpenAI. Clearing usage_url below also enables
+            // voice for existing gateways, so check their destination before sending credentials.
+            if let Some(gateway) = &info.gateway_oauth
+                && (gateway.openai_delivery().is_some() || info.usage_url.is_some())
+                && info
+                    .base_url
+                    .as_deref()
+                    .and_then(|base_url| url::Url::parse(base_url).ok())
+                    .is_none_or(|gateway_url| gateway_url.origin() != url.origin())
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "To use Realtime voice, point its WebSocket at your gateway. Replace https:// with \
+                     wss:// in your model provider's base_url. For example, if base_url = \
+                     \"https://gateway.example/v1\", set experimental_realtime_ws_base_url = \
+                     \"wss://gateway.example/v1\". Use the same WSS host and port for per-call \
+                     WebSocket overrides. If you set experimental_realtime_webrtc_call_base_url, \
+                     use the gateway's HTTPS URL there."
+                        .into(),
+                ));
+            }
             info.base_url = Some(url.to_string());
         }
+        // The temporary OpenAI provider used for voice cannot have a custom usage endpoint.
+        info.usage_url = None;
         if info
             .base_url
             .as_deref()
@@ -1517,7 +1539,7 @@ impl ModelClient {
         if attempt.is_enabled()
             && let Some(recorder) = &self.executed_tool_calls
         {
-            recorder.scope_request_metadata_with(|| &mut Arc::make_mut(&mut prepared).input);
+            recorder.scope_request_metadata(|| &mut Arc::make_mut(&mut prepared).input);
         }
         prepared
     }
@@ -2328,7 +2350,7 @@ impl ResponsesHttpExecutor<'_> {
             self.client
                 .prepare_response_items_for_request(&mut request.input);
             if let Some(recorder) = &self.client.executed_tool_calls {
-                let _ = recorder.scope_request_metadata(&mut request.input);
+                recorder.scope_request_metadata(|| &mut request.input);
             }
             let request_session_telemetry =
                 session_telemetry_for_request(session_telemetry, &request);
@@ -2756,11 +2778,12 @@ impl ModelClientSession {
             let mut original_metadata = Vec::new();
             if let Some(recorder) = &self.client.executed_tool_calls {
                 if let Some(items) = &mut incremental_items {
-                    let _ = recorder.scope_request_metadata(items);
+                    recorder.scope_request_metadata(|| items);
                 }
                 // A continuation from a warmup also records the full context for rollout replay.
                 if incremental_items.is_none() || previous_response_id_from_untraced_warmup {
-                    original_metadata = recorder.scope_request_metadata(&mut request.input);
+                    original_metadata =
+                        recorder.scope_request_metadata_for_reuse(&mut request.input);
                 }
             }
             let mut request = Arc::new(request);
@@ -2964,7 +2987,6 @@ impl ModelClientSession {
         summary: ReasoningSummaryConfig,
         service_tier: Option<String>,
         responses_metadata: &CodexResponsesMetadata,
-        reuse_response: bool,
     ) -> Result<()> {
         if !self.client.responses_websocket_enabled() {
             return Ok(());
@@ -2992,11 +3014,6 @@ impl ModelClientSession {
             .await
         {
             Ok(WebsocketStreamOutcome::Stream(opened)) => {
-                if !reuse_response {
-                    // Keep the socket and its normalized images. Drop the continuation
-                    // before waiting so cancellation cannot expose the warm-up ID.
-                    self.discard_websocket_continuation("restored_history_warmup");
-                }
                 let mut stream = (*opened).into_raw_stream()?;
                 // Wait for the v2 warmup request to complete before sending the first turn request.
                 while let Some(event) = stream.next().await {
@@ -3399,6 +3416,7 @@ where
                     usage_metadata,
                     reasoning_removals,
                     end_turn,
+                    engine_timing,
                 }) => {
                     feedback_tags!(last_model_response_id = &response_id);
                     if let Some(usage) = &token_usage {
@@ -3423,6 +3441,7 @@ where
                         usage_metadata,
                         reasoning_removals,
                         end_turn,
+                        engine_timing,
                     })
                 }
                 Ok(mut event) => {

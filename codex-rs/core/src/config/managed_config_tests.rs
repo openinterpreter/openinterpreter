@@ -25,6 +25,7 @@ use codex_protocol::config_types::TrustLevel;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
@@ -249,10 +250,15 @@ max_section_entry_tokens = 1
             true,
         ),
     ] {
-        let sections = sections.replace("sync_", &format!("{target}_"));
+        // Async without a table uses the built-in limits, covered below.
+        if target == "async" && sections.is_empty() {
+            continue;
+        }
         for enabled in [false, true] {
+            let sync = target == "sync" && enabled;
+            let async_scoring = target == "async" && enabled;
             let toml = format!(
-                "[features.guardianv2]\nenabled = false\n{target}_elastic_budgeting = {enabled}\n{sections}"
+                "[features.guardianv2]\nenabled = false\nsync_elastic_budgeting = {sync}\nasync_elastic_budgeting = {async_scoring}\n{sections}"
             );
             let cfg = toml::from_str(&toml).unwrap();
             let result = load_base_config_in_cwd(home.abs(), home.path(), cfg).await;
@@ -289,7 +295,7 @@ async fn transcript_audio_elastic_budget_loads_for_both_reviewers() {
     let sections = toml::Value::try_from(&policy.sections).unwrap();
     let home = TempDir::new().unwrap();
     let toml = format!(
-        "[features.guardianv2]\nsync_elastic_budgeting = true\nasync_elastic_budgeting = true\nsync_elastic_sections = {sections}\nasync_elastic_sections = {sections}"
+        "[features.guardianv2]\nsync_elastic_budgeting = true\nasync_elastic_budgeting = true\nsync_elastic_sections = {sections}"
     );
     let cfg = toml::from_str(&toml).unwrap();
     let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
@@ -315,16 +321,49 @@ async fn only_sync_uses_elastic_budgeting_by_default() {
     assert_eq!(config.guardian_async_elastic_budget, None);
 }
 
+#[test_case::test_case("", codex_guardian_context::ContextBudgeting::Elastic; "default_capture")]
+#[test_case::test_case("sync_elastic_budgeting = false", codex_guardian_context::ContextBudgeting::Fixed; "fixed_capture")]
 #[tokio::test]
-async fn async_elastic_opt_in_preserves_fixed_capture() {
-    let mut config = super::test_config().await;
-    config.guardian_sync_elastic_budget = None;
-    config.guardian_async_elastic_budget =
-        Some(core_test_support::guardian::elastic_budget_config());
+async fn async_elastic_opt_in_uses_builtin_limits_without_changing_capture(
+    sync_setting: &str,
+    capture: codex_guardian_context::ContextBudgeting,
+) {
+    let home = TempDir::new().unwrap();
+    let cfg = toml::from_str(&format!(
+        "[features.guardianv2]\n{sync_setting}\nasync_elastic_budgeting = true"
+    ))
+    .unwrap();
+    let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
+        .await
+        .unwrap();
+    assert_eq!(config.guardian_context_budgeting(), capture);
     assert_eq!(
-        config.guardian_context_budgeting(),
-        codex_guardian_context::ContextBudgeting::Fixed,
+        config.guardian_async_elastic_budget,
+        Some(codex_guardian_context::ElasticBudgetConfig::synchronous().unwrap()),
     );
+}
+
+#[tokio::test]
+async fn legacy_async_elastic_sections_cannot_override_shared_limits() {
+    let home = TempDir::new().unwrap();
+    let legacy = core_test_support::guardian::elastic_budget_config().sections;
+    let sections = toml::Value::try_from(legacy).unwrap();
+    let cfg = toml::from_str(&format!(
+        "[features.guardianv2]\nasync_elastic_budgeting = true\nasync_elastic_sections = {sections}"
+    ))
+    .unwrap();
+    let config = load_base_config_in_cwd(home.abs(), home.path(), cfg)
+        .await
+        .unwrap();
+    assert_eq!(
+        config.guardian_async_elastic_budget,
+        Some(codex_guardian_context::ElasticBudgetConfig::synchronous().unwrap()),
+    );
+    assert!(config.startup_warnings.iter().any(|warning| {
+        warning.contains("async_elastic_sections")
+            && warning.contains("`sync_elastic_sections`")
+            && warning.contains("`sync_elastic_budgeting`")
+    }));
 }
 
 #[tokio::test]
@@ -555,31 +594,97 @@ sandbox_mode = "danger-full-access"
     Ok(())
 }
 
+#[test_case::test_case(""; "unrestricted")]
+#[test_case::test_case("':workspace_roots' = 'deny'"; "child deny")]
 #[tokio::test]
-async fn named_full_access_profile_with_never_is_rejected_when_requirements_force_read_only()
--> std::io::Result<()> {
+async fn named_full_access_profile_with_never_is_rejected_when_requirements_force_read_only(
+    restriction: &str,
+) -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::write(
         codex_home.path().join(CONFIG_TOML_FILE),
-        r#"approval_policy = "never"
+        format!(
+            r#"approval_policy = "never"
 default_permissions = "dev"
 
 [permissions.dev.filesystem]
 ":root" = "write"
-"#,
+{restriction}
+"#
+        ),
     )?;
 
-    let err =
-        load_with_enterprise_requirement(&codex_home, r#"allowed_sandbox_modes = ["read-only"]"#)
-            .await
-            .expect_err(
-                "requirements-constrained full-access profile should require sandbox approval",
-            );
+    let err = load_with_enterprise_requirement(
+        &codex_home,
+        r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    )
+    .await
+    .expect_err("requirements-constrained full-access profile should require sandbox approval");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(
         err.to_string(),
         "`approval_policy = \"never\"` cannot be used because requirements do not allow `sandbox_mode = \"danger-full-access\"`; Codex would fall back to read-only permissions with approvals disabled. Choose an `approval_policy` based on what you need, such as `on-request`, or choose an allowed sandbox mode."
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn root_deny_preserves_workspace_write_under_requirements() -> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    fixture.write_requirements(r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#)?;
+    fixture.write_user_config(
+        r#"
+default_permissions = "dev"
+[permissions.dev.filesystem]
+":root" = "write"
+"/" = "deny"
+":workspace_roots" = "write"
+"#,
+    )?;
+    let config = fixture.load().await?;
+    let policy = config.permissions.file_system_sandbox_policy();
+    let cwd = config.cwd.as_path();
+    assert!(policy.can_write_local_path_with_cwd(cwd, cwd));
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_fallback_preserves_drive_scope() -> anyhow::Result<()> {
+    let fixture = ConfigFixture::new()?;
+    fixture.write_requirements(r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#)?;
+    fixture.write_user_config(r#"default_permissions = ":workspace""#)?;
+    let drive = PathUri::parse("file:///C:/")?;
+    let profile = |access| {
+        let entry = FileSystemSandboxEntry::new(drive.clone().into(), access);
+        PermissionProfile::from_runtime_permissions(
+            &FileSystemSandboxPolicy::restricted(vec![entry]),
+            NetworkSandboxPolicy::Restricted,
+        )
+    };
+    let config = fixture
+        .builder()
+        .harness_overrides(ConfigOverrides {
+            permission_profile: Some(profile(FileSystemAccessMode::Write)),
+            approval_policy: Some(AskForApproval::OnRequest),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let saved = config.permissions.effective_permission_profile();
+    assert_eq!(saved, profile(FileSystemAccessMode::Read));
+    let resumed = fixture
+        .builder()
+        .harness_overrides(ConfigOverrides {
+            persisted_permission_profile: Some(saved),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    assert_eq!(
+        resumed.permissions.effective_permission_profile(),
+        profile(FileSystemAccessMode::Read)
     );
     Ok(())
 }
@@ -2108,12 +2213,17 @@ default_permissions = "managed-standard"
 
 [allowed_permission_profiles]
 managed-standard = true
+root-write = true
 
 [permissions.managed-standard]
 extends = ":workspace"
 
 [permissions.managed-disabled]
 extends = ":workspace"
+
+[permissions.root-write.filesystem]
+":root" = "write"
+":workspace_roots" = "deny"
 "#,
     )?;
 
@@ -2153,6 +2263,11 @@ extends = ":workspace"
                 id: "managed-standard".to_string(),
                 description: None,
                 allowed: true,
+            },
+            PermissionProfileCatalogEntry {
+                id: "root-write".to_string(),
+                description: None,
+                allowed: false,
             },
         ]
     );

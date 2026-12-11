@@ -15,10 +15,11 @@ use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_sandboxing::find_system_bwrap_in_path;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum BubblewrapLauncher {
     System(SystemBwrapLauncher),
     Bundled(BundledBwrapLauncher),
+    Sealed(File),
     Unavailable,
 }
 
@@ -26,14 +27,14 @@ enum BubblewrapLauncher {
 struct SystemBwrapLauncher {
     program: AbsolutePathBuf,
     supports_argv0: bool,
-    supports_ro_bind_fd: bool,
+    supports_fd_binds: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SystemBwrapCapabilities {
     supports_argv0: bool,
     supports_perms: bool,
-    supports_ro_bind_fd: bool,
+    supports_fd_binds: bool,
 }
 
 static LAUNCHER: OnceLock<BubblewrapLauncher> = OnceLock::new();
@@ -53,7 +54,7 @@ pub(crate) fn exec_bwrap(
 
     match preferred_bwrap_launcher() {
         BubblewrapLauncher::System(launcher) => {
-            if !launcher.supports_ro_bind_fd {
+            if !launcher.supports_fd_binds {
                 translate_legacy_bwrap_fd_mounts(&mut argv)
                     .unwrap_or_else(|error| panic!("invalid legacy bubblewrap fd mount: {error}"));
             }
@@ -64,6 +65,7 @@ pub(crate) fn exec_bwrap(
             exec_system_bwrap(&launcher.program, argv)
         }
         BubblewrapLauncher::Bundled(launcher) => launcher.exec(argv, preserved_files),
+        BubblewrapLauncher::Sealed(file) => bundled_bwrap::exec_file(file, argv, preserved_files),
         BubblewrapLauncher::Unavailable => {
             panic!(
                 "bubblewrap is unavailable: no system bwrap was found on PATH and no bundled \
@@ -83,41 +85,46 @@ fn translate_legacy_bwrap_fd_mounts(argv: &mut Vec<String>) -> Result<(), String
     let mut argument_index = 0;
 
     while argument_index < command_separator {
-        if argv[argument_index] != "--ro-bind-fd" {
-            argument_index += 1;
-            continue;
-        }
+        let fd_flag = argv[argument_index].as_str();
+        let flag = match fd_flag {
+            "--bind-fd" => "--bind",
+            "--ro-bind-fd" => "--ro-bind",
+            _ => {
+                argument_index += 1;
+                continue;
+            }
+        };
 
         let fd_argument = argv
             .get(argument_index + 1)
             .filter(|_| argument_index + 1 < command_separator)
-            .ok_or_else(|| "--ro-bind-fd is missing its file descriptor".to_string())?;
+            .ok_or_else(|| format!("{fd_flag} is missing its file descriptor"))?;
         let fd = fd_argument
             .parse::<libc::c_int>()
-            .map_err(|_| format!("invalid --ro-bind-fd file descriptor: {fd_argument}"))?;
+            .map_err(|_| format!("invalid {fd_flag} file descriptor: {fd_argument}"))?;
         if fd <= libc::STDERR_FILENO {
             return Err(format!(
-                "--ro-bind-fd file descriptor must not use standard descriptors: {fd}"
+                "{fd_flag} file descriptor must not use standard descriptors: {fd}"
             ));
         }
         if verified_fds.contains(&fd) {
-            return Err(format!("duplicate --ro-bind-fd file descriptor: {fd}"));
+            return Err(format!("duplicate {fd_flag} file descriptor: {fd}"));
         }
 
         let destination = argv
             .get(argument_index + 2)
             .filter(|_| argument_index + 2 < command_separator)
-            .ok_or_else(|| "--ro-bind-fd is missing its mount destination".to_string())?;
+            .ok_or_else(|| format!("{fd_flag} is missing its mount destination"))?;
         if !Path::new(destination).is_absolute() {
             return Err(format!(
-                "--ro-bind-fd mount destination must be absolute: {destination}"
+                "{fd_flag} mount destination must be absolute: {destination}"
             ));
         }
 
         verification_args.push("--verify-fd-mount".to_string());
         verification_args.push(format!("{fd}:{destination}"));
         verified_fds.push(fd);
-        argv[argument_index] = "--ro-bind".to_string();
+        argv[argument_index] = flag.to_string();
         argv[argument_index + 1] = format!("/proc/self/fd/{fd}");
         argument_index += 3;
     }
@@ -144,6 +151,9 @@ pub(crate) fn initialize_bwrap_launcher(
     file_system_policy: &FileSystemSandboxPolicy,
     sandbox_policy_cwd: &Path,
     require_system: bool,
+    bundled: Option<File>,
+    require_sealed_bundle: bool,
+    bundled_bwrap_rejected: bool,
 ) {
     LAUNCHER.get_or_init(|| {
         if let Some(path) = find_system_bwrap_in_path(file_system_policy, sandbox_policy_cwd)
@@ -154,6 +164,18 @@ pub(crate) fn initialize_bwrap_launcher(
 
         if require_system {
             panic!("transparent TCP requires a supported distro bubblewrap on PATH");
+        }
+        if require_sealed_bundle {
+            let Some(bundled) = bundled else {
+                if bundled_bwrap_rejected {
+                    eprintln!("bundled bubblewrap digest mismatch");
+                    std::process::exit(
+                        crate::BUNDLED_BWRAP_DIGEST_VERIFICATION_FAILURE_EXIT_CODE,
+                    );
+                }
+                panic!("no supported system bubblewrap and no verified sealed copy of bundled bubblewrap");
+            };
+            return BubblewrapLauncher::Sealed(bundled);
         }
         match bundled_bwrap::launcher() {
             Some(launcher) => BubblewrapLauncher::Bundled(launcher),
@@ -183,7 +205,7 @@ fn system_bwrap_launcher_for_path_with_probe(
     let Some(SystemBwrapCapabilities {
         supports_argv0,
         supports_perms: true,
-        supports_ro_bind_fd,
+        supports_fd_binds,
     }) = system_bwrap_capabilities(system_bwrap_path)
     else {
         return None;
@@ -198,14 +220,16 @@ fn system_bwrap_launcher_for_path_with_probe(
     Some(SystemBwrapLauncher {
         program: system_bwrap_path,
         supports_argv0,
-        supports_ro_bind_fd,
+        supports_fd_binds,
     })
 }
 
 pub(crate) fn preferred_bwrap_supports_argv0() -> bool {
     match preferred_bwrap_launcher() {
         BubblewrapLauncher::System(launcher) => launcher.supports_argv0,
-        BubblewrapLauncher::Bundled(_) | BubblewrapLauncher::Unavailable => true,
+        BubblewrapLauncher::Bundled(_)
+        | BubblewrapLauncher::Sealed(_)
+        | BubblewrapLauncher::Unavailable => true,
     }
 }
 
@@ -227,7 +251,9 @@ fn system_bwrap_capabilities(system_bwrap_path: &Path) -> Option<SystemBwrapCapa
     Some(SystemBwrapCapabilities {
         supports_argv0: stdout.contains("--argv0") || stderr.contains("--argv0"),
         supports_perms: stdout.contains("--perms") || stderr.contains("--perms"),
-        supports_ro_bind_fd: stdout.contains("--ro-bind-fd") || stderr.contains("--ro-bind-fd"),
+        supports_fd_binds: ["--bind-fd", "--ro-bind-fd"]
+            .iter()
+            .all(|flag| stdout.contains(flag) || stderr.contains(flag)),
     })
 }
 

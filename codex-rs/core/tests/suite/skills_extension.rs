@@ -29,6 +29,7 @@ use codex_extension_api::ExtensionRegistryBuilder;
 use codex_extension_api::ExtensionWarning;
 use codex_extension_api::SkillInvocationContributor;
 use codex_extension_api::SkillInvocationInput;
+use codex_extension_api::SkillInvocationKind;
 use codex_features::Feature;
 use codex_history::InitialHistory;
 use codex_history::ResumedHistory;
@@ -351,6 +352,17 @@ fn write_host_skills(codex_home: &std::path::Path, skills: &[(&str, &str)]) -> R
     Ok(())
 }
 
+fn catalog_skills_config(config: &Config) -> SkillsExtensionConfig {
+    SkillsExtensionConfig {
+        include_instructions: config.include_skill_instructions,
+        catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
+        omit_descriptions: false,
+        max_context_tokens: config.skill_max_context_tokens,
+        bundled_skills_enabled: false,
+        cloud_skill_enabled: false,
+    }
+}
+
 fn catalog_extensions(
     executor_catalog: SkillCatalog,
     include_host_provider: bool,
@@ -368,16 +380,7 @@ fn catalog_extensions(
     if include_host_provider {
         providers = providers.with_host_provider(Arc::new(HostSkillProvider::new()));
     }
-    install_with_providers(&mut extensions, providers, |config: &Config| {
-        SkillsExtensionConfig {
-            include_instructions: config.include_skill_instructions,
-            catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
-            omit_descriptions: false,
-            max_context_tokens: config.skill_max_context_tokens,
-            bundled_skills_enabled: false,
-            cloud_skill_enabled: false,
-        }
-    });
+    install_with_providers(&mut extensions, providers, catalog_skills_config);
     (Arc::new(extensions.build()), event_rx)
 }
 
@@ -3067,6 +3070,314 @@ async fn production_turn_keeps_full_host_only_catalog_when_it_fits() -> Result<(
     Ok(())
 }
 
+#[derive(Default)]
+struct SkillInvocationRecorder(Mutex<Vec<(String, SkillInvocationKind)>>);
+
+impl SkillInvocationContributor for SkillInvocationRecorder {
+    fn on_skill_invocation<'a>(
+        &'a self,
+        input: SkillInvocationInput<'a>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((input.skill_resource.to_owned(), input.kind));
+        })
+    }
+}
+
+fn read_skill(call_id: &str, args: Value) -> Value {
+    responses::ev_function_call_with_namespace(call_id, "skills", "read", &args.to_string())
+}
+
+fn configure_host_reads(config: &mut Config) {
+    configure_catalog_test(config);
+    config
+        .features
+        .enable(Feature::HostSkillsRead)
+        .expect("enable host reads");
+}
+
+#[test_case(true, None, false, true; "nested")]
+#[test_case(true, None, true, false; "excluded")]
+#[test_case(false, Some(true), false, true; "model_enables_pathless")]
+#[test_case(true, Some(false), false, false; "model_keeps_paths")]
+#[test_case(false, Some(true), true, false; "exclusion_wins_over_model")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_turn_host_paths_follow_code_mode_exposure(
+    flag: bool,
+    model_override: Option<bool>,
+    excluded: bool,
+    expect_pathless: bool,
+) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+    )
+    .await;
+    let home = Arc::new(TempDir::new()?);
+    write_host_skills(home.path(), &[("host-demo", "Demo skill.")])?;
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    install(&mut extensions, catalog_skills_config);
+    let test = test_codex()
+        .with_home(home)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_model_info_override("gpt-5.5", move |model| {
+            model.pathless_host_skills = model_override;
+        })
+        .with_config(move |config| {
+            configure_catalog_test(config);
+            config
+                .features
+                .set_enabled(Feature::PathlessHostSkills, flag)
+                .expect("set pathless host skills");
+            for feature in [Feature::CodeMode, Feature::CodeModeOnly] {
+                config
+                    .features
+                    .enable(feature)
+                    .expect("enable test feature");
+            }
+            if excluded {
+                config.code_mode.excluded_tool_namespaces = vec!["skills".into()];
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("Inspect the available skills.").await?;
+    let developer = response.single_request().message_input_texts("developer");
+    let catalog = catalog_text(&developer, "host");
+    let rows = skill_lines(catalog, "host");
+    assert_eq!(rows.len(), 1, "{catalog}");
+    assert_eq!(rows[0].contains("(file: "), !expect_pathless, "{catalog}");
+    assert_eq!(
+        catalog.contains("skills.read"),
+        expect_pathless,
+        "{catalog}"
+    );
+    Ok(())
+}
+
+#[test_case(false; "control")]
+#[test_case(true; "pathless")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_turn_reads_host_skill_by_name(pathless: bool) -> Result<()> {
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-read"),
+                read_skill("read-host", json!({"package": "host-demo"})),
+                read_skill(
+                    "repeat",
+                    json!({"package": "host-demo", "resource": "SKILL.md"}),
+                ),
+                read_skill(
+                    "reference",
+                    json!({"package": "host-other", "resource": "guide.md"}),
+                ),
+                ev_completed("resp-read"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-done"),
+                ev_completed("resp-done"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-next"),
+                read_skill("next-turn", json!({"package": "host-demo"})),
+                ev_completed("resp-next"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-end"),
+                ev_completed("resp-end"),
+            ]),
+        ],
+    )
+    .await;
+    let home = Arc::new(TempDir::new()?);
+    write_host_skills(
+        home.path(),
+        &[("host-demo", "Demo skill."), ("host-other", "Other skill.")],
+    )?;
+    std::fs::write(
+        home.path().join("skills/host-other/guide.md"),
+        "Other guide",
+    )?;
+    let recorder = Arc::new(SkillInvocationRecorder::default());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.skill_invocation_contributor(recorder.clone());
+    install(&mut extensions, catalog_skills_config);
+    let mut builder = test_codex()
+        .with_home(Arc::clone(&home))
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(move |config| {
+            configure_host_reads(config);
+            if pathless {
+                config
+                    .features
+                    .enable(Feature::PathlessHostSkills)
+                    .expect("enable pathless prompt");
+            }
+            config
+                .features
+                .enable(Feature::CompressSkillPaths)
+                .expect("enable compact paths");
+        });
+    let test = builder.build_with_auto_env(&server).await?;
+    test.submit_turn("Read the available demo instructions.")
+        .await?;
+    let requests = response.requests();
+    let developer = requests[0].message_input_texts("developer");
+    let catalog = catalog_text(&developer, "host");
+    if pathless {
+        assert_eq!(
+            skill_lines(catalog, "host"),
+            vec!["- host-demo: Demo skill.", "- host-other: Other skill."]
+        );
+        assert!(catalog.contains("skills.read"), "{catalog}");
+        assert!(!catalog.contains("### Skill roots"), "{catalog}");
+        assert!(!catalog.contains("host-demo/SKILL.md"), "{catalog}");
+    } else {
+        assert!(catalog.contains("host-demo"), "{catalog}");
+        assert!(
+            catalog.contains("### Skill roots") || catalog.contains("host-demo/SKILL.md"),
+            "{catalog}"
+        );
+    }
+    let output = requests[1]
+        .function_call_output_text("read-host")
+        .expect("host read output");
+    let result: Value = serde_json::from_str(&output)?;
+    let root = home.path().join("skills/host-demo");
+    assert_eq!(
+        result["contents"],
+        std::fs::read_to_string(root.join("SKILL.md"))?
+    );
+    assert_eq!(
+        std::fs::canonicalize(result["skill_root"].as_str().expect("skill root"))?,
+        std::fs::canonicalize(&root)?
+    );
+    assert_eq!(
+        requests[1].function_call_output_text("repeat"),
+        Some(output)
+    );
+    let guide = requests[1]
+        .function_call_output_text("reference")
+        .expect("guide output");
+    assert_eq!(
+        serde_json::from_str::<Value>(&guide)?["contents"],
+        "Other guide"
+    );
+    let invocation = (
+        dunce::canonicalize(root.join("SKILL.md"))?
+            .display()
+            .to_string(),
+        SkillInvocationKind::Implicit,
+    );
+    assert_eq!(
+        *recorder.0.lock().expect("lock invocation recorder"),
+        vec![invocation.clone()]
+    );
+    test.submit_turn("Read the same instructions again.")
+        .await?;
+    assert_eq!(
+        *recorder.0.lock().expect("lock invocation recorder"),
+        vec![invocation.clone(), invocation]
+    );
+    Ok(())
+}
+
+#[test_case(None; "default executor")]
+#[test_case(Some("none"); "no executor")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_turn_host_reads_honor_file_denies(exec_server_url: Option<&str>) -> Result<()> {
+    skip_if_target_windows!(
+        Ok(()),
+        "restricted reads require the elevated Windows sandbox backend, unavailable in this fixture"
+    );
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-read"),
+                read_skill("denied", json!({"package": "host-denied"})),
+                read_skill(
+                    "reference",
+                    json!({"package": "host-demo", "resource": "private.md"}),
+                ),
+                read_skill("allowed", json!({"package": "host-demo"})),
+                ev_completed("resp-read"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-done"),
+                ev_completed("resp-done"),
+            ]),
+        ],
+    )
+    .await;
+    let home = Arc::new(TempDir::new()?);
+    write_host_skills(
+        home.path(),
+        &[
+            ("host-denied", "Denied skill."),
+            ("host-demo", "Demo skill."),
+        ],
+    )?;
+    let root = dunce::canonicalize(home.path().join("skills"))?;
+    std::fs::write(root.join("host-demo/private.md"), "private reference")?;
+    let deny = |path: &str| -> Result<_> {
+        Ok(FileSystemSandboxEntry::new(
+            FileSystemPath::Path {
+                path: PathUri::from_host_native_path(root.join(path))?,
+            },
+            FileSystemAccessMode::Deny,
+        ))
+    };
+    let permissions = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry::new(
+                FileSystemPath::Special {
+                    value: FileSystemSpecialPath::Root,
+                },
+                FileSystemAccessMode::Read,
+            ),
+            deny("host-denied")?,
+            deny("host-demo/private.md")?,
+        ]),
+        NetworkSandboxPolicy::Restricted,
+    );
+    let (extensions, _events) =
+        catalog_extensions(SkillCatalog::default(), /*include_host_provider*/ true);
+    let mut builder = test_codex()
+        .with_home(home)
+        .with_extensions(extensions)
+        .with_config(configure_host_reads);
+    if let Some(url) = exec_server_url {
+        builder = builder.with_exec_server_url(url);
+    }
+    let test = builder.build_with_auto_env(&server).await?;
+    test.submit_turn_with_permission_profile("Read the host skills.", permissions)
+        .await?;
+    let requests = response.requests();
+    for id in ["denied", "reference"] {
+        let error = requests[1]
+            .function_call_output_text(id)
+            .expect("rejected read");
+        assert!(error.contains("failed to read skill resource"), "{error}");
+    }
+    let allowed = requests[1]
+        .function_call_output_text("allowed")
+        .expect("allowed read");
+    assert_eq!(
+        serde_json::from_str::<Value>(&allowed)?["contents"],
+        std::fs::read_to_string(root.join("host-demo/SKILL.md"))?
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_turn_preserves_host_alias_root_order_across_turns() -> Result<()> {
     let server = responses::start_mock_server().await;
@@ -3269,23 +3580,6 @@ async fn production_turn_uses_provider_host_catalog_and_core_snapshot_injection(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> Result<()> {
-    #[derive(Default)]
-    struct SkillInvocationRecorder(Mutex<Vec<String>>);
-
-    impl SkillInvocationContributor for SkillInvocationRecorder {
-        fn on_skill_invocation<'a>(
-            &'a self,
-            input: SkillInvocationInput<'a>,
-        ) -> ExtensionFuture<'a, ()> {
-            Box::pin(async move {
-                self.0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(input.skill_resource.to_owned());
-            })
-        }
-    }
-
     let server = responses::start_mock_server().await;
     let response = mount_sse_once(
         &server,
@@ -3380,7 +3674,10 @@ async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> R
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
-        vec![second_skill_path.display().to_string()]
+        vec![(
+            second_skill_path.display().to_string(),
+            SkillInvocationKind::Explicit
+        )]
     );
 
     Ok(())

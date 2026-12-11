@@ -460,6 +460,7 @@ async fn process_anthropic_event(
                 response_id,
                 token_usage,
                 usage_metadata: None,
+                engine_timing: None,
                 reasoning_removals: None,
                 end_turn: None,
             };
@@ -662,9 +663,11 @@ mod tests {
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
+                engine_timing,
                 ..
             } => {
                 assert_eq!(response_id, "msg_1");
+                assert_eq!(engine_timing, &None);
                 assert_eq!(
                     token_usage,
                     &Some(TokenUsage {

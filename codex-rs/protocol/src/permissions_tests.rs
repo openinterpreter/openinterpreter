@@ -1149,6 +1149,66 @@ fn writable_roots_preserve_symlinked_protected_subpaths() {
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn metadata_walk_distinguishes_repeated_links_from_cycles() -> std::io::Result<()> {
+    let temp = TempDir::new()?;
+    let root = AbsolutePathBuf::try_from(temp.path().canonicalize()?)?;
+    let link = root.join(".codex");
+    let here = root.join("here");
+    let pivot = root.join("pivot");
+    let nested = pivot.join("nested");
+    let tilde = root.as_path().join("~");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir_all(tilde.join("target"))?;
+    symlink_dir(Path::new("."), &here)?;
+    let name = if tilde.join("TARGET").is_dir() {
+        "TARGET"
+    } else {
+        "target"
+    };
+    symlink_dir(&Path::new("here/here/pivot/../~").join(name), &link)?;
+
+    let write = |path: AbsolutePathBuf| {
+        FileSystemSandboxEntry::new(path.into(), FileSystemAccessMode::Write)
+    };
+    let missing = root
+        .join("missing")
+        .join(vec!["x".repeat(175); 105].join("/"));
+    let policy = FileSystemSandboxPolicy::restricted(vec![
+        write(root.clone()),
+        write(AbsolutePathBuf::try_from(tilde.clone())?),
+        write(missing),
+    ]);
+    let native = || policy.resolve_for_enforcement(&root, FileSystemPolicyProjection::Native);
+    let roots = native()?.writable_roots;
+    assert_eq!(roots.len(), 3);
+    assert!(roots[1].is_path_writable(&tilde.join("sibling")));
+    assert!(!roots[1].is_path_writable(&tilde.join("target")));
+    assert!(roots[0].protected_entries.contains(&here));
+    assert!(roots[0].protected_entries.contains(&pivot));
+
+    // The alias reaches the same entry. Only Linux mounts must seal its subtree.
+    let policy =
+        FileSystemSandboxPolicy::restricted(vec![write(here.clone()), write(nested.clone())]);
+    let roots = policy.get_writable_roots_with_cwd_preserving_mutable_paths(&root);
+    assert!(!roots[0].is_path_writable(&here.join("here")));
+    assert!(roots[1].protected_entries.contains(&pivot));
+    assert!(roots[1].is_path_writable(&nested.join("sibling")));
+    let mounts = policy.resolve_for_enforcement(&root, FileSystemPolicyProjection::LinuxMounts)?;
+    assert!(!mounts.writable_roots[1].is_path_writable(&nested.join("sibling")));
+
+    fs::remove_file(&link)?;
+    let hop = root.join("cycle-hop");
+    symlink_dir(Path::new("cycle-hop"), &link)?;
+    symlink_dir(Path::new("pivot/../.codex/child"), &hop)?;
+    let roots = native()?.writable_roots;
+    assert_eq!(roots[0].read_only_subpaths, vec![link]);
+    assert!(roots[0].protected_entries.contains(&hop));
+    assert!(roots[0].protected_entries.contains(&pivot));
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn writable_roots_preserve_explicit_symlinked_carveouts_under_symlinked_roots() {
@@ -1597,6 +1657,44 @@ fn root_deny_does_not_materialize_as_unreadable_root() {
         vec![expected_docs]
     );
     assert!(policy.get_unreadable_roots_with_cwd(cwd.path()).is_empty());
+}
+
+#[test]
+fn explicit_readable_roots_are_available_under_full_disk_read() -> io::Result<()> {
+    let temp = TempDir::new()?;
+    let cwd = AbsolutePathBuf::from_absolute_path(canonicalize_preserving_symlinks(temp.path())?)?;
+    let docs = cwd.join("docs");
+    let mut policy = FileSystemSandboxPolicy::read_only();
+    policy.entries.push(FileSystemSandboxEntry::new(
+        docs.clone().into(),
+        FileSystemAccessMode::Read,
+    ));
+
+    assert!(policy.get_readable_roots_with_cwd(&cwd).is_empty());
+    assert!(
+        policy
+            .get_configured_readable_roots_with_cwd(&cwd)
+            .contains(&docs)
+    );
+    Ok(())
+}
+
+#[test]
+fn root_deny_covers_windows_drives_but_not_the_reverse() {
+    let root = FileSystemPath::Special {
+        value: FileSystemSpecialPath::Root,
+    };
+    let drive = PathUri::parse("file:///C:/").expect("drive root");
+    let repo = drive.join("repo").expect("repo on drive");
+    assert!(!grants_root_write(&[
+        FileSystemSandboxEntry::new(drive.clone().into(), FileSystemAccessMode::Write),
+        FileSystemSandboxEntry::new(repo.into(), FileSystemAccessMode::Write),
+        FileSystemSandboxEntry::new(root.clone(), FileSystemAccessMode::Deny),
+    ]));
+    assert!(grants_root_write(&[
+        FileSystemSandboxEntry::new(root, FileSystemAccessMode::Write),
+        FileSystemSandboxEntry::new(drive.into(), FileSystemAccessMode::Deny),
+    ]));
 }
 
 #[test]

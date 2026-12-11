@@ -106,7 +106,7 @@ impl App {
             return Ok(());
         }
         let key = app_server.backend_id().thread(thread_id);
-        let foreign = key.backend_id != self.thread_views.selected_backend_id();
+        let foreign = key.backend_id != self.selected_backend_id();
         // The connection mailbox can overtake local resets and their replayed rows.
         let parked = self.thread_views.current_key() != Some(key);
         let replaying = !parked
@@ -344,7 +344,7 @@ impl App {
             .chain(&mut split_images)
             .filter_map(Arc::get_mut)
         {
-            self.link_viewed_image(cell, &self.app_server_target);
+            self.link_viewed_image(cell, self.app_server_target.thread_params_mode());
         }
         (cells, split_images)
     }

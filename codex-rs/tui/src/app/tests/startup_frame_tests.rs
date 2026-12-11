@@ -17,6 +17,149 @@ fn frame_text(tui: &tui::Tui) -> String {
 }
 
 #[tokio::test]
+async fn getting_started_disappears_on_first_submission() -> Result<()> {
+    for (input, show_tooltips) in [("Hello", true), ("Hello", false), ("/model", true)] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        tui.set_owned_screen(/*owned*/ true)?;
+        app.chat_widget.local_settings.tui.show_tooltips = show_tooltips;
+        let started = AppServerStartedThread {
+            session: test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf()),
+            turns: Vec::new(),
+            blocks_direct_input: false,
+            task_tools_available: false,
+        };
+        app.chat_widget.mark_fresh_task(&started);
+        app.chat_widget.handle_thread_session(started.session);
+        app.chat_widget
+            .restore_user_message_to_composer(input.into());
+
+        let mut render = |app: &mut App| {
+            while let Ok(event) = events.try_recv() {
+                if let AppEvent::InsertHistoryCell(cell) = event {
+                    app.insert_history_cell(&mut tui, cell);
+                }
+            }
+            let area = Rect::new(
+                /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 16,
+            );
+            app.sync_owned_transcript(area.width);
+            let mut buffer = Buffer::empty(area);
+            let view = app.thread_views.current_mut();
+            view.transcript_view
+                .render(area, &mut buffer, &view.transcript_cells);
+            normalize_snapshot_paths(transcript_composer::buffer_text(&buffer).trim_end())
+        };
+        let draft = render(&mut app);
+        assert_eq!(draft.contains("To get started"), show_tooltips);
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let submitted = render(&mut app);
+        assert!(!submitted.contains("To get started"));
+        if input == "Hello" && show_tooltips {
+            insta::assert_snapshot!(format!("Draft\n{draft}\n\nSubmitted\n{submitted}"));
+        }
+        tui.set_owned_screen(/*owned*/ false)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn getting_started_survives_startup_notices_until_queued_command_runs() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut startup = crate::startup_draft::tests::startup_test_pump_with_input("/model");
+    startup.flush_pending_events(&mut tui).await?;
+    let mut draft = Some(startup.into_draft());
+    let mut confirmed = true;
+
+    app.chat_widget.local_settings.tui.show_tooltips = true;
+    app.chat_widget
+        .set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
+    let mut session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
+    set_chatgpt_auth(&mut app.chat_widget);
+    session.model = "unlisted-model".into();
+    app.harness_overrides.model = Some(session.model.clone());
+    app.pending_startup_thread_start = true;
+    session.daybreak_enabled = true;
+    let started = AppServerStartedThread {
+        session,
+        turns: Vec::new(),
+        blocks_direct_input: false,
+        task_tools_available: false,
+    };
+    let mut server =
+        crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    app.handle_startup_thread_started(&mut server, Ok(started))
+        .await?;
+    while let Ok(event) = events.try_recv() {
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            app.insert_history_cell(&mut tui, cell);
+        }
+    }
+    assert!(app.transcript_cells.iter().any(|cell| {
+        lines_to_single_string(&cell.display_lines(/*width*/ 80)).contains("Daybreak is on")
+    }));
+    assert!(app.transcript_cells.iter().any(|cell| {
+        lines_to_single_string(&cell.display_lines(/*width*/ 80))
+            .contains("model list doesn't include")
+    }));
+    let guidance_visible = |app: &App| {
+        app.chat_widget
+            .active_cell_transcript_lines(/*width*/ 80)
+            .is_some_and(|lines| lines_to_single_string(&lines).contains("To get started"))
+    };
+    assert!(guidance_visible(&app));
+
+    app.chat_widget
+        .restore_startup_input_when_ready(&mut draft, &mut confirmed);
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::FetchModels { .. }))
+    );
+    assert!(!guidance_visible(&app));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_draft_shortcut_guide_stays_inside_the_conversation() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    app.local_settings.tui.animations = false;
+    app.local_settings.tui.keymap.editor.move_line_end =
+        Some(codex_config::types::KeybindingsSpec::One(
+            codex_config::types::KeybindingSpec("f12 e".into()),
+        ));
+    let size = Size::new(/*width*/ 100, /*height*/ 24);
+    let mut tui = crate::tui::test_support::make_test_tui_with_size(size)?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
+    let workspace = &mut app.agents_overview.workspace;
+    workspace.replace_view(view);
+    workspace.focus_center();
+    let dock_width = 50;
+    workspace.width = Some(dock_width);
+    let mut draft = crate::startup_draft::tests::startup_test_pump(
+        [TuiEvent::Key(KeyCode::F(12).into())].into_iter(),
+    );
+    draft.command_center = app.draft_command_center(&tui, /*name*/ None);
+    draft.apply_settings(&app.local_settings, app.config.cwd.as_path());
+    tokio::time::pause();
+    draft.flush_pending_events(&mut tui).await?;
+    tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
+    draft.show(&mut tui)?;
+
+    let guide = tui.shortcut_hud_area.expect("visible shortcut guide");
+    let chat = app.workspace_chat_area(size.into());
+    assert_eq!(guide.intersection(chat), guide);
+    let buffer = last_rendered_buffer(&tui.terminal);
+    let row = (dock_width..guide.right())
+        .map(|x| buffer[(x, guide.y)].symbol())
+        .collect::<String>();
+    insta::assert_snapshot!(row, @"│               ─ f12 ──────────────────────────");
+    Ok(())
+}
+
+#[tokio::test]
 async fn owned_startup_hides_tip_in_transcript() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     app.local_settings.tui.show_tooltips = true;

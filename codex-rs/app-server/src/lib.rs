@@ -146,6 +146,7 @@ mod request_serialization;
 mod server_request_error;
 mod skills_watcher;
 mod startup_warnings;
+mod thread_image_references;
 mod thread_sample;
 mod thread_state;
 mod thread_status;
@@ -1213,6 +1214,7 @@ pub async fn run_main_with_transport_options(
                                 let Some(session) = connections.remove(&connection_id) else {
                                     continue;
                                 };
+                                session.disconnect.cancel();
                                 let stdio_closed = session.origin == ConnectionOrigin::Stdio;
                                 session.rpc_gate.close().await;
                                 let outbound_closed = outbound_control_tx

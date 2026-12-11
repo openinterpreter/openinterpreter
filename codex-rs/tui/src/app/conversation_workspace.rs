@@ -3,6 +3,7 @@
 
 use super::App;
 use super::agents_overview_view::AgentsOverviewView;
+use super::agents_overview_view::StartingTask;
 use super::sidebar::PaneFocus;
 use crate::activation_key_guard::ActivationKeyGuard;
 use crate::activation_key_guard::ActivationKeySuppression;
@@ -47,6 +48,57 @@ const CENTER_WIDTH: u16 = 36;
 const GUTTER_WIDTH: u16 = 2;
 const MIN_CHAT_WIDTH: u16 = 48;
 const MIN_SPLIT_WIDTH: u16 = CENTER_WIDTH + GUTTER_WIDTH + MIN_CHAT_WIDTH;
+
+fn split_areas(viewport: Rect, width: Option<u16>, fraction: f64) -> Option<(Rect, Rect)> {
+    if viewport.width < MIN_SPLIT_WIDTH {
+        return None;
+    }
+    let width = center_width(i32::from(width.unwrap_or(CENTER_WIDTH)), viewport.width);
+    let [center, _, conversation] = Layout::horizontal([
+        Constraint::Length((f64::from(width) * fraction).round() as u16),
+        Constraint::Length(GUTTER_WIDTH),
+        Constraint::Min(MIN_CHAT_WIDTH),
+    ])
+    .areas(viewport);
+    Some((center, conversation))
+}
+
+/// Keep the dock visible while session preparation borrows the app and the draft owns input.
+pub(crate) struct DraftCommandCenter {
+    view: Box<AgentsOverviewView>,
+    width: Option<u16>,
+}
+
+impl DraftCommandCenter {
+    pub(crate) fn set_starting_directory(&mut self, cwd: &std::path::Path) {
+        if let Some(task) = &mut self.view.starting_task {
+            cwd.clone_into(&mut task.cwd);
+        }
+    }
+
+    pub(crate) fn cancel_start(&mut self) {
+        self.view.starting_task = None;
+    }
+
+    pub(crate) fn areas(&self, viewport: Rect) -> Option<(Rect, Rect)> {
+        split_areas(viewport, self.width, /*fraction*/ 1.0)
+    }
+
+    pub(crate) fn paint(&self, frame: &mut crate::custom_terminal::Frame<'_>) -> Rect {
+        let viewport = frame.area();
+        let Some((center, conversation)) = self.areas(viewport) else {
+            return viewport;
+        };
+        self.view.render(center, frame.buffer);
+        super::side_pane::paint_divider(
+            frame,
+            center.right(),
+            /*drag*/ None,
+            /*highlight_divider*/ false,
+        );
+        conversation
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
@@ -99,6 +151,34 @@ pub(super) fn center_width(width: i32, total: u16) -> u16 {
 }
 
 impl App {
+    fn command_center_motion(&self) -> crate::motion::MotionMode {
+        crate::motion::MotionMode::from_animations_enabled(self.local_settings.tui.animations)
+    }
+
+    pub(super) fn draft_command_center(
+        &self,
+        tui: &Tui,
+        name: Option<&str>,
+    ) -> Option<DraftCommandCenter> {
+        let workspace = &self.agents_overview.workspace;
+        if !workspace.is_open() {
+            return None;
+        }
+        let mut view = Box::new(workspace.view.as_ref()?.clone());
+        view.dock_focused = Some(false);
+        view.hint_focus = crate::footer_hint::HintFocus::Inactive;
+        view.dock_motion = Some((self.command_center_motion(), tui.frame_requester()));
+        view.starting_task = Some(StartingTask {
+            name: name.unwrap_or_default().to_owned(),
+            started_at: Instant::now(),
+            cwd: self.chat_widget.config_ref().cwd.to_path_buf(),
+        });
+        Some(DraftCommandCenter {
+            view,
+            width: workspace.width,
+        })
+    }
+
     /// Both blank gutter cells belong to the painted outer divider. The task
     /// details separator inside the center is not a workspace resize handle.
     pub(super) fn center_divider_area(&self, viewport: Rect) -> Option<Rect> {
@@ -139,22 +219,14 @@ impl App {
     }
 
     pub(super) fn workspace_areas(&self, viewport: Rect) -> (Option<Rect>, Option<Rect>) {
-        if viewport.width >= MIN_SPLIT_WIDTH {
-            let preferred = self
-                .divider_drag
-                .and_then(|drag| drag.center_preview(viewport))
-                .or(self.agents_overview.workspace.width)
-                .unwrap_or(CENTER_WIDTH);
-            let width = center_width(i32::from(preferred), viewport.width);
-            let [center, _, conversation] = Layout::horizontal([
-                Constraint::Length(
-                    (f64::from(width) * self.agents_overview.workspace.fraction.unwrap_or(1.0))
-                        .round() as u16,
-                ),
-                Constraint::Length(GUTTER_WIDTH),
-                Constraint::Min(MIN_CHAT_WIDTH),
-            ])
-            .areas(viewport);
+        let workspace = &self.agents_overview.workspace;
+        let width = self
+            .divider_drag
+            .and_then(|drag| drag.center_preview(viewport))
+            .or(workspace.width);
+        if let Some((center, conversation)) =
+            split_areas(viewport, width, workspace.fraction.unwrap_or(1.0))
+        {
             (Some(center), Some(conversation))
         } else if self.workspace_center_owns_input() {
             (Some(viewport), None)
@@ -357,15 +429,11 @@ impl App {
             frame.cursor_position = None;
         }
         let area = center;
+        let motion = self.command_center_motion();
         if let Some(view) = &mut self.agents_overview.workspace.view {
             view.dock_focused = conversation.map(|_| center_focused);
             view.hint_focus = hint_focus;
-            view.dock_motion = Some((
-                crate::motion::MotionMode::from_animations_enabled(
-                    self.local_settings.tui.animations,
-                ),
-                frames.clone(),
-            ));
+            view.dock_motion = Some((motion, frames.clone()));
             view.render(area, frame.buffer);
             if hint_focus.is_active() {
                 frame.cursor_position = view.cursor_pos(area).map(Into::into);
