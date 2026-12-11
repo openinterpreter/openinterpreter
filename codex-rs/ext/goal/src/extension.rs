@@ -350,6 +350,21 @@ where
                 tracing::warn!("failed to stop goal after empty responses for {turn_id}: {err}");
                 return;
             }
+            if let Some(expected_goal_id) =
+                runtime.accounting_state().no_progress_spin_goal(turn_id)
+                && let Err(err) = runtime
+                    .stop_active_goal_for_turn(
+                        turn_id,
+                        ActiveGoalStopReason::NoProgressSpin { expected_goal_id },
+                    )
+                    .await
+            {
+                input.thread_store.remove::<TurnStartOptions>();
+                tracing::warn!(
+                    "failed to stop active goal after repeated no-progress turns for {turn_id}: {err}"
+                );
+                return;
+            }
             if let Err(err) = runtime
                 .account_active_goal_progress(
                     turn_id,
