@@ -7,6 +7,7 @@
 //! geometry unchanged. Turn tips remain outside transcript history; their painted rows are selectable.
 //! Plain Enter returns an empty composer to latest after transcript interactions and prompt editing.
 
+use super::cloud_open::preview_reader;
 use super::side_focus::SidebarTarget;
 #[path = "dots/panel.rs"]
 mod dot_panel;
@@ -115,6 +116,8 @@ pub(super) struct PaintedConversation {
     image_range: std::ops::Range<usize>,
     bottom_area: Rect,
     shown_tip: Option<TipSurface>,
+    welcome: Option<(model_welcome::Offer, Rect)>,
+    welcome_tick: Option<Duration>,
     needs_redraw: bool,
     /// Delays requested by copy feedback, the empty-state animation, and the transcript.
     delayed_frames: [Option<Duration>; 3],
@@ -318,6 +321,7 @@ impl App {
         screen_size: Size,
         preserve_pet: bool,
     ) -> Result<Rect> {
+        self.agents_overview.view().rendered_threads.clear();
         self.transcript_view.image_protocol = self.prepare_frame_images(tui);
         if self.chat_widget.dot_room.is_some() {
             // Dot pixels come from the TUI even with a remote executor.
@@ -341,7 +345,11 @@ impl App {
         if let Some(pane) = self.threads.sidebars.get_mut(&self.sidebar_parent())
             && pane.visible_content().is_some()
         {
-            pane.sync_agent_rows(&self.threads.agent_navigation);
+            pane.sync_agent_rows(
+                self.threads
+                    .agents
+                    .get(self.thread_views.current().task_root),
+            );
         }
         let viewport: Rect = screen_size.into();
         let workspace = &mut self.agents_overview.workspace;
@@ -532,8 +540,7 @@ impl App {
             match &self.conversation_frame.sidebar {
                 Some(sidebar::SidebarLayout::Chat(panes)) => {
                     let watch_only = self.docked_agent().is_some_and(|(_, id)| {
-                        id == panes.passive_thread
-                            && self.threads.agent_navigation.is_parent_owned(id)
+                        id == panes.passive_thread && self.agents().is_parent_owned(id)
                     });
                     let local_workspace = self.check_local_image_workspace(panes.passive_thread);
                     let key = self.thread_view_key(panes.passive_thread);
@@ -945,8 +952,7 @@ impl App {
             return painted;
         }
         if self.docked_agent().is_some_and(|(_, id)| {
-            self.current_displayed_thread_id() == Some(id)
-                && self.threads.agent_navigation.is_parent_owned(id)
+            self.current_displayed_thread_id() == Some(id) && self.agents().is_parent_owned(id)
         }) && self.chat_widget.no_modal_or_popup_active()
             && !self.chat_widget.is_read_only_view()
         {
@@ -987,6 +993,17 @@ impl App {
                     ..
                 })
             );
+        let mut offer = (!unfocused && prompt_footer.is_none())
+            .then(|| self.model_offer(composer, /*owned*/ true))
+            .flatten();
+        let intro = offer.take_if(|o| !o.resumed);
+        let resumed = offer.filter(|_| prepared.composer_hint.is_none());
+        let compact = resumed
+            .as_ref()
+            .map(|offer| HyperlinkLine::from(offer.compact_hint()));
+        let hint = prepared.composer_hint.as_ref().or(compact.as_ref());
+        let rows = &mut self.agents_overview.cloud_rows;
+        let reader = preview_reader(rows, &self.thread_views, &self.config, &self.keymap.pager);
         let thread_view = self.thread_views.current_mut();
         let chat_widget = &thread_view.chat_widget;
         let view = &mut thread_view.transcript_view;
@@ -1050,7 +1067,7 @@ impl App {
                 // Keep the tip under the pointer when selection hints or copy feedback appear.
                 && prepared.turn_tip.is_none()
                 && chat_widget.no_modal_or_popup_active()
-                && view.composer_gap_has_content(transcript_width, prepared.composer_hint.as_ref(), now);
+                && view.composer_gap_has_content(transcript_width, hint, now);
         }
         // Refresh the hint using the rows just painted.
         let footer = prompt_footer
@@ -1079,6 +1096,21 @@ impl App {
             needs_redraw = false;
         }
         view.finish_collapse_layout(&thread_view.transcript_cells);
+        let mut welcome = None;
+        let mut welcome_tick = None;
+        let settings = &self.local_settings.tui;
+        let art = settings.animations && settings.effects.welcome && settings.effects.starfield;
+        if let Some(mut first) = intro
+            && let Some((action, delay)) = first.render(
+                view.remaining_area(),
+                frame.buffer,
+                art,
+                &chat_widget.empty_state_animation.borrow(),
+            )
+        {
+            welcome = Some((first, action));
+            welcome_tick = delay;
+        }
         let blossom_tick = chat_widget
             .empty_state_animation
             .borrow_mut()
@@ -1089,9 +1121,13 @@ impl App {
                     ..view.remaining_area()
                 },
                 frame.buffer,
-                composer,
+                composer.filter(|_| welcome.is_none() && settings.effects.welcome),
                 MotionMode::from_animations_enabled(self.local_settings.tui.animations),
             );
+        // Revocable history belongs only to this frame, never to scrollback or exports.
+        if let Some(reader) = reader {
+            reader.render_body(transcript_area, frame.buffer);
+        }
         bottom.render(bottom_area, frame.buffer);
         if let (Some(tip), Some(area)) = (completion_tip, completion_tip_area) {
             tip.render(area, frame.buffer);
@@ -1112,12 +1148,12 @@ impl App {
             })
         }
         .filter(|_| chat_widget.no_modal_or_popup_active());
-        let feedback_tick = view.render_composer_gap(
-            follow_area,
-            prepared.composer_hint.as_ref(),
-            frame.buffer,
-            now,
-        );
+        let feedback_tick = view.render_composer_gap(follow_area, hint, frame.buffer, now);
+        if let Some(offer) = resumed
+            && let Some(area) = view.rendered_composer_hint()
+        {
+            welcome = Some(offer.compact(area));
+        }
         let first_image = frame.image_placements.len();
         prepared.paint_foreground(frame, chat_widget, view, &bottom, bottom_area);
         let animating =
@@ -1126,6 +1162,8 @@ impl App {
         PaintedConversation {
             image_range: first_image..frame.image_placements.len(),
             bottom_area,
+            welcome,
+            welcome_tick,
             shown_tip: prepared
                 .turn_tip
                 .as_ref()
@@ -1157,7 +1195,14 @@ impl App {
             .filter(|_| hint_focus.is_active() && !self.transcript_view.has_active_interaction());
         let heading = back.map_or_else(
             || "Watch only".to_owned(),
-            |hint| format!("{} back to agents · Watch only", hint.display_label()),
+            |hint| {
+                let action = if self.has_sidebar_link_history() {
+                    "close"
+                } else {
+                    "back to agents"
+                };
+                format!("{} {action} · Watch only", hint.display_label())
+            },
         );
         Line::from(heading).dim().render(
             Rect {
@@ -1275,12 +1320,16 @@ impl App {
                 );
             }
         }
+        self.present_model_welcome(painted.welcome);
         if let Some(surface) = painted.shown_tip {
             self.threads.turn_tips.acknowledge(surface);
         }
         let frames = tui.frame_requester();
         if painted.needs_redraw {
             frames.schedule_frame();
+        }
+        if let Some(delay) = painted.welcome_tick.filter(|_| tui.is_terminal_focused()) {
+            frames.schedule_frame_in(delay);
         }
         for delay in painted.delayed_frames.into_iter().flatten() {
             frames.schedule_frame_in(delay);
@@ -1619,6 +1668,18 @@ impl App {
             })
         {
             return Ok(false);
+        }
+        let page = matches!(event, TuiEvent::Key(k) if k.kind != KeyEventKind::Release
+            && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown) && k.modifiers.is_empty());
+        let rows = &mut self.agents_overview.cloud_rows;
+        if (is_vertical_wheel || page)
+            && let Some(reader) =
+                preview_reader(rows, &self.thread_views, &self.config, &self.keymap.pager)
+            && (page
+                || matches!(event, TuiEvent::Mouse(m) if reader.content_area.contains((m.column, m.row).into())))
+        {
+            reader.handle_input(tui, event.clone());
+            return Ok(true);
         }
         let thread_view = self.thread_views.current_mut();
         let was_select_mode = thread_view.transcript_view.is_select_mode();

@@ -7881,7 +7881,12 @@ class AccountSessionWorkspace(BaseModel):
         populate_by_name=True,
     )
     account_id: Annotated[str, Field(alias="accountId")]
+    can_access_with_session: Annotated[bool | None, Field(alias="canAccessWithSession")] = None
     image_url: Annotated[str | None, Field(alias="imageUrl")] = None
+    is_deactivated: Annotated[bool | None, Field(alias="isDeactivated")] = False
+    is_fedramp_compliant_workspace: Annotated[
+        bool | None, Field(alias="isFedrampCompliantWorkspace")
+    ] = False
     kind: AccountSessionWorkspaceKind | None = None
     name: str | None = None
 
@@ -14768,7 +14773,7 @@ class ThreadTurnsListResponse(BaseModel):
         str | None,
         Field(
             alias="itemsRevision",
-            description='Opaque revision of the thread\'s persisted items. Only available with `itemsView: "notLoaded"`.\n\nTo reuse item pages across `thread/resume`, read this revision before fetching the items and again after both the item reads and resume finish. All three revisions, including the one returned by `thread/resume`, must be non-null and equal.\n\nAlways use fresh turn metadata. Only reuse items for the same range and output options.',
+            description="Opaque revision of the thread's persisted items. Available on `notLoaded` pages and eligible local experimental `summary` pages.\n\nTo reuse item pages across `thread/resume`, read this revision before fetching the items and again after both the item reads and resume finish. All three revisions, including the one returned by `thread/resume`, must be non-null and equal.\n\nThe same check permits reusing completed turns' summary items and saved records. Finish metadata continuations before the last read. Use fresh turn headers and cursors, and reuse records only for turns that remain completed. Require the same ordered turn IDs and output options.",
         ),
     ] = None
     next_cursor: Annotated[

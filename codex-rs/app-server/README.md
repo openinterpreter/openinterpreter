@@ -54,6 +54,16 @@ path lookup, so an external rename can replace a real directory between
 operations. After a lost response, retrying can create a second directory.
 Clients may fall back when the host explicitly rejects the method as unknown.
 
+# Rejoining a running thread
+
+After a successful `thread/resume`, app-server sends the reconnecting client an
+`item/started` for each unfinished item in the current turn missing from the response.
+These notifications arrive before new live events and include streamed assistant text
+and the latest 20,000 characters of command output.
+
+Replay is best effort. If a command is still running after its turn ends, you may
+receive output or `item/completed` for it without seeing `item/started` first.
+
 # Thread memory summary (experimental)
 
 `thread/memory/read` takes `{threadId}` for a loaded thread and returns
@@ -218,9 +228,9 @@ Refresh the list after reconnecting to recover changes missed while disconnected
 
 # Deferred images (experimental)
 
-Clients with `experimentalApi` can set `deferImages: true` on
-`thread/items/list` or paginated `thread/turns/list` summaries. An `imageRef` can
-replace an inline `url` or `result`. Images stay inline on NFS.
+Clients with `experimentalApi` can set `deferImages: true` on `thread/items/list`,
+`thread/items/read`, or paginated `thread/turns/list` summaries. An `imageRef`
+can replace an inline `url` or `result`. Images stay inline on NFS.
 Omitting the flag or sending `false` keeps the usual inline response.
 File IDs, remote URLs and local paths stay unchanged.
 
@@ -1145,7 +1155,8 @@ pages with the returned opaque string `nextCursor`; response fields and
 `backwardsCursor` semantics are unchanged.
 
 Experimental clients can request `"deferOutput": {"commandExecution": true, "mcpToolCall": true}`
-with a `turnId`. Each option applies independently to items with a recorded
+on `thread/items/list` with a `turnId` or on `thread/items/read`. These options
+can be combined with `deferImages`. Each applies independently to items with a recorded
 completion time and defaults to false. The server ignores unknown options.
 
 - `commandExecution` returns `item.aggregatedOutput: null` for a successful command with
@@ -1158,17 +1169,33 @@ completion time and defaults to false. The server ignores unknown options.
   The built-in `codex_app` server also keeps its results inline because Desktop
   renders those calls as native tools, including terminal reads.
 
-Both forms set `outputDeferred: true`. Use `thread/items/read` with the turn
-and item ID to retrieve the saved output. For MCP results over the 64 KiB
-history limit, this returns the bounded preview saved at completion.
+Both forms set `outputDeferred: true`. To retrieve the saved output, call
+`thread/items/read` with the turn and item IDs and omit `deferOutput`.
+For MCP results over the 64 KiB history limit, this returns the bounded
+preview saved at completion.
 
-## Workspace switching (experimental)
+## Saved accounts and workspace switching (experimental)
 
-For a managed ChatGPT login, `accountSession/list` returns an opaque
-`sessionId` for that login and its selected workspace. Set
-`refreshWorkspaceMetadata` to fetch the user's memberships.
+The `accountSession/list`, `accountSession/add`, and `accountSession/switch` methods require the connection's `experimentalApi`
+capability. This capability is independent of a client's feature rollout policy.
+Clients must enforce that policy at their request dispatch boundary as well as in
+their UI; the app-server does not evaluate a desktop rollout gate. Other clients
+that explicitly enable experimental APIs can call these methods subject to the
+same authentication, membership, and account-policy checks.
 
-Call `accountSession/switch` with that `sessionId` and the target workspace's
+For managed ChatGPT logins, `accountSession/list` returns opaque `sessionId`
+values, display metadata, the selected workspace for each saved user, and
+`activeSessionId`. Set `refreshWorkspaceMetadata` to fetch the active user's memberships.
+The server does not yet advertise the complete saved-account management contract.
+API-key auth, external auth and signed-out sessions cannot add a login.
+
+Call `accountSession/add` with `{}` to authorize a
+second user in the browser while keeping the current user active. The response
+contains `loginId` and `authUrl`; correlate `account/login/completed` with that
+login ID and check `success` before refreshing the list. Add never switches users; `switchToAddedAccount: true` is rejected. Duplicate and third users
+are rejected; delayed callbacks cannot replace a fresh sign-in of their initiator.
+
+Switching is still limited to the active login. Call `accountSession/switch` with its `sessionId` and the target workspace's
 `accountId`. Core checks the membership, stops loaded threads, exchanges the
 session token and validates the new workspace's routing. Clients receive
 `thread/closed` for unloaded threads and `account/updated` after a successful
@@ -1184,6 +1211,20 @@ that URL and wait for `account/login/completed`. The browser can reuse an
 existing SSO session. Core accepts the callback only for the requesting login
 and target workspace. Cancel through `account/login/cancel` to keep the current
 workspace. Government workspaces require a separate sign-in.
+
+Ordinary `account/logout` signs out all logins.
+
+Desktop publishes `chatgpt_account_switching` for the active user through
+`experimentalFeature/enablement/set`. Core writes the original credential
+format until a second managed ChatGPT login is added. The active credential
+stays at the root and the other login goes in `other_sessions`.
+
+An explicit false hides the second login. The next desktop sign-in or refresh
+writes only the active credential. A standalone CLI refresh preserves both.
+Older clients can read the active credential and may discard the second login
+on refresh. API key sign-in replaces the record. Full logout removes both
+logins even with switching disabled. Export only the active credential to
+another host.
 
 # Model provider configuration
 

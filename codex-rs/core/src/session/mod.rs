@@ -12,6 +12,7 @@ use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -639,6 +640,52 @@ pub(crate) fn resolve_multi_agent_version(
             // Threads created before runtime metadata existed keep the legacy V1 tool surface.
             InitialHistory::Resumed(_) | InitialHistory::Forked(_) => Some(MultiAgentVersion::V1),
         })
+}
+
+// A resumed thread can reuse an internal turn ID. Identify each capture independently.
+struct PreparationId(Uuid);
+
+impl PreparationId {
+    fn reserve(turn: &TurnContext) -> Option<Uuid> {
+        // Startup and restore prewarm have a separate startup phase and no response turn.
+        (turn.sub_id != INITIAL_SUBMIT_ID).then(Uuid::now_v7)
+    }
+}
+
+// Attach the slot before timing selection so an extension-store lock wait counts as preparation.
+type PendingPreparation = std::sync::OnceLock<DeferredPreparation>;
+
+struct DeferredPreparation {
+    id: Uuid,
+    timing: StepPreparationTiming,
+    available: Instant,
+}
+
+impl DeferredPreparation {
+    fn summary(&self, selected: Instant, finished: Instant) -> (u64, [u64; 4]) {
+        // Include the same retention work as a regular capture, excluding only
+        // the interval during which the prepared candidate was awaiting selection.
+        let deferred = selected.duration_since(self.available);
+        (
+            deferred.as_micros() as u64,
+            self.timing.offsets(finished - deferred),
+        )
+    }
+}
+
+// The two branches overlap. All offsets share one monotonic origin.
+struct StepPreparationTiming {
+    started: Instant,
+    instructions: Instant,
+    tools: Instant,
+    joined: Instant,
+}
+
+impl StepPreparationTiming {
+    fn offsets(&self, end: Instant) -> [u64; 4] {
+        [self.instructions, self.tools, self.joined, end]
+            .map(|at| at.duration_since(self.started).as_micros() as u64)
+    }
 }
 
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
@@ -4427,6 +4474,7 @@ impl Session {
             .map(|envelope| envelope.item.clone())
             .collect::<Vec<_>>();
         let mut review_write = None;
+        let mut pending_handoff = None;
         {
             let mut state = self.state.lock().await;
             let pending_orders = turn_context
@@ -4462,7 +4510,7 @@ impl Session {
                         });
                 }
             }
-            if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
+            if let Some(RealtimeRecord::Handoff(prepared)) = realtime {
                 let envelope = if let Some(cached) = &prepared.cached_envelope {
                     cached.clone()
                 } else {
@@ -4473,7 +4521,7 @@ impl Session {
                     };
                     envelope.clone()
                 };
-                let envelope = self
+                let (envelope, guard) = self
                     .record_realtime_handoff_input(
                         &mut state,
                         &turn_context.sub_id,
@@ -4483,6 +4531,7 @@ impl Session {
                         policy,
                     )
                     .await?;
+                pending_handoff = Some((prepared, guard));
                 response_items = vec![envelope.item.clone()];
                 items = vec![envelope];
             } else if matches!(&realtime, Some(RealtimeRecord::Chunk)) {
@@ -4532,8 +4581,9 @@ impl Session {
                     metadata: image,
                 });
         }
-        if let Some(RealtimeRecord::Handoff(prepared)) = &realtime {
-            self.finish_realtime_handoff(prepared, &items[0]).await;
+        if let Some((prepared, guard)) = pending_handoff {
+            self.finish_realtime_handoff(prepared, &items[0], guard)
+                .await;
         } else if !matches!(&realtime, Some(RealtimeRecord::Chunk)) {
             let settings_guard = if !prepare_before_recording
                 && has_user_turn_boundary
@@ -4624,8 +4674,18 @@ impl Session {
         }
     }
 
-    /// Retains the step captured for execution.
+    /// Retains a selected candidate for the matching active turn, if any.
     pub(crate) async fn set_last_known_step_context(&self, step_context: &Arc<StepContext>) {
+        self.retain_step_context(step_context, /*immediate*/ None)
+            .await;
+    }
+
+    async fn retain_step_context(
+        &self,
+        step_context: &Arc<StepContext>,
+        immediate: Option<(Uuid, &StepPreparationTiming)>,
+    ) {
+        let selected = Instant::now();
         let turn_state = {
             let active_turn = self.active_turn.lock().await;
             active_turn.as_ref().and_then(|active_turn| {
@@ -4636,9 +4696,34 @@ impl Session {
                     .map(|_| Arc::clone(&active_turn.turn_state))
             })
         };
+        let retained = turn_state.is_some();
         if let Some(turn_state) = turn_state {
             turn_state.lock().await.last_known_step_context = Some(Arc::clone(step_context));
         }
+        let finished = Instant::now();
+        let (preparation_id, deferred_us, offsets) = if let Some((id, timing)) = immediate {
+            (id, None, timing.offsets(finished))
+        } else if let Some(slot) = step_context.extension_data.remove::<PendingPreparation>()
+            && let Some(pending) = slot.get()
+        {
+            let (delay, offsets) = pending.summary(selected, finished);
+            (pending.id, Some(delay), offsets)
+        } else {
+            return;
+        };
+        let [instructions_us, tools_us, joined_us, resumed_us] = offsets;
+        info!(
+            thread_id = %self.thread_id,
+            turn_id = %step_context.turn.sub_id,
+            %preparation_id,
+            retained,
+            instructions_us,
+            tools_us,
+            joined_us,
+            resumed_us,
+            deferred_us,
+            "step_preparation_us"
+        );
     }
 
     /// Captures one request-scoped view of dynamic state and retains it for the active turn.
@@ -4668,15 +4753,18 @@ impl Session {
         required_servers: &[String],
         required_plugins: &HashSet<String>,
     ) -> CodexResult<Arc<StepContext>> {
-        let step_context = self
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step_context, timing) = self
             .capture_step_context_inner(
                 turn_context,
                 cancellation_token,
                 required_servers,
                 required_plugins,
+                preparation_id,
             )
             .await?;
-        self.set_last_known_step_context(&step_context).await;
+        self.retain_step_context(&step_context, preparation_id.map(|id| (id, &timing)))
+            .await;
         Ok(step_context)
     }
 
@@ -4687,13 +4775,39 @@ impl Session {
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
     ) -> CodexResult<Arc<StepContext>> {
-        self.capture_step_context_inner(
-            turn_context,
-            cancellation_token,
-            /*required_servers*/ &[],
-            /*required_plugins*/ &HashSet::new(),
-        )
-        .await
+        let preparation_id = PreparationId::reserve(&turn_context);
+        let (step, timing) = self
+            .capture_step_context_inner(
+                turn_context,
+                cancellation_token,
+                /*required_servers*/ &[],
+                /*required_plugins*/ &HashSet::new(),
+                preparation_id,
+            )
+            .await?;
+        if let Some(id) = preparation_id {
+            // A window reset can use the candidate without retaining it for a model request.
+            let slot = step.extension_data.get_or_init(PendingPreparation::new);
+            let [instructions_us, tools_us, joined_us, prepared_us] =
+                timing.offsets(Instant::now());
+            info!(
+                thread_id = %self.thread_id,
+                turn_id = %step.turn.sub_id,
+                preparation_id = %id,
+                instructions_us,
+                tools_us,
+                joined_us,
+                prepared_us,
+                "candidate_preparation_us"
+            );
+            slot.get_or_init(|| DeferredPreparation {
+                id,
+                timing,
+                // A synchronous log write is still preparation, not selection delay.
+                available: Instant::now(),
+            });
+        }
+        Ok(step)
     }
 
     fn inherits_root_service_tier(&self, turn_context: &TurnContext) -> bool {
@@ -4719,14 +4833,24 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "step settings and environments require active_turn then state; cloud snapshots require the catalog publication lock"
     )]
-    #[tracing::instrument(name = "step_context.capture", level = "info", skip_all)]
+    #[tracing::instrument(
+        name = "step_context.capture",
+        level = "info",
+        skip_all,
+        fields(
+            thread_id = %self.thread_id,
+            turn_id = %turn_context.sub_id,
+            preparation_id = preparation_id.map(tracing::field::display)
+        )
+    )]
     async fn capture_step_context_inner(
         self: &Arc<Self>,
         turn_context: Arc<TurnContext>,
         cancellation_token: &CancellationToken,
         required_servers: &[String],
         required_plugins: &HashSet<String>,
-    ) -> CodexResult<Arc<StepContext>> {
+        preparation_id: Option<Uuid>,
+    ) -> CodexResult<(Arc<StepContext>, StepPreparationTiming)> {
         // Read the step's model and record its environments together so an update cannot split them.
         // Match apply_turn_settings and activate_turn_environments: active_turn before state.
         // Wait for executor startup below, after releasing both locks.
@@ -4778,6 +4902,7 @@ impl Session {
         let environments = environments.or_cancel(cancellation_token).await?;
         let inherited_environments = inherited_environments.unwrap_or_else(|| environments.clone());
         // Keep both preparation futures off caller stacks while they are live together.
+        let started = Instant::now();
         let load_agents_md = Box::pin(async {
             let (loaded_agents_md, warnings) = self
                 .services
@@ -4786,7 +4911,7 @@ impl Session {
                 .or_cancel(cancellation_token)
                 .await?;
             self.emit_instruction_warnings(warnings).await;
-            loaded_agents_md
+            loaded_agents_md.map(|docs| (docs, Instant::now()))
         });
         let prepare_tools = Box::pin(async {
             let selected_capability_roots = self
@@ -4829,6 +4954,12 @@ impl Session {
             extension_data.insert(Arc::clone(&dynamic_tools));
             // Standalone and hosted search must use the same turn-scoped permission mode.
             extension_data.insert(turn_context.config.web_search_mode.value());
+            if let Some(catalog) = turn_context
+                .extension_data
+                .get::<codex_utils_plugins::PluginIndex>()
+            {
+                extension_data.insert_arc(catalog);
+            }
             if turn_context.config.use_search_mcp == Some(true) {
                 extension_data.insert(codex_api::SearchMcpSettings {
                     allowed_domains: turn_context
@@ -4868,6 +4999,9 @@ impl Session {
                         .config
                         .features
                         .enabled(Feature::SkillCatalogDeltas)
+                        || turn_context
+                            .config
+                            .uses_grouped_skill_catalog(&settings.model_info)
                     {
                         extension_data.insert(grants);
                     }
@@ -5030,19 +5164,26 @@ impl Session {
                 &dynamic_tools,
             )
             .await?;
-            Ok::<_, CodexErr>((executor_hook_sources, mcp, tool_router, extension_data))
+            Ok::<_, CodexErr>((
+                executor_hook_sources,
+                mcp,
+                tool_router,
+                extension_data,
+                Instant::now(),
+            ))
         });
         // Tool discovery can stall behind the same instruction read. Only instruction errors
         // can short-circuit so tool failures and cancellation still allow warnings to be delivered.
-        let (loaded_agents_md, prepared_tools) = tokio::try_join!(
+        let ((loaded_agents_md, instructions), prepared_tools) = tokio::try_join!(
             load_agents_md,
             prepare_tools.or_cancel(cancellation_token).map(Ok),
         )?;
+        let joined = Instant::now();
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
-        Ok(Arc::new(StepContext {
+        let (executor_hook_sources, mcp, tool_router, extension_data, tools) = prepared_tools??;
+        let step = Arc::new(StepContext {
             active_collaboration_mode,
             sampled_through_sequence: None,
             native_realtime_origin: Default::default(),
@@ -5068,7 +5209,17 @@ impl Session {
             mcp,
             tool_router,
             loaded_agents_md,
-        }))
+        });
+        if let Some(id) = preparation_id {
+            step.extension_data.insert(PreparationId(id));
+        }
+        let timing = StepPreparationTiming {
+            started,
+            instructions,
+            tools,
+            joined,
+        };
+        Ok((step, timing))
     }
 
     /// Builds the same history item whether the recipient is live or has been evicted.
@@ -5632,6 +5783,7 @@ impl Session {
                 .contribute_thread_context(
                     &self.services.session_extension_data,
                     &self.services.thread_extension_data,
+                    &step_context.extension_data,
                 )
                 .await
             {
@@ -6017,23 +6169,31 @@ impl Session {
     /// Compaction also establishes that reference when it installs full initial context
     /// into replacement history. Live world-state changes may
     /// independently advance their in-memory baseline within a turn.
+    ///
+    /// With `with_input`, record AGENTS.md and its grouped environment context
+    /// after the accepted submission's additional context.
     #[instrument(level = "trace", skip_all)]
-    pub(crate) async fn record_context_updates_and_set_reference_context_item(
+    pub(crate) async fn record_step_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Arc<WorldState>> {
         let previous = loop {
             if let Some(previous) = self.reference_context_item().await {
                 break previous;
             }
-            if let Some(world_state) = self.try_publish_initial_context(step_context).await? {
+            if let Some(world_state) = self
+                .try_publish_initial_context(step_context, with_input)
+                .await?
+            {
                 return Ok(world_state);
             }
             // Another publisher installed the prefix. Render this turn against its baseline.
         };
-        let world_state = self
+        let mut world_state = self
             .build_world_state_for_step(step_context, /*new_window*/ false)
             .await?;
+        world_state.with_input = with_input;
         let (snapshot, mut fragments, world_state_item) = self
             .state
             .lock()
@@ -6041,7 +6201,9 @@ impl Session {
             .history
             .render_step_world_state(&world_state);
         world_state.resolve_host_roster(&mut fragments).await;
+        world_state.prepare_input_roster().await;
         let items = crate::context_manager::updates::merge_world_state_updates(fragments);
+        let world_state = Self::share_step_context(step_context, world_state);
         self.state
             .lock()
             .await
@@ -6049,7 +6211,7 @@ impl Session {
             .set_world_state_baseline(snapshot);
         self.publish_step_context(step_context, items, world_state_item, Some(&previous))
             .await;
-        Ok(Arc::new(world_state))
+        Ok(world_state)
     }
 
     /// Render before acquiring the publication permit so extension and host reads can progress concurrently.
@@ -6057,13 +6219,16 @@ impl Session {
     async fn try_publish_initial_context(
         &self,
         step_context: &StepContext,
+        with_input: bool,
     ) -> CodexResult<Option<Arc<WorldState>>> {
-        let world_state = self
+        let mut world_state = self
             .build_world_state_for_step(step_context, /*new_window*/ true)
             .await?;
+        world_state.with_input = with_input;
         let (updates, snapshot) = self
             .build_initial_context_with_world_state(step_context, &world_state)
             .await;
+        world_state.prepare_input_roster().await;
         let _permit = self
             .initial_context_publication
             .acquire()
@@ -6072,6 +6237,7 @@ impl Session {
         if self.reference_context_item().await.is_some() {
             return Ok(None);
         }
+        let world_state = Self::share_step_context(step_context, world_state);
         let mut items = crate::context_manager::updates::merge_world_state_updates(updates);
         {
             let mut state = self.state.lock().await;
@@ -6088,7 +6254,16 @@ impl Session {
             /*previous*/ None,
         )
         .await;
-        Ok(Some(Arc::new(world_state)))
+        Ok(Some(world_state))
+    }
+
+    fn share_step_context(step: &StepContext, mut state: WorldState) -> Arc<WorldState> {
+        let with_input = std::mem::take(&mut state.with_input);
+        let state = Arc::new(state);
+        if with_input {
+            step.turn.extension_data.insert_arc(Arc::clone(&state));
+        }
+        state
     }
 
     async fn publish_step_context(

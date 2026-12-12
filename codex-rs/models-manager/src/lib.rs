@@ -40,11 +40,20 @@ pub fn client_version_to_whole() -> String {
 mod compatibility_tests {
     #[test]
     fn gpt_6_2_sol_is_listed_and_covered_by_the_catalog_profile() {
+        assert_listed_and_covered("gpt-6.2-sol", "0.166.0");
+    }
+
+    #[test]
+    fn gpt_6_3_astra_is_listed_and_covered_by_the_catalog_profile() {
+        assert_listed_and_covered("gpt-6.3-astra", "0.177.0");
+    }
+
+    fn assert_listed_and_covered(slug: &str, expected_minimum: &str) {
         let catalog = super::bundled_models_response().expect("bundled model catalog");
         let matches = catalog
             .models
             .iter()
-            .filter(|model| model.slug == "gpt-6.2-sol")
+            .filter(|model| model.slug == slug)
             .collect::<Vec<_>>();
         assert_eq!(matches.len(), 1);
         let model = matches[0];
@@ -60,10 +69,10 @@ mod compatibility_tests {
             .as_array()
             .expect("model metadata list")
             .iter()
-            .find(|model| model["slug"] == "gpt-6.2-sol")
+            .find(|model| model["slug"] == slug)
             .and_then(|model| model["minimal_client_version"].as_str())
             .expect("minimum client version");
-        assert_eq!(minimum, "0.166.0");
+        assert_eq!(minimum, expected_minimum);
         let parts = |value: &str| {
             value
                 .split('.')

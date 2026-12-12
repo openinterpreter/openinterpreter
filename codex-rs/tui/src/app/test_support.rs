@@ -5,6 +5,7 @@
 //! app-owned behavior.
 //! Return the large fixture on the heap so async scenarios do not embed it in their stack frames.
 
+pub(crate) use super::dots::connect_with_stable_fixture_login;
 use super::owned_transcript::tests::buffer_text;
 use super::*;
 use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
@@ -68,6 +69,33 @@ impl App {
             self.bind_thread_view(Some(thread_id));
             self.thread_views.detach();
         }
+    }
+
+    pub(super) fn visible_sidebar_tab(&self) -> Option<crate::sidebar_tab_strip::SidebarTab> {
+        self.sidebar()?.visible_content()?.tab()
+    }
+
+    pub(super) async fn open_preview(
+        &mut self,
+        tui: &mut tui::Tui,
+        server: &mut AppServerSession,
+        name: &str,
+    ) -> Result<crate::sidebar_tab_strip::SidebarTab> {
+        let source = self
+            .current_displayed_thread_id()
+            .expect("displayed thread");
+        let path = codex_utils_path_uri::PathUri::from_abs_path(&self.config.cwd.join(name));
+        boxed_future!(self.open_resolved_document(
+            tui,
+            server,
+            source,
+            codex_app_server_client::AppServerPath::from_app_server(name),
+            path,
+            /*location*/ None,
+            /*focus*/ true,
+        ))
+        .await?;
+        Ok(self.visible_sidebar_tab().expect("focused document"))
     }
 
     pub(super) fn configure_test_thread(&mut self, thread_id: ThreadId) {
@@ -143,6 +171,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         backend_registry: Default::default(),
         local_settings: chat_widget.local_settings.clone(),
         app_event_tx,
+        model_offers: Default::default(),
         thread_views: ThreadViews::new(Default::default(), chat_widget),
         workspace_command_runner: None,
         backend_preference_context: backend_selection::BackendPreferenceContext::new(
@@ -203,10 +232,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         pane_resize: None,
         passive_link_drag: None,
         sidebar_press: None,
-        primary_thread_id: None,
-        last_subagent_backfill_attempt: None,
-        primary_session_configured: None,
-        pending_primary_events: VecDeque::new(),
         dynamic_tool_status_updates: tokio::sync::broadcast::channel(/*capacity*/ 64).0,
         pending_startup_thread_start: false,
         pending_server_version_notice: None,

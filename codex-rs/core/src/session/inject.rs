@@ -82,7 +82,8 @@ impl Session {
                 // Hosted children share the root's session ID without native lineage.
                 matches!(&self.agent_runtime, AgentRuntimeServices::Host(_))
                     && self.session_id() == SessionId::from(self.thread_id())
-                    && self.has_outstanding_durable_sleep()
+                    && (self.enabled(Feature::WakeOnAgentMessages)
+                        || self.has_outstanding_durable_sleep())
             } else {
                 self.multi_agent_version()
                     .is_some_and(MultiAgentVersion::uses_v2_runtime)
@@ -126,7 +127,8 @@ impl Session {
             let step = self
                 .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
                 .await?;
-            self.try_publish_initial_context(step.as_ref()).await?;
+            self.try_publish_initial_context(step.as_ref(), /*with_input*/ false)
+                .await?;
         }
         Ok(turn)
     }
@@ -254,7 +256,15 @@ impl Session {
             }
             return Ok(0);
         }
-        if let Some(active_turn) = active.as_mut().filter(|turn| turn.finishing.is_none()) {
+        // Keep hosted input with the mail that triggered this wake until a task
+        // owns it. Other reservations can already have earlier input queued.
+        let waking_for_mail = hosted
+            && active
+                .as_ref()
+                .is_some_and(|turn| turn.from_recorded_mail && turn.task.is_none());
+        if !waking_for_mail
+            && let Some(active_turn) = active.as_mut().filter(|turn| turn.finishing.is_none())
+        {
             self.input_queue
                 .extend_pending_input_and_notify_for_turn_state(
                     active_turn.turn_state.as_ref(),

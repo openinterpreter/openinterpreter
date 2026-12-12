@@ -74,7 +74,7 @@ pub(super) async fn resume_displayed_thread(
     app_server: &mut AppServerSession,
     thread_id: ThreadId,
 ) {
-    if app.primary_thread_id != Some(thread_id) {
+    if app.root_thread_id() != Some(thread_id) {
         if let Some(channel) = app.threads.thread_event_channels.get_mut(&thread_id) {
             channel.archived = false;
         }
@@ -87,9 +87,9 @@ pub(super) async fn resume_displayed_thread(
     let target = SessionTarget {
         backend_id: app_server.backend_id(),
         path: app
-            .primary_session_configured
-            .as_ref()
-            .and_then(|session| session.rollout_path.clone()),
+            .root_session()
+            .await
+            .and_then(|session| session.rollout_path),
         thread_id,
         cwd: None,
         history_mode: None,

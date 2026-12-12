@@ -111,8 +111,17 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
     let issuer = command("issuer-token")?;
     assert!(command("issuer-token").is_err());
     let sibling = command("sibling-token")?;
-    let file = prepare_file(&issuer, &route).await?.expect("masked file");
-    let placeholder = std::str::from_utf8(&file)?;
+    let file = issuer
+        .prepare_credential_file(
+            format!("{PASSWORD}\r\n").as_bytes(),
+            WholeFile,
+            std::slice::from_ref(&route),
+        )
+        .await?
+        .expect("masked file");
+    let placeholder = std::str::from_utf8(&file)?
+        .strip_suffix("\r\n")
+        .expect("the masked file retains its line ending");
     assert_ne!(placeholder, PASSWORD);
     let masked = basic(placeholder);
     let real = basic(PASSWORD);
@@ -195,6 +204,11 @@ async fn only_the_issuing_command_can_redeem_a_file_placeholder() -> Result<()> 
             attributed_tunnel(proxy_addr, "fresh-token", &authority, &client).await?;
         check(&mut after_reload, "/private", &current, &real).await?;
         check(&mut before_reload, "/private", &current, &current).await?;
+        let peer = command("peer-token")?;
+        fresh.revoke_credential_files();
+        assert!(prepare_file(&fresh, &route).await.is_err());
+        assert!(prepare_file(&peer, &route).await?.is_some());
+        check(&mut after_reload, "/private", &current, &current).await?;
         anyhow::Ok(())
     };
     tokio::pin!(requests);

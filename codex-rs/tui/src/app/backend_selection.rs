@@ -32,7 +32,7 @@ impl App {
         let Some((owner, thread_id)) = self.threads.overview.unused_startup_thread else {
             return;
         };
-        if self.primary_thread_id.is_none_or(|id| id == thread_id)
+        if self.root_thread_id().is_none_or(|id| id == thread_id)
             || self.agents_overview.pending_pin_change.is_some()
             || self.threads.overview.removed_threads.contains(&thread_id)
         {
@@ -453,7 +453,7 @@ impl App {
             && self.current_displayed_thread_id() == Some(destination_thread)
         {
             destination.move_staged_cloud_settings(source.thread_id, destination_thread);
-            self.chat_widget.sync_service_tier_commands();
+            self.chat_widget.sync_model_commands();
             self.chat_widget.refresh_status_surfaces();
         }
         if !backends.session_at_mut(slot).uses_remote_workspace()
@@ -493,6 +493,12 @@ impl App {
                     .blank_sessions
                     .contains_key(&thread_id)
             {
+                let source = outgoing_owner.thread(thread_id);
+                let center = &self.agents_overview;
+                if center.cloud_rows.contains(source) {
+                    center.view().rendered_threads.retain(|k| *k != source);
+                    self.update_cloud_rows(tui, backends);
+                }
                 let outgoing = backends.session_at_mut(outgoing_slot);
                 self.cancel_cloud_inventory_refresh(outgoing).await;
                 match self.unsubscribe_idle_thread(outgoing, thread_id).await {

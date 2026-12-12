@@ -21,6 +21,7 @@ use super::agents_overview_discovery::is_visible_in_agents_overview;
 use super::agents_overview_view::AgentsOverviewGroup;
 use super::agents_overview_view::AgentsOverviewRow;
 use super::agents_overview_view::AgentsOverviewView;
+use super::agents_overview_view::AgentsOverviewViewState;
 use super::app_server_requests::BufferedServerRequest;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
@@ -75,6 +76,11 @@ pub(super) struct OverviewThreads {
 }
 
 impl OverviewThreads {
+    pub(super) fn listed(&self, id: ThreadId) -> Option<&Thread> {
+        let row = self.threads.get(&id).and_then(Option::as_ref);
+        row.or_else(|| self.search_matches.get(&id))
+    }
+
     pub(super) fn is_unused_startup(&self, id: ThreadId) -> bool {
         self.unused_startup_thread
             .is_some_and(|(_, startup)| startup == id)
@@ -100,6 +106,7 @@ impl OverviewThreads {
 
 #[derive(Default)]
 pub(super) struct AgentsOverviewState {
+    pub(super) cloud_rows: super::cloud_rows::CloudRows,
     pub(super) workspace: super::conversation_workspace::Workspace,
     pub(super) cloud_previews: super::agents_overview_preload::CloudPreviews,
     pub(super) cloud_open: Option<Box<super::cloud_open::CloudOpen>>,
@@ -135,6 +142,11 @@ pub(super) struct AgentsOverviewState {
 }
 
 impl AgentsOverviewState {
+    pub(super) fn view(&self) -> std::sync::MutexGuard<'_, AgentsOverviewViewState> {
+        let lock = self.view_state.lock();
+        lock.unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(super) fn cloud_refresh_pending(&self, owner: BackendId) -> bool {
         (self.active_refresh_recent && self.active_refresh.is_some_and(|(_, id)| id == owner))
             || self
@@ -501,6 +513,7 @@ impl App {
         let selected = self.selected_backend_id();
         let overview = &mut self.agents_overview;
         overview.cloud_previews.clear();
+        overview.cloud_rows.clear_previews();
         if let Some(opening) = &mut overview.cloud_open {
             opening.preview = None;
         }
@@ -803,7 +816,7 @@ impl App {
                 thread: root.clone(),
                 thread_id,
                 group,
-                is_current: self.primary_thread_id == Some(thread_id),
+                is_current: self.root_thread_id() == Some(thread_id),
                 has_voice: voice_session == Some(&root.session_id),
             });
         }
@@ -878,6 +891,7 @@ impl App {
 
     pub(super) fn viewing_overview_thread(&self, thread_id: ThreadId) -> bool {
         self.current_displayed_thread_id() == Some(thread_id)
+            && !self.chat_widget.cloud_connection_pending()
             && (!self.thread_unavailable(thread_id) || self.chat_widget.is_read_only_view())
     }
 
@@ -973,7 +987,7 @@ impl App {
         if self.reject_pending_permission_root_switch() {
             return Ok(AppRunControl::Continue);
         }
-        if !is_new_session && self.primary_thread_id != Some(root_thread_id) {
+        if !is_new_session && self.root_thread_id() != Some(root_thread_id) {
             let key = app_server.backend_id().thread(root_thread_id);
             if let Some(control) = self
                 .select_loaded_root(tui, app_server, key, /*from_picker*/ false)
@@ -993,13 +1007,12 @@ impl App {
         let mut restored_blank_session = false;
         let mut resumed_mode = None;
         let mut provider_resume_checked = false;
-        if self.primary_thread_id != Some(root_thread_id) || refresh_archive {
+        if self.root_thread_id() != Some(root_thread_id) || refresh_archive {
             let previous_displayed_thread_id = self.current_displayed_thread_id();
             let mut previous_thread_ids =
                 Vec::from_iter(self.threads.thread_event_channels.keys().copied());
             previous_thread_ids.extend(
-                self.threads
-                    .agent_navigation
+                self.agents()
                     .tracked_thread_ids()
                     .into_iter()
                     .filter(|thread_id| {
@@ -1035,8 +1048,7 @@ impl App {
                         previous_pending_requests.push((*thread_id, requests));
                     }
                 } else if self
-                    .threads
-                    .agent_navigation
+                    .agents()
                     .get(thread_id)
                     .is_some_and(|entry| entry.is_running)
                 {
@@ -1410,6 +1422,7 @@ impl App {
                 .await;
         }
         if !read_only && !is_new_session && !self.chat_widget.fork_in_progress {
+            self.resume_welcome(app_server, root_thread_id).await;
             self.maybe_prompt_resume_paused_goal_after_resume(app_server, root_thread_id)
                 .await;
         }
@@ -1455,13 +1468,12 @@ impl App {
         root_thread_id: ThreadId,
     ) {
         self.restore_parked_agents(app_server.backend_id().thread(root_thread_id));
+        let agents = self.threads.agents.get(self.task_root);
         let requests = self
             .threads
             .overview
             .dispatched_requests
-            .extract_if(|id, _| {
-                *id == root_thread_id || self.threads.agent_navigation.get(id).is_some()
-            })
+            .extract_if(|id, _| *id == root_thread_id || agents.get(id).is_some())
             .flat_map(|(_, requests)| requests)
             .collect::<Vec<_>>();
         for request in requests {
@@ -1592,7 +1604,7 @@ impl App {
                     &self.environment_manager,
                     &defaults,
                 );
-                Some(defaults.config)
+                Some(defaults)
             }
             Ok(None) => None,
             Err(error) => {
@@ -1609,7 +1621,8 @@ impl App {
             self.add_agents_overview_error(format!("{error:#}"));
             return None;
         }
-        let choices = self.new_session_execution(&mut config, app_server, defaults.as_ref());
+        let choices =
+            self.new_session_execution(&mut config, app_server, &local_settings, defaults.as_ref());
         Some((config, local_settings, remote_cwd, choices))
     }
 

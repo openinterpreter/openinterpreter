@@ -99,12 +99,22 @@ impl ChatWidget {
             && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
     }
 
-    pub(crate) fn sync_service_tier_commands(&mut self) {
+    pub(crate) fn sync_model_commands(&mut self) {
+        self.bottom_pane
+            .set_persistent_command_description(self.persistent_command_description());
+        self.refresh_goal_status_indicator_for_time_tick();
         let commands = self.current_model_service_tier_commands();
         self.bottom_pane
             .set_service_tier_commands_enabled(!commands.is_empty());
         let mut speeds = crate::slash_command_settings::ModelSpeeds::new();
-        let (selected_model, _) = self.selected_model_and_effort();
+        let (selected_model, effort) = self.selected_model_and_effort();
+        // All selection paths, including shortcuts and staged Cloud choices, refresh here.
+        if let Some(effort) = effort
+            && effort != ReasoningEffort::Persistent
+        {
+            self.effort_before_persistent
+                .insert(self.persistent_effort_mode(), effort);
+        }
         for model in self.model_catalog.models() {
             let tiers: Vec<_> = self
                 .model_speed_tiers(model)
@@ -168,6 +178,15 @@ impl ChatWidget {
         )
     }
 
+    // Cloud stages one selection per thread, shared across collaboration modes.
+    pub(super) fn persistent_effort_mode(&self) -> super::ModeKind {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            super::ModeKind::Default
+        } else {
+            self.active_mode_kind()
+        }
+    }
+
     pub(super) fn selected_model_and_effort(&self) -> (String, Option<ReasoningEffort>) {
         self.thread_id
             .and_then(|id| self.pending_cloud_turn_settings.as_ref()?.model(id))
@@ -188,12 +207,16 @@ impl ChatWidget {
                 .clone_from(&self.config.service_tier);
             return;
         }
-        self.effective_service_tier = service_tier_resolution::effective_service_tier(
+        self.effective_service_tier = self.service_tier_for(self.current_model());
+    }
+
+    pub(crate) fn service_tier_for(&self, model: &str) -> Option<String> {
+        service_tier_resolution::effective_service_tier(
             self.config.service_tier.as_deref(),
             self.local_settings.notices.fast_default_opt_out,
             self.config.features.get(),
-            self.current_model(),
-            &self.model_catalog.try_list_models().unwrap_or_default(),
-        );
+            model,
+            self.model_catalog.models(),
+        )
     }
 }

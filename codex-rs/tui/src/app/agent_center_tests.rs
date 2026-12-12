@@ -680,7 +680,7 @@ async fn live_center_status_order_tracks_updates_while_filtered_and_pinned() {
 async fn live_center_columns() {
     let mut app = make_test_app().await;
     let current = ThreadId::from_u128(/*value*/ 42);
-    app.primary_thread_id = Some(current);
+    app.bind_task_root(current);
     let cloud = crate::backend_id::BackendId::new();
     app.backend_registry = crate::app::backend_registry::BackendRegistry::new([cloud].into());
     assert!(app.backend_registry.observe(cloud, current));
@@ -977,7 +977,7 @@ async fn live_center_pages_visible_rows_without_wrapping() {
             assert!(view.scroll_mouse(WHEEL_DOWN));
             assert_eq!(page(&view), next_page);
 
-            app.primary_thread_id = Some(first);
+            app.bind_task_root(first);
             let mut current = app.agents_overview_view(threads, Some(first));
             current.follow_changed_conversation(&view);
             assert_eq!(page(&current), first_page);
@@ -1108,9 +1108,33 @@ async fn live_center_pages_full_task_rows_and_restores_the_first_heading() {
     screen(&view, /*width*/ 40, /*height*/ 12);
     view.handle_key_event(KeyCode::Char('?').into());
     screen(&view, /*width*/ 80, /*height*/ 16);
+    assert!(app.agents_overview.view().rendered_threads.is_empty());
     view.handle_key_event(KeyCode::Esc.into());
     view.handle_key_event(KeyCode::PageDown.into());
     assert_eq!(screen(&view, /*width*/ 80, /*height*/ 16), second_page);
+    // Only painted tasks subscribe, with the highlight first even in an unfocused dock.
+    let other = crate::backend_id::BackendId::new();
+    let owner = app.selected_backend_id();
+    view.rows[0].backend_id = None;
+    view.rows[2].backend_id = Some(other);
+    view.rows[4].archived = true;
+    for code in [KeyCode::Home, KeyCode::Down, KeyCode::Down] {
+        view.handle_key_event(code.into());
+    }
+    view.dock_focused = Some(false);
+    screen(&view, /*width*/ 80, /*height*/ 16);
+    let visible = || app.agents_overview.view().rendered_threads.clone();
+    assert_eq!(visible()[..2], [other.thread(ids[2]), owner.thread(ids[1])]);
+    assert!(!visible().contains(&owner.thread(ids[4])));
+    let narrow = screen(&view, /*width*/ 36, /*height*/ 7);
+    assert_eq!(visible(), [other.thread(ids[2])]);
+    let row = painted_row(&narrow, "Paging task 3");
+    assert!(view.scroll_mouse(MouseEvent { row, ..WHEEL_DOWN }));
+    screen(&view, /*width*/ 36, /*height*/ 7);
+    assert_eq!(visible(), [owner.thread(ids[3])]);
+    app.agents_overview.view().connection_notice = Some("Offline");
+    screen(&view, /*width*/ 80, /*height*/ 16);
+    assert!(visible().is_empty());
 }
 
 #[tokio::test]
@@ -1715,7 +1739,7 @@ async fn overview_clears_voice_badge_after_async_close() -> Result<()> {
     app.chat_widget.park_voice();
     let (visible, _, _, _) = crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
     app.background_voice = Some(std::mem::replace(&mut app.chat_widget, visible).into());
-    app.primary_thread_id = Some(owner);
+    app.bind_task_root(owner);
     let thread = overview_thread(
         owner,
         /*parent_thread_id*/ None,
@@ -1824,6 +1848,9 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
         RuntimeKeymap::for_session(&app.local_settings.tui.keymap, /*workspace*/ true).unwrap();
     app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
     let id = ThreadId::from_u128(/*value*/ 12);
+    app.bind_test_backend(server.backend_id());
+    app.backend_registry.connect(&server);
+    assert!(app.backend_registry.observe(server.backend_id(), id));
     attach_thread(&mut app, id);
     let mut title = "Investigate retry";
     let mut task = overview_thread(
@@ -1916,6 +1943,9 @@ async fn workspace_navigation_preserves_the_draft_and_reading_position() -> Resu
         let buffer = tui.terminal.previous_buffer();
         let screen = buffer_text(buffer);
         assert_eq!(app.workspace_center_owns_input(), center_focused, "{label}");
+        let visible = (size == wide || center_focused).then_some(server.backend_id().thread(id));
+        let rows = app.agents_overview.view().rendered_threads.clone();
+        assert_eq!(rows, visible.as_slice(), "{label}");
         if size == wide && wide_styles.len() < 2 {
             wide_styles.push([title, "All 1", "Keep this draft"].map(|text| {
                 let (row, prefix) = screen

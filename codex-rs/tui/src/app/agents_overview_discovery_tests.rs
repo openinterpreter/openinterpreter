@@ -134,10 +134,10 @@ async fn deferred_subagent_backfill_replays_parked_request() -> Result<()> {
     let mut app = make_test_app().await;
     let root_id = ThreadId::new();
     attach_thread(&mut app, root_id);
-    app.primary_thread_id = Some(root_id);
+    app.bind_task_root(root_id);
     app.bind_thread_view(Some(root_id));
     let child_id = ThreadId::new();
-    let backend_id = BackendId::new();
+    let backend_id = app.selected_backend_id();
     let (mut cloud, mut commands, _events) =
         overview_session_stub(backend_id, ThreadParamsMode::Cloud);
     let child = overview_thread(child_id, Some(root_id), "Child task", ThreadStatus::Idle);
@@ -1194,6 +1194,9 @@ async fn cycling_from_a_blank_cloud_task_releases_its_page_before_unsubscribe() 
     let mut backends = BackendSessions::from_initial(cloud, vec![local]);
     backends.settings.insert(local_owner, local_settings);
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.agents_overview.view().rendered_threads = vec![owner.thread(id)];
+    app.update_cloud_rows(&tui, &backends);
+    assert!(app.agents_overview.cloud_rows.contains(owner.thread(id)));
     let (switched, ()) = tokio::time::timeout(Duration::from_secs(/*secs*/ 10), async {
         tokio::join!(
             Box::pin(app.start_new_session_on_other_backend(
@@ -1218,6 +1221,7 @@ async fn cycling_from_a_blank_cloud_task_releases_its_page_before_unsubscribe() 
     })
     .await?;
     switched.expect("switch backend");
+    assert!(!app.agents_overview.cloud_rows.contains(owner.thread(id)));
     assert_eq!(app.selected_backend_id(), local_owner);
     let (shutdown, ()) = tokio::join!(backends.shutdown(), async {
         let command = commands.recv().await.expect("Cloud shutdown");
