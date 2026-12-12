@@ -34,6 +34,7 @@ use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_with_token_budget;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 const REJECTION_MESSAGE_MAX_TOKENS: usize = 900;
@@ -103,34 +104,122 @@ enum TurnDiffTrackerUpdate<'a> {
     None,
 }
 
-struct CommittedFileChange;
-
-/// Reports positive, turn-local evidence of a host-applied file mutation.
-/// Tool exit status, output, and the proposed patch are not evidence.
-pub fn turn_has_committed_file_change(turn_store: &ExtensionData) -> bool {
-    turn_store.get::<CommittedFileChange>().is_some()
+struct PathProgress {
+    original: Option<String>,
+    current: Option<String>,
 }
 
-fn contains_verified_file_change(delta: &AppliedPatchDelta) -> bool {
-    delta.is_exact()
-        && delta.changes().iter().any(|entry| match &entry.change {
-            AppliedPatchFileChange::Add {
-                content,
-                overwritten_content,
-            } => overwritten_content.as_ref() != Some(content),
-            AppliedPatchFileChange::Delete { .. } => true,
-            AppliedPatchFileChange::Update {
-                move_path,
-                old_content,
-                new_content,
-                ..
-            } => {
-                move_path
-                    .as_ref()
-                    .is_some_and(|destination| destination != &entry.path)
-                    || old_content != new_content
-            }
+#[derive(Default)]
+struct PatchProgress {
+    invalidated: bool,
+    // None at a path means we cannot attribute its net delta to completed patches.
+    paths: HashMap<(String, PathUri), Option<PathProgress>>,
+}
+
+/// Reports net turn-local evidence from the host's committed patch deltas.
+/// At turn stop, reverted edits, tool output, and proposed patches are not progress.
+pub fn turn_has_committed_file_change(turn_store: &ExtensionData) -> bool {
+    turn_store
+        .get::<StdMutex<PatchProgress>>()
+        .is_some_and(|progress| {
+            progress.lock().is_ok_and(|progress| {
+                !progress.invalidated
+                    && progress
+                        .paths
+                        .values()
+                        .flatten()
+                        .any(|path| path.original != path.current)
+            })
         })
+}
+
+impl PatchProgress {
+    fn record(&mut self, update: &TurnDiffTrackerUpdate<'_>, completed: bool) {
+        if self.invalidated {
+            return;
+        }
+        let (environment_id, delta) = match update {
+            TurnDiffTrackerUpdate::None => return,
+            TurnDiffTrackerUpdate::Track {
+                environment_id,
+                delta,
+            } if delta.is_exact() => (environment_id.as_deref().unwrap_or_default(), delta),
+            _ => {
+                self.invalidated = true;
+                self.paths.clear();
+                return;
+            }
+        };
+
+        for entry in delta.changes() {
+            let path = &entry.path;
+            let mut transition = |path, before, after| {
+                self.record_transition(environment_id, path, before, after, completed);
+            };
+            match &entry.change {
+                AppliedPatchFileChange::Add {
+                    content,
+                    overwritten_content,
+                } => transition(path, overwritten_content.as_deref(), Some(content.as_str())),
+                AppliedPatchFileChange::Delete { content } => {
+                    transition(path, Some(content.as_str()), None);
+                }
+                AppliedPatchFileChange::Update {
+                    move_path: Some(destination),
+                    old_content,
+                    overwritten_move_content,
+                    new_content,
+                } => {
+                    // apply_patch writes the destination and then removes the source.
+                    transition(
+                        destination,
+                        overwritten_move_content.as_deref(),
+                        Some(new_content.as_str()),
+                    );
+                    let removed_content = if destination == path {
+                        new_content
+                    } else {
+                        old_content
+                    };
+                    transition(path, Some(removed_content.as_str()), None);
+                }
+                AppliedPatchFileChange::Update {
+                    move_path: None,
+                    old_content,
+                    new_content,
+                    ..
+                } => transition(path, Some(old_content.as_str()), Some(new_content.as_str())),
+            }
+        }
+    }
+
+    fn record_transition(
+        &mut self,
+        environment_id: &str,
+        path: &PathUri,
+        before: Option<&str>,
+        after: Option<&str>,
+        completed: bool,
+    ) {
+        let slot = self
+            .paths
+            .entry((environment_id.to_owned(), path.clone()))
+            .or_insert_with(|| {
+                Some(PathProgress {
+                    original: before.map(str::to_owned),
+                    current: before.map(str::to_owned),
+                })
+            });
+        if let Some(progress) = slot {
+            if progress.current.as_deref() != before || (!completed && before != after) {
+                // An unobserved edit or a failed patch with side effects breaks the
+                // chain on this path. Do not re-baseline it later in the turn.
+                *slot = None;
+            } else if before != after {
+                progress.current = after.map(str::to_owned);
+            }
+        }
+    }
 }
 
 fn tracker_update_for_known_delta<'a>(
@@ -645,11 +734,17 @@ async fn emit_patch_end(
     status: PatchApplyStatus,
     tracker_update: TurnDiffTrackerUpdate<'_>,
 ) {
-    if matches!(status, PatchApplyStatus::Completed)
-        && let TurnDiffTrackerUpdate::Track { delta, .. } = &tracker_update
-        && contains_verified_file_change(delta)
+    if !matches!(tracker_update, TurnDiffTrackerUpdate::None)
+        && let Ok(mut progress) = ctx
+            .turn
+            .extension_data
+            .get_or_init(StdMutex::<PatchProgress>::default)
+            .lock()
     {
-        ctx.turn.extension_data.insert(CommittedFileChange);
+        progress.record(
+            &tracker_update,
+            matches!(status, PatchApplyStatus::Completed),
+        );
     }
     ctx.session
         .emit_turn_item_completed(
@@ -905,9 +1000,74 @@ mod tests {
             };
             if patch.contains("Delete File") {
                 assert_eq!(unified_diff, "");
+                assert!(!turn_has_committed_file_change(
+                    turn.extension_data.as_ref()
+                ));
             } else {
                 assert!(unified_diff.contains("+one"));
+                assert!(turn_has_committed_file_change(turn.extension_data.as_ref()));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_paths_with_net_completed_patch_changes_count_as_progress() {
+        let (session, turn, _rx_event) =
+            make_session_and_context_with_dynamic_tools_and_rx(Vec::new()).await;
+        let dir = tempdir().expect("tempdir");
+        let cwd = PathUri::from_host_native_path(dir.path()).expect("absolute cwd");
+        std::fs::write(dir.path().join("a.txt"), "original\n").expect("write original");
+        let change = "*** Update File: a.txt\n@@\n-original\n+changed";
+        let revert = "*** Update File: a.txt\n@@\n-changed\n+original";
+        for (body, status, expected) in [
+            (change, PatchApplyStatus::Completed, true),
+            (
+                "*** Add File: b.txt\n+other",
+                PatchApplyStatus::Completed,
+                true,
+            ),
+            (revert, PatchApplyStatus::Completed, true),
+            ("*** Delete File: b.txt", PatchApplyStatus::Completed, false),
+            (change, PatchApplyStatus::Completed, true),
+            // Even a known committed prefix of a failed patch can undo progress.
+            (revert, PatchApplyStatus::Failed, false),
+            (change, PatchApplyStatus::Completed, false),
+        ] {
+            let patch = format!("*** Begin Patch\n{body}\n*** End Patch");
+            let delta = codex_apply_patch::apply_patch(
+                &patch,
+                &cwd,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                LOCAL_FS.as_ref(),
+                /*sandbox*/ None,
+            )
+            .await
+            .expect("apply patch");
+            assert!(delta.is_exact());
+            emit_patch_end(
+                ToolEventCtx::new(
+                    session.as_ref(),
+                    turn.as_ref(),
+                    turn.model_info(),
+                    "call-id",
+                    /*turn_diff_tracker*/ None,
+                ),
+                HashMap::new(),
+                String::new(),
+                String::new(),
+                status,
+                TurnDiffTrackerUpdate::Track {
+                    environment_id: None,
+                    delta: &delta,
+                },
+            )
+            .await;
+            assert_eq!(
+                turn_has_committed_file_change(turn.extension_data.as_ref()),
+                expected,
+                "{body}",
+            );
         }
     }
 
