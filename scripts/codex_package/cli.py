@@ -8,6 +8,7 @@ from pathlib import Path
 from .archive import write_archive
 from .cargo import build_source_binaries
 from .layout import build_package_dir
+from .layout import copy_entrypoint_alias
 from .layout import prepare_package_dir
 from .layout import validate_package_dir
 from .ripgrep import resolve_rg_bin
@@ -258,6 +259,7 @@ def assemble_package(args: argparse.Namespace) -> Path:
             and prebuilt is None
         ):
             strip_binary(package_dir / "bin" / filename, spec, tool=args.strip_tool)
+    copy_entrypoint_alias(package_dir, variant, spec)
     validate_package_dir(package_dir, variant, spec)
     return package_dir
 

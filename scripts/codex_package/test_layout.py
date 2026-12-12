@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from build_winget_package import prepare_winget_package
 from codex_package.archive import write_archive, resolve_zstd_command
 from codex_package.layout import build_package_dir
+from codex_package.layout import copy_entrypoint_alias
 from codex_package.layout import validate_package_dir
 from codex_package.targets import PACKAGE_VARIANTS
 from codex_package.targets import PackageInputs
@@ -185,6 +186,7 @@ int main(void) {
                         )
 
                         build_package_dir(package_dir, "1.2.3", variant, spec, inputs)
+                        copy_entrypoint_alias(package_dir, variant, spec)
                         validate_package_dir(package_dir, variant, spec)
                         for suffix in (".tar.gz", ".tar.zst"):
                             archive_path = root / f"package{suffix}"
