@@ -43,6 +43,7 @@ pub(crate) enum ActiveGoalStopReason {
     TurnError,
     UsageLimit,
     ExecutionUnavailable { expected_goal_id: String },
+    NoProgressSpin { expected_goal_id: String },
     EmptyResponse,
 }
 
@@ -386,7 +387,10 @@ impl GoalRuntimeHandle {
         else {
             return Ok(());
         };
-        if let ActiveGoalStopReason::ExecutionUnavailable { expected_goal_id } = &reason
+        if let (
+            ActiveGoalStopReason::ExecutionUnavailable { expected_goal_id }
+            | ActiveGoalStopReason::NoProgressSpin { expected_goal_id },
+        ) = (&reason,)
             && accounting_goal_id != *expected_goal_id
         {
             return Ok(());
@@ -416,6 +420,11 @@ impl GoalRuntimeHandle {
             }
             ActiveGoalStopReason::ExecutionUnavailable { expected_goal_id } => (
                 "execution-unavailable",
+                codex_state::ThreadGoalStatus::Blocked,
+                Some(expected_goal_id),
+            ),
+            ActiveGoalStopReason::NoProgressSpin { expected_goal_id } => (
+                "no-progress-spin",
                 codex_state::ThreadGoalStatus::Blocked,
                 Some(expected_goal_id),
             ),
@@ -517,6 +526,11 @@ impl GoalRuntimeHandle {
         if !self.tools_available() {
             self.inner.accounting_state.clear_active_goal();
             return Ok(());
+        }
+        if std::env::var_os("CODEX_DISABLE_GOAL_SPIN_BACKOFF").is_none()
+            && let Some(delay) = self.inner.accounting_state.no_progress_spin_backoff()
+        {
+            tokio::time::sleep(delay).await;
         }
         // Hold this through the read/start window so external set/clear cannot
         // change the goal after we read it but before the continuation launches.
