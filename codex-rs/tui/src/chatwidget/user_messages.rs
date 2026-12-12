@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Deref;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::bottom_pane::CommandPrefixHandling;
@@ -203,7 +204,7 @@ pub(crate) struct ThreadInputState {
     pub(crate) pending_thread_settings:
         Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     pub(super) initial_user_message: Option<UserMessage>,
-    pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
+    pub(super) startup_submission: Option<super::startup_submission::StartupSubmission>,
     pub(super) composer: Option<ThreadComposerState>,
     pub(super) safety_buffering_prompt: Option<UserMessage>,
     pub(super) safety_buffering_source: UserMessageSource,
@@ -646,6 +647,92 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) text_elements: Vec<TextElement>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MentionProjection {
+    Unchanged,
+    Cloud { plugins_enabled: bool },
+}
+
+impl MentionProjection {
+    /// Give Desktop's Cloud links the same spans as links inserted by the TUI.
+    pub(crate) fn annotate(self, items: &[UserInput]) -> Option<Vec<UserInput>> {
+        let Self::Cloud { plugins_enabled } = self else {
+            return None;
+        };
+        if !items.iter().any(|item| {
+        matches!(item, UserInput::Text { text, .. }
+            if text.contains("app://") || text.contains("skill://") || plugins_enabled && text.contains("plugin://"))
+    }) {
+        return None;
+    }
+
+        let text = items
+            .iter()
+            .filter_map(|item| match item {
+                UserInput::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let (request, request_start) =
+            crate::user_prompt::extract_prompt_request_with_offset(&text);
+        let mut annotated = None;
+        for (range, label) in crate::mention_codec::inline_cloud_mentions(request, plugins_enabled)
+        {
+            annotate_mention_element(
+                items,
+                &mut annotated,
+                request_start + range.start..request_start + range.end,
+                Some(label),
+            );
+        }
+        annotated
+    }
+}
+
+fn annotate_mention_element(
+    items: &[UserInput],
+    annotated: &mut Option<Vec<UserInput>>,
+    range: Range<usize>,
+    placeholder: Option<String>,
+) {
+    let mut offset = 0;
+    for (index, item) in annotated.as_deref().unwrap_or(items).iter().enumerate() {
+        let UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        else {
+            continue;
+        };
+        let base = offset;
+        offset += text.len();
+        if range.start < base || range.end > offset {
+            continue;
+        }
+        let start = range.start - base;
+        let end = range.end - base;
+        if text.get(start..end).is_none()
+            || text_elements
+                .iter()
+                .any(|element| start < element.byte_range.end && element.byte_range.start < end)
+        {
+            return;
+        }
+        let insert_at = text_elements.partition_point(|element| element.byte_range.start < start);
+        let items = annotated.get_or_insert_with(|| items.to_vec());
+        if let UserInput::Text { text_elements, .. } = &mut items[index] {
+            text_elements.insert(
+                insert_at,
+                AppServerTextElement::new(
+                    codex_app_server_protocol::ByteRange { start, end },
+                    placeholder,
+                ),
+            );
+        }
+        return;
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn mention_bindings_from_user_inputs(items: &[UserInput]) -> Vec<MentionBinding> {
     recalled_mentions(items).0
@@ -704,6 +791,22 @@ pub(crate) fn recalled_mentions(items: &[UserInput]) -> (Vec<MentionBinding>, Ve
         })
     };
     let mut mention_bindings = Vec::new();
+    for &(offset, text, text_elements) in &text_parts {
+        for element in text_elements {
+            let start = element.byte_range.start;
+            if offset + start >= request_start
+                && let Some(placeholder) = element.placeholder()
+                && let Some(binding) = crate::mention_codec::linked_mention_element(
+                    text,
+                    start..element.byte_range.end,
+                    placeholder,
+                )
+            {
+                mention_bindings.push((offset + start, binding));
+            }
+        }
+    }
+    let linked_count = mention_bindings.len();
     for item in items {
         let binding = match item {
             UserInput::Skill { name, path } => Some(MentionBinding {
@@ -756,6 +859,15 @@ pub(crate) fn recalled_mentions(items: &[UserInput]) -> (Vec<MentionBinding>, Ve
             | UserInput::LocalAudio { .. } => None,
         };
         let Some(binding) = binding else { continue };
+        if binding.sigil == TOOL_MENTION_SIGIL
+            && codex_core_plugins::remote::is_cloud_skill_uri(&binding.path)
+            && selected_position(binding.sigil, &binding.mention, &claimed).is_none()
+            && mention_bindings[..linked_count]
+                .iter()
+                .any(|(_, linked)| linked.path == binding.path)
+        {
+            continue;
+        }
         if let Some(position) = native_position(binding.sigil, &binding.mention, &claimed) {
             if selected_position(binding.sigil, &binding.mention, &claimed).is_none() {
                 let end = position + binding.sigil.len_utf8() + binding.mention.len();
@@ -768,21 +880,6 @@ pub(crate) fn recalled_mentions(items: &[UserInput]) -> (Vec<MentionBinding>, Ve
             mention_bindings.push((position, binding));
         } else if !crate::mention_codec::is_cloud_plugin_mention_path(&binding.path) {
             mention_bindings.push((usize::MAX, binding));
-        }
-    }
-    for (offset, text, text_elements) in text_parts {
-        for element in text_elements {
-            let start = element.byte_range.start;
-            if offset + start >= request_start
-                && let Some(placeholder) = element.placeholder()
-                && let Some(binding) = crate::mention_codec::linked_mention_element(
-                    text,
-                    start..element.byte_range.end,
-                    placeholder,
-                )
-            {
-                mention_bindings.push((offset + start, binding));
-            }
         }
     }
     mention_bindings.sort_by_key(|(position, _)| *position);
@@ -801,6 +898,19 @@ pub(super) struct PendingSteerCompareKey {
 }
 
 impl ChatWidget {
+    pub(crate) fn mention_projection(&self) -> MentionProjection {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            MentionProjection::Cloud {
+                plugins_enabled: self
+                    .config
+                    .features
+                    .enabled(codex_features::Feature::Plugins),
+            }
+        } else {
+            MentionProjection::Unchanged
+        }
+    }
+
     pub(super) fn user_message_display_from_parts(
         message: String,
         text_elements: Vec<TextElement>,

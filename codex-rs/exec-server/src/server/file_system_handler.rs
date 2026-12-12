@@ -8,13 +8,13 @@ use crate::CapabilityRootsDiscoverParams;
 use crate::CapabilityRootsDiscoverResponse;
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
-use crate::ExecServerRuntimeOptions;
 use crate::ExecutorFileSystem;
 use crate::GetMetadataOptions;
 use crate::ReadFileOptions;
 use crate::RemoveOptions;
 use crate::WriteFileOptions;
 use crate::file_handle::FileHandleManager;
+use crate::file_handle::FileOpenRegistration;
 use crate::local_file_system::LocalFileSystem;
 use crate::protocol::FS_READ_DIRECTORY_METHOD;
 use crate::protocol::FS_WRITE_FILE_METHOD;
@@ -63,9 +63,9 @@ pub(crate) struct FileSystemHandler {
 }
 
 impl FileSystemHandler {
-    pub(crate) fn new(runtime_paths: ExecServerRuntimeOptions) -> Self {
+    pub(crate) fn new(file_system: LocalFileSystem) -> Self {
         Self {
-            file_system: LocalFileSystem::with_runtime_paths(runtime_paths),
+            file_system,
             file_handles: FileHandleManager::default(),
         }
     }
@@ -121,15 +121,23 @@ impl FileSystemHandler {
             .map_err(|error| invalid_request(error.to_string()))
     }
 
+    pub(crate) fn reserve_open(
+        &self,
+        handle_id: &str,
+    ) -> Result<FileOpenRegistration, JSONRPCErrorError> {
+        validate_file_handle_id(handle_id)?;
+        self.file_handles
+            .reserve(handle_id.to_string())
+            .map_err(map_fs_error)
+    }
+
     pub(crate) async fn open(
         &self,
         params: FsOpenParams,
+        registration: FileOpenRegistration,
     ) -> Result<FsOpenResponse, JSONRPCErrorError> {
-        validate_file_handle_id(&params.handle_id)?;
-        let handle_id = self
-            .file_handles
+        let handle_id = registration
             .open(
-                params.handle_id,
                 self.file_system
                     .open_file(&params.path, params.mode, params.sandbox.as_ref()),
             )
@@ -416,12 +424,12 @@ mod tests {
     #[tokio::test]
     async fn no_platform_sandbox_policies_do_not_require_configured_sandbox_helper() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let runtime_paths = ExecServerRuntimeOptions::new(
+        let runtime_paths = crate::ExecServerRuntimeOptions::new(
             std::env::current_exe().expect("current exe"),
             /*codex_linux_sandbox_exe*/ None,
         )
         .expect("runtime paths");
-        let handler = FileSystemHandler::new(runtime_paths);
+        let handler = FileSystemHandler::new(LocalFileSystem::with_runtime_paths(runtime_paths));
         let sandbox_cwd = PathUri::from_host_native_path(temp_dir.path()).expect("tempdir URI");
         let sandbox_context = |permissions| {
             FileSystemSandboxContext::from_permission_profile(permissions, sandbox_cwd.clone())

@@ -338,6 +338,7 @@ impl Session {
             .turn_timing_state
             .mark_turn_started(started_at)
             .await;
+        self.capture_persistent_clock_start(&turn_context);
         turn_context
             .turn_metadata_state
             .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
@@ -400,6 +401,14 @@ impl Session {
         debug_assert!(turn.task.is_none());
         // Keep mail in its queue until a task owns it. Suspension can save it if it wins this lock.
         let (pending_items, _) = self.input_queue.drain_mailbox_input_items().await;
+        // A follow-up can carry injections from a previous turn. Claim their IDs before admission.
+        for input in &pending_items {
+            if let TurnInput::ResponseItem(item) = input
+                && let Some(id) = item.item.id()
+            {
+                turn.injected_mail_ids.insert(id.clone());
+            }
+        }
         self.input_queue
             .extend_pending_input_for_turn_state(&turn_state, pending_items)
             .await;
@@ -1168,7 +1177,16 @@ impl Session {
         let (EventMsg::TurnComplete(_), Some(tracker)) = (terminal_event, tracker) else {
             return;
         };
-        let unified_diff = tracker.lock().await.get_unified_diff();
+        let (edits, unified_diff) = {
+            let tracker = tracker.lock().await;
+            (tracker.file_edits(), tracker.get_unified_diff())
+        };
+        if let Some(edits) = edits
+            && let Some(thread) = &self.services.live_thread
+            && let Some(send) = thread.file_edit_subscriber()
+        {
+            send(&turn.sub_id, edits);
+        }
         if let Some(unified_diff) = unified_diff {
             self.send_event(turn, EventMsg::TurnDiff(TurnDiffEvent { unified_diff }))
                 .await;
@@ -1239,6 +1257,42 @@ impl Session {
         if let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout before terminal event: {err}");
         }
+    }
+
+    /// Injection acknowledges queueing. After the task stops, save its mail
+    /// before interruption or suspension discards the remaining input.
+    pub(crate) async fn record_pending_agent_mail(&self, context: &TurnContext, turn: &ActiveTurn) {
+        let model_info = context.capture_current_model_info();
+        let mut remaining_input = Vec::new();
+        for entry in self
+            .input_queue
+            .take_pending_input_for_turn_state(&turn.turn_state)
+            .await
+        {
+            match entry {
+                InputQueueEntry {
+                    input: TurnInput::ResponseItem(item),
+                    additional_context,
+                } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
+                    if let Some(additional_context) = additional_context {
+                        record_delivered_additional_context(
+                            self,
+                            context,
+                            &model_info,
+                            &additional_context,
+                        )
+                        .await;
+                    }
+                    self.record_annotated_conversation_items(context, &model_info, vec![item])
+                        .await;
+                }
+                entry => remaining_input.push(entry),
+            }
+        }
+        // Existing cleanup requeues native terminal results from this input.
+        self.input_queue
+            .extend_pending_input_for_turn_state(&turn.turn_state, remaining_input)
+            .await;
     }
 
     async fn handle_task_abort(
@@ -1328,42 +1382,7 @@ impl Session {
             .await;
 
         if reason == TurnAbortReason::Interrupted {
-            // Injection acknowledges queueing. Preserve accepted agent mail before
-            // teardown discards pending input and the host observes TurnAborted.
-            let model_info = task.turn_context.capture_current_model_info();
-            let mut remaining_input = Vec::new();
-            for input in self
-                .input_queue
-                .take_pending_input_for_turn_state(turn_state)
-                .await
-            {
-                match input {
-                    InputQueueEntry {
-                        input: TurnInput::ResponseItem(item),
-                        additional_context,
-                    } if matches!(item.item, ResponseItem::AgentMessage { .. }) => {
-                        if let Some(context) = additional_context {
-                            record_delivered_additional_context(
-                                self,
-                                &task.turn_context,
-                                &model_info,
-                                &context,
-                            )
-                            .await;
-                        }
-                        self.record_annotated_conversation_items(
-                            &task.turn_context,
-                            &model_info,
-                            vec![item],
-                        )
-                        .await;
-                    }
-                    input => remaining_input.push(input),
-                }
-            }
-            // Existing cleanup requeues native terminal results from this input.
-            self.input_queue
-                .extend_pending_input_for_turn_state(turn_state, remaining_input)
+            self.record_pending_agent_mail(&task.turn_context, active_turn)
                 .await;
             if record_interrupted_turn_marker {
                 self.record_interrupted_turn_history(

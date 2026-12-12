@@ -85,13 +85,35 @@ pub(super) fn startup_config_cwd<'a>(
     }
 }
 
-pub(super) fn statusline_enabled(config: &codex_app_server_protocol::Config) -> bool {
-    config
+/// Resolve once for the initial server. A missing config response (Cloud or a failed
+/// optional resume/fork read) keeps the built-in footer.
+pub(super) fn statusline_enabled(
+    bootstrap: &AppServerBootstrap,
+    startup_config: Option<&crate::config_update::EffectiveConfig>,
+    cli_kv_overrides: &[(String, TomlValue)],
+) -> bool {
+    let Some(response) = startup_config else {
+        return false;
+    };
+    if let Some(required) = bootstrap.required_statusline_enabled {
+        return required;
+    }
+    let feature = Feature::TuiExtensionsStatusLine;
+    match response
+        .config
         .additional
         .get("features")
-        .and_then(|features| features.get(Feature::TuiExtensionsStatusLine.key()))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
+        .and_then(|features| features.get(feature.key()))
+    {
+        Some(value) => value.as_bool() == Some(true),
+        // A remote server or an older daemon can omit the key even when the
+        // user explicitly passed --disable for this invocation.
+        None => codex_config::build_cli_overrides_layer(cli_kv_overrides)
+            .get("features")
+            .and_then(|features| features.get(feature.key()))
+            .and_then(TomlValue::as_bool)
+            .unwrap_or_else(|| feature.default_enabled()),
+    }
 }
 
 pub(super) fn prepare_fresh_startup_config(
@@ -463,9 +485,6 @@ impl App {
                 return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
             }
         };
-        let statusline_feature_enabled = startup_config
-            .as_ref()
-            .is_some_and(|response| statusline_enabled(&response.config));
         let startup_defaults = match startup_config.as_ref() {
             Some(defaults) if fresh_start => prepare_fresh_startup_config(
                 &mut config,
@@ -529,6 +548,8 @@ impl App {
                 }
             },
         };
+        let statusline_feature_enabled =
+            statusline_enabled(&bootstrap, startup_config.as_ref(), &cli_kv_overrides);
         if let Some(defaults) = startup_config.as_ref() {
             super::new_session::overlay_reasoning_summary(
                 &mut config,
@@ -628,16 +649,6 @@ impl App {
         if !cloud && config.model.is_some() {
             model = config.model.clone();
         }
-        let mut source_overrides = harness_overrides.clone();
-        source_overrides.cwd = None;
-        app_server.worktree_source_config_builder = Some(Box::new(
-            crate::legacy_core::config::ConfigBuilder::default()
-                .codex_home(config.codex_home.to_path_buf())
-                .cli_overrides(cli_kv_overrides.clone())
-                .harness_overrides(source_overrides)
-                .loader_overrides(loader_overrides.clone())
-                .cloud_config_bundle(cloud_config_bundle.clone()),
-        ));
         let dynamic_tool_status_updates = tokio::sync::broadcast::channel(/*capacity*/ 64).0;
         let initial_generation = uuid::Uuid::new_v4();
         if matches!(
@@ -649,6 +660,14 @@ impl App {
         ) && let Err(error) = app_server
             .start_dynamic_tool_mcp(
                 config.clone(),
+                crate::worktree_startup::WorktreeSourceConfig {
+                    cli_overrides: cli_kv_overrides.clone(),
+                    options: codex_config::ConfigLoadOptions {
+                        loader_overrides: loader_overrides.clone(),
+                        cloud_config_bundle: cloud_config_bundle.clone(),
+                        ..Default::default()
+                    },
+                },
                 local_settings.workspace_enabled(&config),
                 saved_openings
                     .tx
@@ -1180,7 +1199,6 @@ See the Codex keymap documentation for supported actions and examples."
             feedback_audience,
             environment_manager,
             app_server_target,
-            app_server_backend_id: Some(app_server.backend_id()),
             pending_right_click_paste: None,
             right_click_paste_environment: super::right_click_paste::PasteEnvironment::detect(),
             reconnect: ReconnectState {
@@ -1279,9 +1297,9 @@ See the Codex keymap documentation for supported actions and examples."
             );
         }
         app.backend_registry.connect(&app_server);
-        if let Some(thread_id) = app.current_displayed_thread_id() {
+        if let Some(started) = &initial_started_thread {
             app.backend_registry
-                .observe(app_server.backend_id(), thread_id);
+                .observe(app_server.backend_id(), started.session.thread_id);
         }
         for session in &other_backends {
             app.backend_registry.connect(session);
@@ -1408,7 +1426,7 @@ See the Codex keymap documentation for supported actions and examples."
                 app.chat_widget.security_setup_request_id,
             );
         }
-        if app.chat_widget.should_prefetch_rate_limits() {
+        if app.rate_limit_source() == Some(RateLimitSource::Account) {
             let reset_hint_request_id = app.chat_widget.start_rate_limit_reset_startup_check();
             app.refresh_rate_limits(
                 &app_server,
@@ -1458,7 +1476,7 @@ See the Codex keymap documentation for supported actions and examples."
             app.app_server_target,
             AppServerTarget::Embedded | AppServerTarget::LocalDaemon { .. }
         ) {
-            backends.set_preference_key(backends.displayed_owner(), "local");
+            backends.set_preference_key(app.selected_backend_id(), "local");
         }
         for (&owner, settings) in &backend_settings {
             if settings.target == AppServerTarget::Cloud {
@@ -1476,8 +1494,8 @@ See the Codex keymap documentation for supported actions and examples."
                 if managed_worktree.is_none() {
                     app.release_abandoned_startup(&mut backends).await;
                 }
-                let displayed_session = backends.displayed;
-                let displayed_owner = backends.displayed_owner();
+                let displayed_owner = app.selected_backend_id();
+                let displayed_session = backends.registered_slot(displayed_owner);
                 if let Some(events) = parked_side_completions.remove(&displayed_owner) {
                     for event in events {
                         app.app_event_tx.send(event);
@@ -1490,8 +1508,9 @@ See the Codex keymap documentation for supported actions and examples."
                     .is_some()
                     .then(|| backends.next_listening_backend(displayed_owner))
                     .flatten();
-                let current_label =
-                    next_backend.and_then(|_| backends.displayed_name(&app.app_server_target));
+                let current_label = next_backend.and_then(|_| {
+                    backends.displayed_name(displayed_session, &app.app_server_target)
+                });
                 let cloud_draft = draft.filter(|_| {
                     app.app_server_target == AppServerTarget::Cloud
                         && backends.is_listening(displayed_owner)
@@ -1596,21 +1615,7 @@ See the Codex keymap documentation for supported actions and examples."
                     let presentation = app.reconnect.presentation;
                     let wait_for_drain =
                         app.pending_startup_thread_start && backends.is_listening(displayed_owner);
-                    let attempt = reconnect::reconnect(
-                        displayed_owner,
-                        app.app_server_target.clone(),
-                        app.config.clone(),
-                        app.local_settings.clone(),
-                        app.reconnect_thread_id(),
-                        backends
-                            .session_at(displayed_session)
-                            .remote_cwd_override()
-                            .map(Path::to_path_buf),
-                        backends
-                            .session_at(displayed_session)
-                            .thread_tool_transport(),
-                        presentation,
-                    );
+                    let attempt = app.prepare_reconnect(backends.session_at(displayed_session));
                     let future = Box::pin(async move {
                         if let reconnect::ReconnectPresentation::Startup(deadline) = presentation
                             && wait_for_drain
@@ -1669,10 +1674,7 @@ See the Codex keymap documentation for supported actions and examples."
                         Some((size, Instant::now() + Duration::from_secs(/*secs*/ 15)));
                 }
                 last_screen_size = size;
-                let rate_limit_poll_deadline = app
-                    .chat_widget
-                    .rate_limit_refresh_interval()
-                    .and_then(|interval| app.rate_limit_refresh_state.poll_deadline(interval));
+                let rate_limit_poll_deadline = app.rate_limit_poll_deadline();
                 let cloud_owner = app
                     .visible_cloud_inventory_owner()
                     .filter(|&owner| backends.is_listening(owner));
@@ -1733,12 +1735,6 @@ See the Codex keymap documentation for supported actions and examples."
                         let Some(event) = app.pop_deferred_view_event().or(event) else { continue };
                         let Some(event) = app.accept_backend_completion(event) else { continue };
                         let Some(event) = app.route_thread_view_event(tui, backends.session_at(displayed_session), event) else { continue };
-                        if let AppEvent::ArchiveFinished { backend_id, thread_id, result: Ok(()) } = &event
-                            && *backend_id != displayed_owner
-                            && let Some(slot) = backends.slot(*backend_id)
-                        {
-                            backends.parked_inputs_mut(slot).remove(thread_id);
-                        }
                         if matches!(&event, AppEvent::RemoteControl(_) | AppEvent::RemoteControlForBackend { .. } | AppEvent::RemoteControlFinished { .. }) {
                             super::remote_control::handle(&mut app, &backends, event);
                             if app.chat_widget.has_active_modal()
@@ -1902,9 +1898,9 @@ See the Codex keymap documentation for supported actions and examples."
                             app.handle_exit_mode(backends.session_at_mut(displayed_session), ExitMode::ShutdownFirst).await
                         }
                     }
-                    (owner, app_server_event) = backends.next_event(paused_backend) => {
+                    (owner, app_server_event) = backends.next_event(displayed_owner, paused_backend) => {
                         match app_server_event {
-                            Some(event) if app.defer_side_startup_notification(&event, displayed_owner) => {
+                            Some(event) if app.defer_side_startup_notification(&event) => {
                                 backends.defer_side_startup(event);
                             }
                             Some(event) if owner != displayed_owner || !app.reconnect.offline => {
@@ -1928,8 +1924,8 @@ See the Codex keymap documentation for supported actions and examples."
                                             }
                                         }
                                         event => {
-                                            let (session, parked_inputs) = backends.session_and_parked_inputs(slot);
-                                            app.handle_polled_backend_event(session, displayed_owner, parked_inputs, event).await;
+                                            let session = backends.session_at(slot);
+                                            app.handle_polled_backend_event(session, event).await;
                                         }
                                     }
                                 }

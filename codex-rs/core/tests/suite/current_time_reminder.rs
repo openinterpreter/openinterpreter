@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -13,6 +12,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::SleepFuture;
+use codex_core::SleepRequest;
 use codex_core::TimeProvider;
 use codex_core::TurnInputRequest;
 use codex_core::config::CurrentTimeReminderConfig;
@@ -71,6 +71,45 @@ enum ClockSetup {
     RequiredOff,
 }
 
+/// Each clock read advances one minute, including reads within a turn.
+pub(super) fn test_codex_with_advancing_clock() -> core_test_support::test_codex::TestCodexBuilder {
+    test_codex()
+        .with_config(|config| {
+            enable_current_time_reminder(config, /*interval*/ 0, CurrentTimeSource::External);
+        })
+        .with_external_time_provider(Arc::new(TestTimeProvider::default()))
+}
+
+/// Advance only on sleep, so extra reads cannot move a request across a deadline.
+pub(super) fn with_sleep_clock(
+    builder: core_test_support::test_codex::TestCodexBuilder,
+) -> core_test_support::test_codex::TestCodexBuilder {
+    builder
+        .with_config(|config| {
+            enable_current_time_reminder(config, /*interval*/ 60, CurrentTimeSource::External);
+            config
+                .current_time_reminder
+                .as_mut()
+                .expect("test clock")
+                .sleep_tool = true;
+        })
+        .with_external_time_provider(Arc::new(TestTimeProvider {
+            step_seconds: 0,
+            ..Default::default()
+        }))
+}
+
+pub(super) fn persistent_deadlines(request: &ResponsesRequest) -> Vec<String> {
+    request
+        .message_input_texts("developer")
+        .into_iter()
+        .filter_map(|text| {
+            let (_, deadline) = text.split_once("Finish by ")?;
+            Some(deadline.split_once(" UTC.")?.0.to_owned())
+        })
+        .collect()
+}
+
 /// Keep the environment date stable across turns without enabling time reminders.
 pub(super) fn test_codex_with_fixed_clock() -> core_test_support::test_codex::TestCodexBuilder {
     test_codex()
@@ -122,9 +161,13 @@ impl TimeProvider for TestTimeProvider {
         Ok(DateTime::<Utc>::from_timestamp(timestamp, 0).expect("test timestamp should be valid"))
     }
 
-    fn sleep(&self, _thread_id: ThreadId, duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, request: SleepRequest) -> SleepFuture<'_> {
         self.sleep_seconds
-            .store(duration.as_secs(), Ordering::Relaxed);
+            .store(request.duration.as_secs(), Ordering::Relaxed);
+        self.current_time.fetch_add(
+            i64::try_from(request.duration.as_secs()).expect("test sleep fits in seconds"),
+            Ordering::Relaxed,
+        );
         Box::pin(async { Ok(()) })
     }
 }
@@ -136,7 +179,7 @@ impl TimeProvider for FailingTimeProvider {
         Err(anyhow!("test clock unavailable"))
     }
 
-    fn sleep(&self, _thread_id: ThreadId, _duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, _: SleepRequest) -> SleepFuture<'_> {
         Box::pin(async { Err(anyhow!("test clock unavailable")) })
     }
 }

@@ -181,9 +181,15 @@ impl App {
         if let AppEvent::InsertHistoryCell(cell) = &mut *event {
             if key.backend_id == server.backend_id() {
                 self.prepare_collab_history(server, cell.as_mut());
-                self.link_viewed_image(cell.as_mut(), &self.app_server_target);
-            } else if let Some(root) = self.thread_views.get(key).and_then(|v| v.parked.as_ref()) {
-                self.link_viewed_image(cell.as_mut(), root.target());
+                self.link_viewed_image(cell.as_mut(), self.app_server_target.thread_params_mode());
+            } else if let Some(view) = self.thread_views.get(key)
+                && let Some(parked) = &view.parked
+            {
+                let origin = match parked {
+                    ParkedView::Root(root) => root.target().thread_params_mode(),
+                    ParkedView::Agent(_) => view.chat_widget.thread_params_mode,
+                };
+                self.link_viewed_image(cell.as_mut(), origin);
             }
         }
         self.thread_views
@@ -327,6 +333,11 @@ impl ThreadView {
             {
                 return;
             }
+            AppEvent::CloudAccountSkillsLoaded { request_id, .. }
+                if self.chat_widget.pending_cloud_skills_refresh != Some(request_id) =>
+            {
+                return;
+            }
             AppEvent::PluginMentionsLoaded {
                 generation,
                 request_id,
@@ -418,6 +429,8 @@ impl ThreadView {
             | AppEvent::FetchModels { .. }
             | AppEvent::ModelsLoaded { .. }
             | AppEvent::ApiKeyCompatModelsLoaded { .. }
+            | AppEvent::CloudAccountSkillsLoaded { .. }
+            | AppEvent::RefreshCloudSkillPicker
             | AppEvent::RefreshCloudPluginPicker
             | AppEvent::RefreshPluginMentions
             | AppEvent::PluginMentionsLoaded { .. }

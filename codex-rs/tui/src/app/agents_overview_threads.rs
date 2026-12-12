@@ -60,6 +60,21 @@ fn detail_thread_ids<'a>(threads: impl Iterator<Item = &'a Thread>) -> Vec<Threa
 }
 
 impl App {
+    /// Hand off the draft highlight to a real row even if thread/started is still queued.
+    pub(super) fn show_started_task(&mut self, thread_id: ThreadId, thread: Thread) {
+        if self.agents_overview.workspace.is_open() {
+            if !thread.ephemeral {
+                self.threads
+                    .overview
+                    .threads
+                    .entry(thread_id)
+                    .or_default()
+                    .get_or_insert(thread);
+            }
+            self.repaint_agents_overview();
+        }
+    }
+
     pub(super) fn remove_agents_overview_thread(&mut self, thread_id: ThreadId) {
         self.prepare_agents_overview_removal(&std::collections::HashSet::from([thread_id]));
         self.threads.overview.search_matches.remove(&thread_id);
@@ -114,6 +129,7 @@ impl App {
         else {
             return false;
         };
+        let owner = self.backend_registry.owner(thread_id);
         let mut startup_restored = false;
         let overview = &mut self.threads.overview;
         if overview.is_unused_startup(thread_id) {
@@ -149,6 +165,16 @@ impl App {
                 .overview
                 .draft_cloud_environments
                 .remove(&thread_id);
+        }
+        if matches!(
+            notification,
+            ServerNotification::ThreadNameUpdated(_)
+                | ServerNotification::ThreadStarted(_)
+                | ServerNotification::ThreadDeleted(_)
+                | ServerNotification::ThreadStatusChanged(_)
+                | ServerNotification::ThreadSettingsUpdated(_)
+        ) {
+            self.invalidate_search_starts(owner);
         }
         self.track_agents_overview_activity(thread_id, notification);
         let thread = self
@@ -202,13 +228,24 @@ impl App {
                 }
                 self.threads.overview.removed_threads.remove(&thread_id);
                 self.threads.overview.archived_threads.remove(&thread_id);
-                let mut thread = started.thread.clone();
-                thread.turns.clear();
+                let mut metadata = started.thread.clone();
+                metadata.turns.clear();
+                // A named /new sets the name after thread/start, before we drain notifications.
+                if metadata.name.is_none()
+                    && self
+                        .threads
+                        .overview
+                        .blank_sessions
+                        .contains_key(&thread_id)
+                    && let Some(existing) = thread
+                {
+                    metadata.name.clone_from(&existing.name);
+                }
                 self.threads.overview.search_matches.remove(&thread_id);
                 self.threads
                     .overview
                     .threads
-                    .insert(thread_id, Some(thread));
+                    .insert(thread_id, Some(metadata));
             }
             ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_) => {
                 self.threads.overview.clear_unused_startup(thread_id);
@@ -396,11 +433,7 @@ impl App {
         backend_id: BackendId,
         request_handle: AppServerRequestHandle,
     ) {
-        if self.reconnect.offline
-            && self
-                .app_server_backend_id
-                .is_none_or(|owner| owner == backend_id)
-        {
+        if self.reconnect.offline && self.selected_backend_id() == backend_id {
             return;
         }
         let visible = self.overview_selected_index().is_some();
@@ -651,6 +684,7 @@ impl App {
                                                 ),
                                                 params: ThreadTurnsListParams {
                                                     thread_id: thread_id.to_string(),
+                                                    defer_images: false,
                                                     cursor: None,
                                                     limit: Some(1),
                                                     sort_direction: None,

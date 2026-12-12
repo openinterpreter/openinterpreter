@@ -877,6 +877,7 @@ async fn changing_cloud_environment_carries_staged_settings_to_first_turn() -> R
         panic!("no native submission");
     });
 
+    app.bind_test_backend(cloud.backend_id());
     let mut backends = BackendSessions::from_initial(cloud, vec![]);
     // Start Default without a project so the caller's Git checkout cannot affect routing.
     app.backend_preference_context.local_cwd = None;
@@ -933,9 +934,10 @@ async fn changing_cloud_environment_carries_staged_settings_to_first_turn() -> R
             _ => None,
         })
         .unwrap_or_else(|| next_user_turn_op(&mut ops));
+    let slot = backends.registered_slot(app.selected_backend_id());
     let submit = Box::pin(super::super::user_turn_submission::try_submit_user_turn(
         &mut app,
-        backends.session_at_mut(backends.displayed),
+        backends.session_at_mut(slot),
         destination,
         &op,
     ));
@@ -968,7 +970,7 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
     use codex_app_server_client::EnvironmentSelection;
     use codex_app_server_protocol::ClientRequest;
 
-    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
     let mut local = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -991,6 +993,7 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
         .await?;
     app.chat_widget.apply_external_edit("carry me".into());
 
+    app.bind_test_backend(cloud.backend_id());
     let mut backends = BackendSessions::from_initial(cloud, vec![local]);
     backends.settings.insert(local_owner, local_settings);
     let saved = codex_app_server_client::SavedEnvironment {
@@ -1055,8 +1058,21 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
         assert_eq!(app.chat_widget.composer_text_with_pending(), "carry me");
         if owner == cloud_owner {
             assert_eq!(started_rx.try_recv()?, Some(saved.id.clone()));
+        } else {
+            let mode = crate::bottom_pane::RestrictedInputMode::CloudHandoff;
+            app.chat_widget
+                .handle_restricted_key(KeyCode::Enter.into(), mode);
         }
     }
+    assert_eq!(app.chat_widget.view_id().backend_id, Some(cloud_owner));
+    for _ in 0..2 {
+        app.chat_widget
+            .restore_startup_input_when_ready(&mut None, &mut false);
+    }
+    let submissions = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, AppEvent::CodexOp(Op::UserTurn { .. })))
+        .count();
+    assert_eq!(submissions, 1);
     let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(
         &app.local_settings.user_config_path,
     )?)?;
@@ -1080,7 +1096,7 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
     let original_project = app.backend_preference_context.local_cwd.clone();
     let other_project = tempfile::tempdir()?;
     app.backend_preference_context.local_cwd = Some(other_project.path().to_path_buf());
-    let cloud_slot = backends.displayed;
+    let cloud_slot = backends.registered_slot(app.selected_backend_id());
     assert_eq!(
         app.preferred_cloud_environment(&app.local_settings, backends.session_at_mut(cloud_slot))
             .await,
@@ -1146,7 +1162,7 @@ async fn cloud_environment_preference_falls_back_when_catalog_is_unavailable() -
         }
     }
 
-    let cloud_slot = backends.displayed;
+    let cloud_slot = backends.registered_slot(app.selected_backend_id());
     Box::pin(app.handle_event(
         &mut tui,
         backends.session_at_mut(cloud_slot),

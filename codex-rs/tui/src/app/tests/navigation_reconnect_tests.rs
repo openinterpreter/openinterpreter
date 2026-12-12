@@ -3,7 +3,6 @@
 use super::active_reconnect::drain_history;
 use super::disconnect::serve_reconnect_requests;
 use super::*;
-use crate::app::reconnect::reconnect;
 use crate::app_event::AgentsOverviewThreadRefresh;
 use crate::app_event::WindowsSandboxEnableMode;
 use crate::app_server_session::ThreadParamsMode;
@@ -162,7 +161,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 .to_string()
         };
         let stale_request = Uuid::new_v4();
-        let refresh_owner = app.thread_views.selected_backend_id();
+        let refresh_owner = app.selected_backend_id();
         app.agents_overview.active_refresh = Some((stale_request, refresh_owner));
         let (refresh_guard, refresh_dropped) = tokio::sync::oneshot::channel::<()>();
         app.agents_overview.refresh_task = Some(tokio::spawn(async move {
@@ -266,7 +265,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             crate::connect_remote_app_server(endpoint).await?,
             ThreadParamsMode::Embedded,
         );
-        app.app_server_backend_id = Some(session.backend_id());
+        app.bind_test_backend(session.backend_id());
         app.backend_registry.connect(&session);
         let parked =
             crate::boxed_future!(crate::start_embedded_app_server_for_picker(&app.config)).await?;
@@ -346,17 +345,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                 render_bottom_popup(&app.chat_widget, /*width*/ 100)
             );
         }
-        let connected = reconnect(
-            session.backend_id(),
-            app.app_server_target.clone(),
-            app.config.clone(),
-            app.local_settings.clone(),
-            previous_thread,
-            /*remote_cwd*/ None,
-            session.thread_tool_transport(),
-            app.reconnect.presentation,
-        )
-        .await?;
+        let connected = app.prepare_reconnect(&session).await?;
         let old_event_tx = app.app_event_tx.channel();
         app.agents_overview.active_refresh = Some((Uuid::new_v4(), parked_owner));
         crate::boxed_future!(app.finish_reconnect(
@@ -367,7 +356,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
             CODEX_CLI_VERSION,
         ))
         .await?;
-        assert_eq!(app.app_server_backend_id, Some(session.backend_id()));
+        assert_eq!(app.selected_backend_id(), session.backend_id());
         assert!(old_event_tx.is_closed());
         assert_eq!(app.agents_overview.pending_usage, None);
         if interrupted_setup {

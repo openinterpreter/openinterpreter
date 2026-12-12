@@ -44,6 +44,7 @@ use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
 use crate::responses_retry::is_terminal_sampling_outcome;
+use crate::responses_retry::terminal_error_event;
 use crate::rollout_budget::ResponseWork;
 use crate::rollout_budget::TurnWork;
 use crate::session::InputQueueEntry;
@@ -51,6 +52,7 @@ use crate::session::PreviousTurnSettings;
 use crate::session::SubmittedAdditionalContext;
 use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
+use crate::session::input_queue::PendingInputInFlight;
 use crate::session::sampling_interrupt::SamplingInterrupt;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -103,6 +105,7 @@ use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::PlanItem;
 use codex_protocol::items::TurnItem;
@@ -312,7 +315,7 @@ pub(crate) async fn run_turn(
         };
         sess.send_event(
             turn_context.as_ref(),
-            EventMsg::Error(err.to_error_event(message_prefix)),
+            EventMsg::Error(terminal_error_event(&err, message_prefix)),
         )
         .await;
         error!("Failed to run pre-sampling compact");
@@ -535,9 +538,18 @@ pub(crate) async fn run_turn(
     let mut completion_hooks = TurnCompletionHooks::default();
     let mut stop_hook_active = false;
     // A steer can reopen sampling within the same turn. Keep its aggregate until the turn ends.
-    let turn_diff_tracker = turn_context
-        .extension_data
-        .get_or_init(|| tokio::sync::Mutex::new(TurnDiffTracker::new()));
+    let turn_diff_tracker = turn_context.extension_data.get_or_init(|| {
+        let subscribed = sess
+            .services
+            .live_thread
+            .as_ref()
+            .is_some_and(|thread| thread.file_edit_subscriber().is_some());
+        tokio::sync::Mutex::new(if subscribed {
+            TurnDiffTracker::with_file_edits()
+        } else {
+            TurnDiffTracker::new()
+        })
+    });
     turn_diff_tracker
         .lock()
         .await
@@ -583,8 +595,12 @@ pub(crate) async fn run_turn(
             break;
         }
 
-        // Input and turn-start injections are recorded before recovery can continue this turn.
-        turn_context.extension_data.insert(RecordedTurnInput);
+        turn_context
+            .extension_data
+            .get_or_init(|| RecordedTurnInput);
+        if turn_context.config.multi_agent_v2.disable_native_tools {
+            turn_context.extension_data.remove::<PendingInputInFlight>();
+        }
         let window_id = sess.current_window_id().await;
         super::rollout_budget::maybe_record_reminder(
             sess.as_ref(),
@@ -637,6 +653,7 @@ pub(crate) async fn run_turn(
                 sess.as_ref(),
                 turn_context.as_ref(),
                 &window_id,
+                step_context.persistent_turn_budget(),
             )
             .await?;
 
@@ -1071,7 +1088,7 @@ pub(crate) async fn run_turn(
                 sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone(), e.details())
                     .await;
                 sess.track_turn_codex_error(turn_context.as_ref(), &e);
-                let mut error_event = e.to_error_event(/*message_prefix*/ None);
+                let mut error_event = terminal_error_event(&e, /*message_prefix*/ None);
                 if crate::compact_audio::combined_limit(e.details()) {
                     error_event.message.push_str(
                         " Please shorten the recordings or send fewer recordings together.",
@@ -2364,10 +2381,14 @@ async fn run_sampling_request(
                     sess.set_total_tokens_full(&turn_context).await;
                     return Err(err);
                 }
-                CodexErrorDetails::UsageLimitReached(e) => {
-                    let rate_limits = e.rate_limits.clone();
-                    if let Some(rate_limits) = rate_limits {
-                        sess.update_rate_limits(&turn_context, *rate_limits).await;
+                CodexErrorDetails::UsageLimitReached(UsageLimitReachedError {
+                    rate_limits,
+                    ..
+                })
+                | CodexErrorDetails::GatewaySpendLimitExceeded { rate_limits, .. } => {
+                    if let Some(snapshot) = rate_limits.as_deref() {
+                        sess.update_rate_limits(&turn_context, snapshot.clone())
+                            .await;
                     }
                     return Err(err);
                 }
@@ -3323,7 +3344,7 @@ async fn try_run_sampling_request(
     let effort = sess
         .reasoning_effort_for_request(&step_context.settings, super::RequestEffortUsage::Sampling)
         .await;
-    let sampling_timing_guard = turn_context
+    let mut sampling_timing_guard = turn_context
         .turn_timing_state
         .begin_sampling(&step_context.session_telemetry);
     let mut response_id_for_assessment = None;
@@ -3924,6 +3945,7 @@ async fn try_run_sampling_request(
                 usage_metadata,
                 reasoning_removals,
                 end_turn,
+                engine_timing,
             } => {
                 let retry_prompt = resampling.finish_response(
                     end_turn,
@@ -3941,6 +3963,8 @@ async fn try_run_sampling_request(
                 }
                 sess.state.lock().await.last_sampling_cot_removed =
                     reasoning_removals.as_ref().map(|counts| !counts.is_empty());
+                sampling_timing_guard
+                    .set_engine_timing(engine_timing.and_then(|timing| timing.completed));
                 response_completed = true;
                 sess.services
                     .analytics_events_client
@@ -4003,6 +4027,7 @@ async fn try_run_sampling_request(
                     });
                 }
                 if let Some(prompt) = retry_prompt {
+                    sampling_timing_guard.mark_resampled();
                     response_completed = false;
                     response_id_for_assessment = None;
                     if let Some(sampled_text) = &sampled_text {

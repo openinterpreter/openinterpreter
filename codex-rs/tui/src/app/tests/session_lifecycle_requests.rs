@@ -132,7 +132,7 @@ async fn late_startup_skills_do_not_overwrite_a_notification_refresh() -> Result
 }
 
 #[tokio::test]
-async fn cloud_skips_skills_refresh_and_ignores_stale_local_result() -> Result<()> {
+async fn cloud_refreshes_account_skills_without_a_skills_list_rpc() -> Result<()> {
     use futures::FutureExt;
 
     let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
@@ -164,7 +164,47 @@ async fn cloud_skips_skills_refresh_and_ignores_stale_local_result() -> Result<(
             .now_or_never()
             .expect("Cloud should not wait for a skills response")?;
     }
-    assert!(events.is_empty());
+    let result = events
+        .recv()
+        .await
+        .expect("background account skill result");
+    let AppEvent::CloudAccountSkillsLoaded {
+        backend,
+        request_id,
+        ..
+    } = &result
+    else {
+        panic!("expected a Cloud account skill result");
+    };
+    let backend = *backend;
+    let request_id = *request_id;
+    assert_eq!(backend, server.backend_id());
+    app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
+        .await?;
+    assert_eq!(
+        app.chat_widget.pending_cloud_skills_refresh,
+        Some(request_id)
+    );
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::CloudAccountSkillsLoaded {
+            backend,
+            request_id: uuid::Uuid::new_v4(),
+            result: Ok(None),
+        },
+    )
+    .await?;
+    assert_eq!(
+        app.chat_widget.pending_cloud_skills_refresh,
+        Some(request_id)
+    );
+
+    app.handle_event(&mut tui, &mut server, result).await?;
+    assert_eq!(app.chat_widget.pending_cloud_skills_refresh, None);
+    app.handle_event(&mut tui, &mut server, AppEvent::RefreshCloudSkillPicker)
+        .await?;
+    assert!(app.chat_widget.pending_cloud_skills_refresh.is_some());
     assert!(commands.try_recv().is_err());
     Ok(())
 }
@@ -2374,7 +2414,7 @@ async fn cloud_startup_loss_holds_input_and_preserves_event_order() -> Result<()
                 if matches!(case, ReturnAfterNewerTurn) {
                     // Leave after B starts. The retained stream still owes A's final.
                     let owner = server.backend_id();
-                    app.app_server_backend_id = Some(owner);
+                    app.bind_test_backend(owner);
                     app.backend_registry.connect(&server);
                     let input = app.chat_widget.capture_thread_input_state();
                     app.retain_thread_subscriptions();
@@ -2830,6 +2870,7 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
         crate::ThreadParamsMode::Cloud,
     );
     let backend_id = server.backend_id();
+    app.bind_test_backend(backend_id);
     let (resume_started, resume_pending) = oneshot::channel();
     let (release_resume, resume_release) = oneshot::channel();
     let mut failed_row = other_thread.clone();
@@ -3620,7 +3661,6 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
     Composer: Keep this draft
     ");
     // Use the regular Command Center Enter action to open a task whose history fails.
-    app.app_server_backend_id = Some(backend_id);
     app.backend_registry.observe(backend_id, failed);
     app.threads
         .overview
@@ -3639,7 +3679,7 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
     let mut backends = crate::app::backend_sessions::BackendSessions::from_initial(server, vec![]);
     app.resume_backend_session(&mut tui, &mut backends, target)
         .await?;
-    assert_eq!(backends.displayed_owner(), backend_id);
+    assert_eq!(app.selected_backend_id(), backend_id);
     assert_eq!(app.chat_widget.thread_id(), Some(original));
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
@@ -4299,6 +4339,7 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
     )
     .await?;
     let backend_id = app_server.backend_id();
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(
         test_thread_session(thread_id, test_path_buf("/tmp/project")),
         Vec::new(),
@@ -4363,6 +4404,8 @@ pub(super) enum HistoryCapabilities {
     ThreadStartDuringLegacyShutdown,
     ConfigReadUnsupported(i64),
     ConfigReadFails,
+    LegacyRateLimits,
+    LegacyRateLimitsIgnoresThreadId,
     SuperBindingsUnsupported,
 }
 
@@ -4513,6 +4556,9 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                 }
             };
             let Some(frame) = frame else { break };
+            if matches!(frame, Ok(Message::Close(_))) {
+                break;
+            }
             // The client can close with requests or notifications pending during shutdown.
             if frame.as_ref().is_err_and(is_recording_client_disconnect) {
                 break;
@@ -4623,6 +4669,46 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                 message: "saved history unavailable".to_string(),
                             },
                         })
+                    } else if matches!(
+                        history_capabilities,
+                        HistoryCapabilities::LegacyRateLimits
+                            | HistoryCapabilities::LegacyRateLimitsIgnoresThreadId
+                    ) && request.method == "account/rateLimits/read"
+                    {
+                        if history_capabilities == HistoryCapabilities::LegacyRateLimits
+                            && params.is_some_and(serde_json::Value::is_object)
+                        {
+                            JSONRPCMessage::Error(JSONRPCError {
+                                id: request_id,
+                                error: JSONRPCErrorError {
+                                    code: -32600,
+                                    message: "Invalid request: invalid type: map, expected unit"
+                                        .into(),
+                                    data: None,
+                                },
+                            })
+                        } else {
+                            // Older ChatGPT responses can omit accountId and still include USD spend.
+                            let unit =
+                                if history_capabilities == HistoryCapabilities::LegacyRateLimits {
+                                    "credit"
+                                } else {
+                                    "usd"
+                                };
+                            let snapshot = serde_json::from_value(serde_json::json!({
+                                "limitId": "codex", "planType": "business",
+                                "individualLimit": {
+                                    "unit": unit, "used": "32", "limit": "100",
+                                    "remainingPercent": 68, "resetsAt": 2000000000
+                                }
+                            }))?;
+                            JSONRPCMessage::Response(JSONRPCResponse {
+                                id: request_id,
+                                result: serde_json::to_value(
+                                    super::rate_limits::account_rate_limits_response(snapshot),
+                                )?,
+                            })
+                        }
                     } else if let HistoryCapabilities::ConfigReadUnsupported(code) =
                         history_capabilities
                         && request.method == "config/read"
@@ -5313,6 +5399,7 @@ async fn in_app_remote_resume_picker_lists_all_providers_after_provider_switch()
     let mut app_server = app_server.with_remote_cwd_override(Some(remote_cwd.clone()));
     // Provider A's conversations must remain visible after switching to provider B.
     app_server.model_provider_override = Some("provider-b".to_string());
+    app.bind_test_backend(app_server.backend_id());
     let mut backends = crate::app::backend_sessions::BackendSessions::new(app_server);
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -5685,6 +5772,7 @@ async fn archive_opens_command_center_before_the_server_replies() -> Result<()> 
             AppServerClient::Cloud(client),
             mode,
         );
+        app.bind_test_backend(server.backend_id());
         app.app_server_target = if mode == crate::ThreadParamsMode::Cloud {
             AppServerTarget::Cloud
         } else {
@@ -5735,7 +5823,9 @@ async fn archive_opens_command_center_before_the_server_replies() -> Result<()> 
         assert_eq!(app.current_displayed_thread_id(), None);
         assert_eq!(app.agents_overview.visible_thread_ids, [other_id]);
         assert_eq!(
-            app.agents_overview.input_states.get(&thread_id),
+            app.threads
+                .input_states
+                .get(&app.thread_view_key(thread_id)),
             Some(&input)
         );
 
@@ -5772,7 +5862,11 @@ async fn archive_opens_command_center_before_the_server_replies() -> Result<()> 
 
         if succeeded {
             assert_eq!(app.agents_overview.visible_thread_ids, [other_id]);
-            assert!(!app.agents_overview.input_states.contains_key(&thread_id));
+            assert!(
+                !app.threads
+                    .input_states
+                    .contains_key(&app.thread_view_key(thread_id))
+            );
             assert!(!app.threads.dynamic_tool_tasks.contains_key(&tool_key));
         } else {
             let task = app
@@ -5799,7 +5893,9 @@ async fn archive_opens_command_center_before_the_server_replies() -> Result<()> 
             ");
             assert!(app.agents_overview.visible_thread_ids.contains(&thread_id));
             assert_eq!(
-                app.agents_overview.input_states.get(&thread_id),
+                app.threads
+                    .input_states
+                    .get(&app.thread_view_key(thread_id)),
                 Some(&input)
             );
         }
@@ -6065,6 +6161,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     .await?;
     Box::pin(app_server.start_dynamic_tool_mcp(
         app.config.clone(),
+        /*source_config*/ Default::default(),
         /*workspace_enabled*/ false,
         app.app_event_tx.clone(),
         app.dynamic_tool_status_updates.clone(),
@@ -6389,6 +6486,7 @@ async fn local_mcp_respects_configured_servers_and_managed_requirements() -> Res
         let result = app_server
             .start_dynamic_tool_mcp(
                 app.config.clone(),
+                /*source_config*/ Default::default(),
                 /*workspace_enabled*/ false,
                 app.app_event_tx.clone(),
                 app.dynamic_tool_status_updates.clone(),
@@ -7221,6 +7319,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             request_id,
             params: ThreadItemsListParams {
                 thread_id: thread_id.to_string(),
+                defer_images: false,
                 turn_id: None,
                 cursor: Some(ThreadItemsListCursor::Opaque(cursor.clone())),
                 limit: Some(crate::app_server_session::HISTORY_ITEM_PAGE_LIMIT),
@@ -8747,6 +8846,12 @@ terminal_visualization_instructions = true
         cwd: stale_cwd,
         owner: crate::worktree_browser::Owner::None,
     });
+    // Only the dirty source names this profile. The checkout uses its committed settings.
+    app.harness_overrides.permission_profile = None;
+    fs::write(
+        source.join(".codex/config.toml"),
+        "default_permissions = 'server-only'\n",
+    )?;
     for mode in [ManagedWorktreeMode::New, ManagedWorktreeMode::Fork] {
         requests.lock().expect("request recorder lock").clear();
         let previous = app.chat_widget.thread_id();
@@ -9624,6 +9729,7 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 let other = crate::start_embedded_app_server_for_picker(&settings.config).await?;
                 let destination = other.backend_id();
                 let source = app_server.backend_id();
+                app.bind_test_backend(app_server.backend_id());
                 let mut backends = crate::app::backend_sessions::BackendSessions::from_initial(
                     app_server,
                     vec![other],
@@ -9634,7 +9740,7 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 assert_eq!(app.other_new_session_backend(&backends).await, None);
                 app.handle_event(
                     &mut tui,
-                    backends.session_at_mut(backends.displayed),
+                    backends.session_at_mut(backends.registered_slot(app.selected_backend_id())),
                     AppEvent::ChooseNewSessionCheckout { name: None },
                 ).await?;
                 assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Use current Git worktree"));
@@ -9656,7 +9762,7 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 )
                 .await
                 .expect("switch the named conversation with its draft");
-                assert_eq!(backends.displayed_owner(), destination);
+                assert_eq!(app.selected_backend_id(), destination);
                 expected_defaults.get_mut(&project_key).unwrap().insert(
                     "chatgpt:user-a".to_string(), "remote.work".to_string(),
                 );
@@ -9687,7 +9793,7 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 ]
                 "#);
                 assert!(!app.threads.overview.blank_sessions.contains_key(&thread_id));
-                assert!(!app.agents_overview.input_states.contains_key(&thread_id));
+                assert!(!app.threads.input_states.contains_key(&app.thread_view_key(thread_id)));
                 assert!(!app.threads.thread_event_channels.contains_key(&thread_id));
                 assert_eq!(
                     recorded_params(&requests, "thread/unsubscribe"),
@@ -9701,7 +9807,7 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 )
                 .await
                 .expect("switch back with the draft");
-                assert_eq!(backends.displayed_owner(), source);
+                assert_eq!(app.selected_backend_id(), source);
                 expected_defaults.get_mut(&project_key).unwrap().insert(
                     "chatgpt:user-a".to_string(), "local".to_string(),
                 );
@@ -9713,12 +9819,14 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                         .contains_key(&destination_thread)
                 );
                 assert!(
-                    !app.agents_overview
-                        .input_states
-                        .contains_key(&destination_thread)
+                    !app.threads.input_states
+                        .contains_key(&app.thread_view_key(destination_thread))
                 );
                 assert!(!app.threads.thread_event_channels.contains_key(&destination_thread));
                 tui.pause_events();
+                let blank = app.current_displayed_thread_id().expect("source draft");
+                app.chat_widget.set_service_tier(Some("flex".into()));
+                app.sync_active_thread_service_tier_to_cached_session().await;
                 // An automatic fresh session may use another connection without changing
                 // the user's last explicit choice.
                 app.start_new_session_on_other_backend(
@@ -9729,6 +9837,10 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
                 )
                 .await
                 .expect("start without an explicit default change");
+                assert_eq!(
+                    app.threads.overview.blank_sessions[&blank].session.service_tier.as_deref(),
+                    Some("flex"),
+                );
                 assert_eq!(saved_defaults()?, expected_defaults);
                 assert_eq!(app.local_settings.tui.default_hosts, expected_defaults);
                 assert_eq!(app.new_thread_host_preference().await, Some("local"));
@@ -9933,6 +10045,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
 
                 assert!(matches!(control, AppRunControl::Continue));
                 assert_eq!(app.chat_widget.thread_id(), Some(root_thread_id));
+                assert_eq!(app.thread_backend_id(child_thread_id), Some(backend_id));
                 // Include the selected root’s receipt as well as the loaded child metadata.
                 assert_eq!(take_backfill_counts(&requests), (1, expected_reads + 1));
                 assert_eq!(

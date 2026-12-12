@@ -609,8 +609,12 @@ async fn responses_websocket_preconnect_reuses_connection_without_replacing_turn
     server.shutdown().await;
 }
 
+#[test_case::test_case(false; "gate off")]
+#[test_case::test_case(true; "gate on")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection() -> anyhow::Result<()> {
+async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection(
+    enabled: bool,
+) -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_websocket_server_with_headers(vec![
@@ -645,6 +649,12 @@ async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection() -> a
         EmptyUserInstructionsProvider,
     )));
     let test = test_codex()
+        .with_config(move |config| {
+            config
+                .features
+                .set_enabled(Feature::RestoredHistoryPrewarm, enabled)
+                .expect("configure restored history prewarm");
+        })
         .with_extensions(Arc::new(extensions.build()))
         .with_user_instructions_provider(instructions.clone())
         .build_with_websocket_server(&server)
@@ -701,23 +711,30 @@ async fn responses_websocket_resume_prewarm_reuses_and_repairs_connection() -> a
     assert!(instructions.load_count() > instruction_loads);
     assert_eq!(warmup.body_json()["generate"], false);
     assert!(warmup.body_json().get("previous_response_id").is_none());
-    let mut actual_history: Vec<ResponseItem> =
-        serde_json::from_value(warmup.body_json()["input"].clone())?;
-    let mut expected_history: Vec<ResponseItem> = serde_json::from_value(json!(expected_history))?;
-    for item in actual_history.iter_mut().chain(&mut expected_history) {
-        item.clear_internal_chat_message_metadata_passthrough();
-    }
-    assert_eq!(actual_history, expected_history);
+    assert_eq!(
+        warmup.body_json()["input"].as_array().unwrap().len(),
+        expected_history.len()
+    );
     assert!(warmup.body_json().get("prompt_cache_options").is_none());
 
     test.submit_text_turn("continue after reconnect").await?;
     assert_eq!(server.handshakes().len(), 2);
     let connections = server.connections();
     assert_eq!(connections[1].len(), 2);
-    assert_eq!(
-        connections[1][1].body_json()["previous_response_id"],
-        "warm-2"
-    );
+    let generation = connections[1][1].body_json();
+    assert_eq!(generation["previous_response_id"], "warm-2");
+    let mut actual_history: Vec<ResponseItem> =
+        serde_json::from_value(warmup.body_json()["input"].clone())?;
+    actual_history.extend(serde_json::from_value::<Vec<ResponseItem>>(
+        generation["input"].clone(),
+    )?);
+    let mut expected_history: Vec<ResponseItem> = serde_json::from_value(json!(expected_history))?;
+    expected_history.push(message_item("continue after reconnect"));
+    actual_history.last_mut().unwrap().set_id(/*new_id*/ None);
+    for item in actual_history.iter_mut().chain(&mut expected_history) {
+        item.clear_internal_chat_message_metadata_passthrough();
+    }
+    assert_eq!(actual_history, expected_history);
 
     test.codex.shutdown_and_wait().await?;
     server.shutdown().await;
@@ -785,7 +802,6 @@ async fn responses_websocket_request_prewarm_reuses_connection() {
             harness.summary,
             /*service_tier*/ None,
             &responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -883,7 +899,6 @@ async fn responses_websocket_request_prewarm_uses_caller_supplied_metadata() {
             harness.summary,
             /*service_tier*/ None,
             &responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -929,7 +944,6 @@ async fn responses_websocket_request_prewarm_traces_logical_request() {
             harness.summary,
             /*service_tier*/ None,
             &prewarm_responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -1394,7 +1408,6 @@ async fn responses_websocket_prewarm_reuses_advisory_model_and_tier_routing_hint
             harness.summary,
             warmup_tier.map(str::to_string),
             &responses_metadata,
-            /*reuse_response*/ true,
         )
         .await
         .expect("websocket prewarm failed");
@@ -1656,6 +1669,13 @@ async fn responses_websocket_includes_timing_metrics_header_when_runtime_metrics
         serde_json::json!({
             "type": "responsesapi.websocket_timing",
             "timing_metrics": {
+                "response_id": "resp-1",
+                "critical_path": {"scope": "response", "num_engine_calls": 1,
+                    "coverage": "missing_harness_boundary",
+                    "engine_iapi_total_ms": 80, "sampling_and_stream_total_ms": 60},
+                "pre_visible_inference": {"version": 1, "complete": true,
+                    "boundary": "first_output_text_or_refusal", "num_engine_calls": 1,
+                    "engine_service_ttft_ms": 100, "engine_service_sampling_ms": 700},
                 "responses_duration_excl_engine_and_client_tool_time_ms": 120,
                 "engine_service_total_ms": 450,
                 "engine_iapi_ttft_total_ms": 310,
@@ -1674,7 +1694,50 @@ async fn responses_websocket_includes_timing_metrics_header_when_runtime_metrics
     let mut client_session = harness.client.new_session();
     let prompt = prompt_with_input(vec![message_item("hello")]);
 
-    stream_until_complete(&mut client_session, &harness, &prompt).await;
+    let responses_metadata = turn_metadata(&harness, /*turn_id*/ None);
+    let mut stream = client_session
+        .stream(
+            &prompt,
+            &harness.model_info,
+            &harness.session_telemetry,
+            harness.effort.clone(),
+            harness.summary,
+            /*service_tier*/ None,
+            &responses_metadata,
+            &codex_rollout_trace::InferenceTraceContext::disabled(),
+        )
+        .await
+        .expect("stream");
+    let (response_id, engine_timing) = loop {
+        if let ResponseEvent::Completed {
+            response_id,
+            engine_timing,
+            ..
+        } = stream.next().await.expect("completion").expect("event")
+        {
+            break (response_id, engine_timing);
+        }
+    };
+    assert_eq!(response_id, "resp-1");
+    assert_eq!(
+        engine_timing,
+        Some(codex_api::ResponseEngineTiming {
+            response_id: "resp-1".into(),
+            completed: Some(codex_api::ResponseEngineDurations {
+                ttft: Duration::from_millis(20),
+                generation: Duration::from_millis(60),
+            }),
+            pre_visible: Some(codex_protocol::protocol::EngineTiming {
+                version: 1,
+                complete: true,
+                boundary:
+                    codex_protocol::protocol::InferenceTimingBoundary::FirstOutputTextOrRefusal,
+                num_engine_calls: 1,
+                engine_service_ttft_ms: Some(100.0),
+                engine_service_sampling_ms: Some(700.0),
+            }),
+        })
+    );
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let handshake = server.single_handshake();
@@ -1682,7 +1745,6 @@ async fn responses_websocket_includes_timing_metrics_header_when_runtime_metrics
         handshake.header(X_RESPONSESAPI_INCLUDE_TIMING_METRICS_HEADER),
         Some("true".to_string())
     );
-
     let summary = harness
         .session_telemetry
         .runtime_metrics_summary()

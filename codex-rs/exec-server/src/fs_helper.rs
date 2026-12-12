@@ -13,7 +13,6 @@ use crate::CreateDirectoryOptions;
 use crate::DiscoverV2CapabilitiesResponse;
 use crate::ExecutorFileSystem;
 use crate::GetMetadataOptions;
-use crate::LocalFileSystem;
 use crate::ReadFileOptions;
 use crate::RemoveOptions;
 use crate::WriteFileOptions;
@@ -92,6 +91,23 @@ pub(crate) enum FsHelperRequest {
     Remove(FsRemoveParams),
     #[serde(rename = "fs/copy")]
     Copy(FsCopyParams),
+}
+
+impl FsHelperRequest {
+    /// Only replayable reads can share a helper. Handle transfers stay one-shot.
+    pub(crate) fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadFile(_)
+                | Self::ReadDirectory(_)
+                | Self::GetMetadata(_)
+                | Self::GetMetadataBatch(_)
+                | Self::Canonicalize(_)
+                | Self::Walk(_)
+                | Self::LoadCapabilityDiscoveries { .. }
+                | Self::DiscoverCapabilityRoots(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,13 +311,12 @@ fn unexpected_response(expected: &str, actual: &str) -> JSONRPCErrorError {
 pub(crate) async fn run_direct_request(
     request: FsHelperRequest,
 ) -> Result<FsHelperPayload, JSONRPCErrorError> {
-    let file_system = DirectFileSystem;
+    let file_system = DirectFileSystem::SANDBOX_HELPER;
     match request {
         FsHelperRequest::LoadCapabilityDiscoveries {
             locations,
             warnings,
         } => {
-            let file_system = LocalFileSystem::unsandboxed();
             let response = load_capability_discovery_batch(&file_system, &locations, warnings)
                 .await
                 .map_err(map_fs_error)?;

@@ -217,6 +217,18 @@ impl ElasticBudgetConfig {
         Ok(policy)
     }
 
+    /// Nested tools whose enclosing exec outputs have a dedicated reservation.
+    pub fn selected_exec_tools(&self) -> &[String] {
+        if self
+            .sections
+            .contains_key(&ElasticSection::TranscriptSelectedExecResults)
+        {
+            &self.selected_exec_tool_names
+        } else {
+            &[]
+        }
+    }
+
     /// Includes fallback policies for sections omitted from the configured map.
     pub fn total_minimum_tokens(&self) -> u128 {
         ElasticSection::ALL
@@ -455,6 +467,9 @@ impl ComposedContext {
                         }
                         SectionContent::Other(item) => cost.add_content(item),
                     }),
+                SectionDelivery::DeveloperEntries(group) => group
+                    .content()
+                    .fold(SectionCost::default(), SectionCost::add_content),
                 SectionDelivery::Message(message) => match &message.content.item {
                     ResponseItem::Message { content, .. } => content
                         .iter()
@@ -573,6 +588,9 @@ pub(super) fn section_tokens(section: &SectionOutput) -> usize {
             .iter()
             .map(|item| section_content_tokens(&item.content))
             .fold(content_framing_tokens(content.len()), usize::saturating_add),
+        SectionDelivery::DeveloperEntries(group) => {
+            TruncationPolicy::Bytes(group.wire_bytes()).token_budget()
+        }
         SectionDelivery::Message(message) => {
             crate::native_tool_call::estimate_tokens(&message.content.item)
         }

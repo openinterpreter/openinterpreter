@@ -36,8 +36,9 @@ pub(super) async fn live_app() -> Result<(
     AppServerSession,
     mpsc::UnboundedReceiver<AppEvent>,
 )> {
-    let (app, tui, events) = make_routed_test_app().await?;
+    let (mut app, tui, events) = make_routed_test_app().await?;
     let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.bind_test_backend(server.backend_id());
     Ok((app, tui, server, events))
 }
 
@@ -46,7 +47,7 @@ pub(super) async fn park_root(
     tui: &mut tui::Tui,
     key: ThreadKey,
 ) -> Result<ThreadId> {
-    app.app_server_backend_id = Some(key.backend_id);
+    app.bind_test_backend(key.backend_id);
     let session = test_thread_session(key.thread_id, app.config.cwd.to_path_buf());
     app.enqueue_primary_thread_session(session, Vec::new())
         .await?;
@@ -56,12 +57,11 @@ pub(super) async fn park_root(
         child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
     app.threads.agent_navigation.mark_running(child);
-    app.capture_root_for_navigation();
+    app.capture_root_for_navigation().await;
     let requests = &app.threads.overview.dispatched_requests;
     assert!(requests.contains_key(&child));
     let next = crate::backend_id::BackendId::new().thread(ThreadId::new());
     assert!(app.reset_thread_event_state_for(Some(next)).await);
-    app.app_server_backend_id = Some(next.backend_id);
     app.insert_attached_widget(next, widget(app, tui));
     app.select_loaded_view(next);
     Ok(child)
@@ -83,13 +83,31 @@ async fn check_idle_root_eviction(retain_current: bool) -> Result<()> {
     let oldest = owner.thread(ThreadId::new());
     let newest = owner.thread(ThreadId::new());
     let running = owner.thread(ThreadId::new());
+    let finished = owner.thread(
+        server
+            .start_thread(&receiver.config)
+            .await?
+            .session
+            .thread_id,
+    );
+    let warm_agent = owner.thread(ThreadId::new());
+    let drafting = owner.thread(ThreadId::new());
+    let orphan = owner.thread(ThreadId::new());
     let next = crate::backend_id::BackendId::new().thread(ThreadId::new());
 
-    for (key, completed) in [(oldest, true), (newest, true), (running, false)] {
-        // Start each root in its own foreground, then collect the parked views on one backend.
+    for (key, completed, root) in [
+        (oldest, true, None),
+        (newest, true, None),
+        (running, false, None),
+        (finished, true, Some(oldest)),
+        (warm_agent, true, Some(newest)),
+        (drafting, true, Some(oldest)),
+        (orphan, false, Some(owner.thread(ThreadId::new()))),
+    ] {
+        // Collect views with independent turn state under the same backend.
         let mut app = make_test_app().await;
         let mut tui = make_test_tui()?;
-        app.app_server_backend_id = Some(owner);
+        app.bind_test_backend(owner);
         let session = test_thread_session(key.thread_id, app.config.cwd.to_path_buf());
         app.enqueue_primary_thread_session(session, Vec::new())
             .await?;
@@ -101,11 +119,10 @@ async fn check_idle_root_eviction(retain_current: bool) -> Result<()> {
         while let Some(event) = app.pop_active_thread_event() {
             app.handle_thread_event_now(event);
         }
-        app.capture_root_for_navigation();
+        app.capture_root_for_navigation().await;
         app.detach_idle_threads_for_navigation(&mut server, next)
             .await;
         assert!(app.reset_thread_event_state_for(Some(next)).await);
-        app.app_server_backend_id = Some(next.backend_id);
         app.insert_attached_widget(next, widget(&app, &mut tui));
         app.select_loaded_view(next);
 
@@ -123,11 +140,17 @@ async fn check_idle_root_eviction(retain_current: bool) -> Result<()> {
             .remove(&key)
             .expect("parked store");
         assert_eq!(parked.store.lock().await.has_parked_turn(), !completed);
-        let view = app.thread_views.remove(key).expect("parked view");
+        let mut view = app.thread_views.remove(key).expect("parked view");
         assert_eq!(
             view.chat_widget.is_user_turn_pending_or_running(),
             !completed
         );
+        if let Some(root) = root {
+            view.parked = Some(ParkedView::Agent(root));
+        }
+        if key == drafting {
+            view.chat_widget.insert_str("keep my draft");
+        }
         receiver.thread_views.insert(key, *view);
         receiver.threads.parked_stores.insert(key, parked);
     }
@@ -136,9 +159,21 @@ async fn check_idle_root_eviction(retain_current: bool) -> Result<()> {
         .thread_views
         .get_mut(oldest)
         .expect("older idle view");
-    older.parked.as_mut().expect("parked root").parked_at -= std::time::Duration::from_secs(1);
+    older
+        .parked
+        .as_mut()
+        .unwrap()
+        .root_mut()
+        .expect("parked root")
+        .parked_at -= std::time::Duration::from_secs(1);
     let target = owner.thread(ThreadId::new());
     if retain_current {
+        // Losing the editor must not lose the subscription before cleanup.
+        receiver.note_thread_stream_gap(finished);
+        receiver
+            .threads
+            .prune_parked_stores(&receiver.thread_views)
+            .await;
         receiver
             .release_idle_threads(&mut server, target, /*detach_current*/ false)
             .await;
@@ -148,9 +183,12 @@ async fn check_idle_root_eviction(retain_current: bool) -> Result<()> {
             .await;
     }
 
-    assert!(!receiver.threads.parked_stores.contains_key(&oldest));
-    assert!(receiver.thread_views.get(oldest).is_none());
-    for key in [newest, running] {
+    assert_unsubscribed(&mut server, finished.thread_id).await?;
+    for key in [oldest, finished] {
+        assert!(!receiver.threads.parked_stores.contains_key(&key));
+        assert!(receiver.thread_views.get(key).is_none());
+    }
+    for key in [newest, running, warm_agent, drafting, orphan] {
         assert!(
             receiver
                 .thread_views
@@ -469,7 +507,6 @@ async fn parked_view_coalesces_refreshes_and_expires_navigation() -> Result<()> 
     use AppEvent::RefreshStatusLineWorkspaceHeadline;
     let (mut app, mut tui, mut server, mut events) = Box::pin(live_app()).await?;
     let owner = server.backend_id();
-    app.app_server_backend_id = Some(owner);
     let (key, sender) = add_parked_widget(&mut app, &mut tui);
     let widget = &mut app.thread_views.get_mut(key).unwrap().chat_widget;
     widget.update_account_state(
@@ -505,8 +542,7 @@ async fn parked_view_coalesces_refreshes_and_expires_navigation() -> Result<()> 
             backend_id: owner,
             event: AppServerEvent::ServerNotification(Box::new(notification)),
         };
-        app.handle_polled_backend_event(&server, owner, &mut HashMap::new(), event)
-            .await;
+        app.handle_polled_backend_event(&server, event).await;
     }
     sender.send(RefreshStatusLineWorkspaceHeadline {
         request_id: Uuid::new_v4(),
@@ -783,10 +819,9 @@ async fn parked_editors_revalidate_account_and_app_changes_on_their_backend() ->
 
     while events.try_recv().is_ok() {}
     let apps = ServerNotification::AppListUpdated(AppListUpdatedNotification { data: vec![] });
+    app.bind_test_backend(other.backend_id);
     app.handle_polled_backend_event(
         &server,
-        other.backend_id,
-        &mut HashMap::new(),
         crate::app_server_session::AppServerSessionEvent {
             backend_id: own.backend_id,
             event: event(apps),
@@ -861,7 +896,7 @@ async fn check_input_recovery(prompt: &str, replace: bool) -> Result<()> {
         assert_ne!(app.current_displayed_thread_id().unwrap(), id);
         app.chat_widget = widget(&app, &mut tui);
         app.bind_thread_view(Some(id));
-        replay.input_state = app.agents_overview.input_states.remove(&id);
+        replay.input_state = app.threads.input_states.remove(&app.thread_view_key(id));
         app.replay_thread_snapshot(replay, /*resume_restored_queue*/ true);
     } else {
         let saved = app.chat_widget.capture_thread_input_state();
@@ -1017,7 +1052,7 @@ async fn detached_peer_keeps_callbacks_pages_and_the_active_command() -> Result<
         /*initial_user_message*/ None,
     );
     app.install_thread_widget(
-        child, init, /*provider*/ None, /*retain_previous*/ true,
+        child, init, /*session*/ None, /*retain_previous*/ true,
     );
     sender.send(row("late callback"));
     app.chat_widget.event_sender().send(row("child"));
@@ -1245,7 +1280,7 @@ async fn activation_presents_only_requests_still_pending_in_the_ledger() -> Resu
 #[tokio::test]
 async fn gap_recovery_revalidates_requests_in_a_running_turn() -> Result<()> {
     let (mut app, _tui, mut server, _events) = Box::pin(live_app()).await?;
-    app.app_server_backend_id = Some(server.backend_id());
+    app.bind_test_backend(server.backend_id());
     start_primary(&mut app, &mut server).await?;
     let mut started = server.start_thread(&app.config).await?;
     let id = started.session.thread_id;
@@ -1567,11 +1602,6 @@ async fn history_search_uses_the_retained_editors_store_without_its_channel() ->
 
 #[tokio::test]
 async fn invalidated_root_unsubscribes_after_its_child_finishes() -> Result<()> {
-    use codex_app_server_protocol::ClientRequest;
-    use codex_app_server_protocol::ThreadUnsubscribeParams;
-    use codex_app_server_protocol::ThreadUnsubscribeResponse;
-    use codex_app_server_protocol::ThreadUnsubscribeStatus;
-
     let (mut app, mut tui, mut server, _events) = Box::pin(live_app()).await?;
     let thread_id = server.start_thread(&app.config).await?.session.thread_id;
     let owner = server.backend_id();
@@ -1609,7 +1639,19 @@ async fn invalidated_root_unsubscribes_after_its_child_finishes() -> Result<()> 
     app.release_idle_threads(&mut server, target, /*detach_current*/ false)
         .await;
 
-    // A second unsubscribe reports whether the first one reached the server.
+    assert_unsubscribed(&mut server, thread_id).await?;
+    assert!(!app.threads.parked_stores.contains_key(&key));
+    server.shutdown().await?;
+    Ok(())
+}
+
+// A second unsubscribe reports whether the first one reached the server.
+async fn assert_unsubscribed(server: &mut AppServerSession, thread_id: ThreadId) -> Result<()> {
+    use codex_app_server_protocol::ClientRequest;
+    use codex_app_server_protocol::ThreadUnsubscribeParams;
+    use codex_app_server_protocol::ThreadUnsubscribeResponse;
+    use codex_app_server_protocol::ThreadUnsubscribeStatus;
+
     let request = ClientRequest::ThreadUnsubscribe {
         request_id: server.next_request_id(),
         params: ThreadUnsubscribeParams {
@@ -1619,8 +1661,6 @@ async fn invalidated_root_unsubscribes_after_its_child_finishes() -> Result<()> 
     let response: ThreadUnsubscribeResponse =
         server.request_handle().request_typed(request).await?;
     assert_ne!(response.status, ThreadUnsubscribeStatus::Unsubscribed);
-    assert!(!app.threads.parked_stores.contains_key(&key));
-    server.shutdown().await?;
     Ok(())
 }
 
@@ -1670,16 +1710,24 @@ async fn parked_image_links_use_the_originating_workspace() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("local.png");
     image::RgbaImage::new(1, 1).save(&path)?;
-    for (origin, foreground) in [
-        (AppServerTarget::Embedded, AppServerTarget::Cloud),
-        (AppServerTarget::Cloud, AppServerTarget::Embedded),
+    for (origin, foreground, as_agent) in [
+        (AppServerTarget::Embedded, AppServerTarget::Cloud, false),
+        (AppServerTarget::Cloud, AppServerTarget::Embedded, false),
+        (AppServerTarget::Embedded, AppServerTarget::Cloud, true),
+        (AppServerTarget::Cloud, AppServerTarget::Embedded, true),
     ] {
         let (mut app, mut tui, server, _events) = Box::pin(live_app()).await?;
         let key = crate::backend_id::BackendId::new().thread(ThreadId::new());
         let expect_link =
             !origin.uses_remote_workspace() && !crate::terminal_capabilities::is_ssh_session();
+        let origin_mode = origin.thread_params_mode();
         app.app_server_target = origin;
         park_root(&mut app, &mut tui, key).await?;
+        if as_agent {
+            let view = app.thread_views.get_mut(key).unwrap();
+            view.chat_widget.thread_params_mode = origin_mode;
+            view.parked = Some(ParkedView::Agent(key.backend_id.thread(ThreadId::new())));
+        }
         app.app_server_target = foreground;
         let image = history_cell::new_view_image_tool_call(
             "view".into(),

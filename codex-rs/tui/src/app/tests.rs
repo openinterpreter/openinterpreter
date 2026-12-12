@@ -36,6 +36,8 @@ mod background_task_defaults_tests;
 mod browsing_pagination_tests;
 #[path = "tests/buffered_replay.rs"]
 mod buffered_replay;
+#[path = "tests/command_auth_daybreak_tests.rs"]
+mod command_auth_daybreak;
 #[path = "tests/connector_policy.rs"]
 mod connector_policy;
 #[path = "tests/disconnect_tests.rs"]
@@ -2957,6 +2959,9 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         app.submit_active_thread_op(&mut app_server, Op::set_thread_name("Review changes".into()))
             .await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
+        // Resume hints use the saved name. Process its receipt before draining unrelated events.
+        let saved = super::agents_overview::tests::next_rename_result(&mut app_event_rx).await;
+        app.handle_event(&mut tui, &mut app_server, saved).await?;
         for (index, (child_thread_id, multi_agent_version)) in child_thread_ids
             .iter()
             .copied()
@@ -3332,6 +3337,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
     proxy.await??;
 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    app.bind_test_backend(server.backend_id());
     let started = server
         .resume_thread(
             &app.local_settings,
@@ -3401,6 +3407,7 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         ));
     }
     finish_discovery(&mut app, &mut tui, &mut server).await?;
+    assert_eq!(app.backend_registry.owner(child), Some(server.backend_id()));
     assert_eq!(
         app.sidebar().unwrap().latest_prompts,
         HashMap::from([
@@ -3783,6 +3790,14 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         ))),
     )
     .await;
+    // The saved name has settled, but the earlier attachment has yet to install.
+    let edit = AppEvent::RenameAgentsOverviewThread {
+        thread_id: child,
+        name: "Edited while opening".into(),
+    };
+    app.handle_event(&mut tui, &mut server, edit).await?;
+    let saved = super::agents_overview::tests::next_rename_result(&mut events).await;
+    app.handle_event(&mut tui, &mut server, saved).await?;
     let notifications = [
         turn_started_notification(child, "during-open"),
         agent_message_delta_notification(child, "during-open", "live-item", "first"),
@@ -3813,6 +3828,10 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
     {
         let store = app.threads.thread_event_channels[&child].store.lock().await;
         assert_eq!(store.active_turn_id(), Some("during-open"));
+        assert_eq!(
+            store.session.as_ref().unwrap().thread_name.as_deref(),
+            Some("Edited while opening")
+        );
         assert_eq!(store.session.as_ref().unwrap().approval_policy, live_policy);
         let deltas: Vec<_> = store
             .buffer
@@ -4881,7 +4900,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
                     Some(image_path),
                 )));
             app.transcript_view.jump_to_latest();
-            app.app_server_backend_id = Some(app_server.backend_id());
+            app.bind_test_backend(app_server.backend_id());
             app.backend_registry.connect(&app_server);
             let mut requests = crate::tui::test_support::record_frame_requests(&mut tui);
             side_frame(&mut app, &mut tui, wide)?;
@@ -5390,9 +5409,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     let frame = side_frame(&mut app, &mut tui, even)?;
     let header = frame.lines().next().unwrap().split_once('│').unwrap().1;
     assert_app_snapshot!("side_chat_tabs", header.trim_end());
-    let owner = app
-        .app_server_backend_id
-        .unwrap_or_else(crate::backend_id::BackendId::new);
+    let owner = app.selected_backend_id();
     let local_registry = std::mem::replace(
         &mut app.backend_registry,
         crate::app::backend_registry::BackendRegistry::new([owner].into()),
@@ -9193,7 +9210,6 @@ async fn make_test_app() -> Box<App> {
         feedback_audience: FeedbackAudience::External,
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
         app_server_target: crate::AppServerTarget::Embedded,
-        app_server_backend_id: None,
         reconnect: Default::default(),
         pending_right_click_paste: None,
         right_click_paste_environment: super::right_click_paste::PasteEnvironment {
@@ -9310,7 +9326,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             feedback_audience: FeedbackAudience::External,
             environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
             app_server_target: crate::AppServerTarget::Embedded,
-            app_server_backend_id: None,
             reconnect: Default::default(),
             pending_right_click_paste: None,
             right_click_paste_environment: super::right_click_paste::PasteEnvironment {
@@ -11998,9 +12013,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let stable_cwd = "/tmp/project";
-    let cwd = test_path_buf(stable_cwd).display().to_string();
-    let transcript = transcript.replace(&cwd, &format!("{stable_cwd:<width$}", width = cwd.len()));
+    let transcript = normalize_snapshot_paths(transcript);
     insta::assert_snapshot!("owned_prompt_revert_retained_history", transcript);
     assert!(Arc::ptr_eq(
         &child,
@@ -13228,7 +13241,7 @@ async fn clear_only_ui_reset_preserves_chat_session_state() {
     }) as Arc<dyn HistoryCell>];
     app.overlay = Some(Overlay::new_transcript(
         app.transcript_cells.clone(),
-        crate::keymap::RuntimeKeymap::defaults().pager,
+        crate::keymap::RuntimeKeymap::defaults().pager.clone(),
         /*copy_on_select*/ false,
         /*mouse_scroll_speed*/ 1.0,
         /*bidi_layout*/ false,

@@ -11,6 +11,7 @@ use super::app_server_requests::ResolvedAppServerRequest;
 use crate::app_command::AppCommand;
 use crate::app_event::AppEvent;
 use crate::app_event::RateLimitRefreshOrigin;
+use crate::app_event::RateLimitSource;
 #[cfg(any(target_os = "windows", test))]
 use crate::app_event::WindowsSandboxEnableMode;
 use crate::app_info::app_info_from_api;
@@ -66,10 +67,7 @@ impl App {
             message = unsupported.message,
             "rejecting unsupported app-server request"
         );
-        if self
-            .app_server_backend_id
-            .is_none_or(|displayed| displayed == owner)
-        {
+        if self.selected_backend_id() == owner {
             self.chat_widget
                 .add_error_message(unsupported.message.clone());
         }
@@ -176,8 +174,11 @@ impl App {
         app_server_client: &AppServerSession,
         event: AppServerEvent,
     ) {
-        self.observe_parked_root_event(app_server_client.backend_id(), &event)
-            .await;
+        let owner = app_server_client.backend_id();
+        if self.observe_rename(owner, &event).await {
+            return;
+        }
+        self.observe_parked_root_event(owner, &event).await;
         match event {
             AppServerEvent::CloudInventoryChanged(lifecycle) => {
                 self.invalidate_cloud_inventory(app_server_client, lifecycle.as_deref());
@@ -475,6 +476,17 @@ impl App {
             }
         }
 
+        let target = server_notification_thread_target(&notification);
+        // Capture delivery before discovery can promote the parked subscription.
+        let delivered = if let ServerNotificationThreadTarget::Thread(id) = target {
+            let key = app_server_client.backend_id().thread(id);
+            self.threads
+                .parked_stores
+                .get(&key)
+                .is_some_and(|parked| self.thread_views.owns_parked_view(key, &parked.store))
+        } else {
+            false
+        };
         self.observe_sidebar_agent_event(&notification);
         if let ServerNotification::ThreadStatusChanged(status) = &notification {
             let _ = self.dynamic_tool_status_updates.send(status.clone());
@@ -490,7 +502,6 @@ impl App {
             return;
         }
         // Hidden helper threads must not enter visible thread routing or overview refreshes.
-        let target = server_notification_thread_target(&notification);
         if let ServerNotificationThreadTarget::Thread(thread_id) = target
             && let Some((_, sender)) = self.threads.temporary_structured_requests.get(&thread_id)
         {
@@ -537,12 +548,9 @@ impl App {
         let startup_restored = self.track_agents_overview_notification(&notification);
         if let ServerNotification::ThreadSettingsUpdated(settings) = &notification
             && let Ok(thread_id) = ThreadId::from_string(&settings.thread_id)
-            && self
-                .update_retained_blank_settings(thread_id, settings)
-                .await
-            && let Some(input) = self.agents_overview.input_states.get_mut(&thread_id)
         {
-            input.pending_thread_settings = Some(settings.clone());
+            let key = app_server_client.backend_id().thread(thread_id);
+            self.update_retained_blank_settings(key, settings).await;
         }
         if startup_restored
             || matches!(
@@ -689,7 +697,8 @@ impl App {
                     // The notification describes the connection account. A parked editor
                     // can receive it only if its own provider uses that account.
                     if key == selected
-                        || (widget.requires_openai_auth && widget.uses_account_quota())
+                        || (widget.requires_openai_auth
+                            && widget.quota_source() == Some(RateLimitSource::Account))
                     {
                         widget.update_account_state(
                             account_display.clone(),
@@ -771,7 +780,11 @@ impl App {
                         .as_mut()
                         .and_then(|store| store.input_state.as_mut())
                         .into_iter()
-                        .chain(self.agents_overview.input_states.get_mut(&thread_id))
+                        .chain(
+                            self.threads
+                                .input_states
+                                .get_mut(&app_server_client.backend_id().thread(thread_id)),
+                        )
                     {
                         if input
                             .pending_steers
@@ -789,6 +802,9 @@ impl App {
                     && !self.pending_startup_thread_start
                     && !background_voice
                 {
+                    return;
+                }
+                if delivered {
                     return;
                 }
                 let untracked_thread =

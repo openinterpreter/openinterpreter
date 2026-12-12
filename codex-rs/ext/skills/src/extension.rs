@@ -208,6 +208,7 @@ where
                     turn_id: Some(thread_store.level_id().to_string()),
                     executor_roots: Vec::new(),
                     host_snapshot: None,
+                    include_plugin_descriptions: false,
                     include_host_skills: false,
                     include_bundled_skills: config.bundled_skills_enabled,
                     include_cloud_skills: false,
@@ -332,6 +333,7 @@ where
                 turn_id: Some(input.turn_id.clone()),
                 executor_roots: Vec::new(),
                 host_snapshot: host_snapshot.clone(),
+                include_plugin_descriptions: false,
                 include_host_skills: host_skills.is_none() && !host_catalog_in_world_state,
                 include_bundled_skills: config.bundled_skills_enabled,
                 // Cloud and executor catalogs come from the prepared step snapshot.
@@ -357,6 +359,10 @@ where
                     entry.authority.kind != SkillSourceKind::Executor
                         && entry.authority.kind != SkillSourceKind::Cloud
                 });
+                let pathless = step_state.pathless_host_skills(input.step_store);
+                if pathless {
+                    step_state.apply_host_read_names(&mut turn_catalog);
+                }
                 let model_info = thread_store.get::<ModelInfo>();
                 let include_usage = model_info
                     .as_deref()
@@ -373,6 +379,7 @@ where
                     include_usage,
                     SkillCatalogRenderPolicy::EXTENSION_COMPATIBLE
                         .with_omitted_descriptions(config.omit_descriptions)
+                        .with_pathless_host_skills(pathless)
                         .with_host_path_compression(
                             input
                                 .step_store
@@ -504,6 +511,7 @@ impl<C> SkillsExtension<C> {
             SkillSourceKind::Custom(_) => SkillReadContext::Custom { mcp_resources },
             SkillSourceKind::Host => SkillReadContext::Host {
                 host_snapshot,
+                package_access: None,
                 accessors: input
                     .environments
                     .iter()

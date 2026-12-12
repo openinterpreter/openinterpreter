@@ -1,4 +1,6 @@
 use crate::McpRefreshReason;
+use crate::SleepFuture;
+use crate::SleepRequest;
 use crate::agent::LocalAgentControl;
 use codex_mcp::McpServerKey;
 use codex_protocol::ContextWindowId;
@@ -2067,6 +2069,7 @@ async fn refresh_runtime_config_refreshes_hooks() -> anyhow::Result<()> {
                     r#async: false,
                     status_message: None,
                     on_failure: None,
+                    include_workspace_roots: false,
                     additional_context_limit: None,
                 }],
             },
@@ -9644,6 +9647,7 @@ async fn refresh_mcp_servers_uses_latest_state_for_existing_turns() {
     let rematerialized_old = session
         .mcp_runtime_for_step(
             &turn_context,
+            &turn_context.model_info().slug,
             &[],
             /*captured_executor_discovery_v2*/ None,
             /*required_servers*/ &[],

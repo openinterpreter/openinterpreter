@@ -868,6 +868,18 @@ impl App {
         thread_id: ThreadId,
     ) -> Result<()> {
         let side_thread_to_discard = self.side_thread_to_discard_after_switch(thread_id);
+        // Finish the linked root's replay before checking whether its child is resident.
+        if self.pending_thread_switch_resets != 0
+            && self.primary_thread_id == self.active_thread_id()
+            && side_thread_to_discard.is_none()
+            && self.view_for_thread(thread_id).is_some()
+        {
+            self.chat_widget
+                .event_sender()
+                .send(AppEvent::SelectAgentThread(thread_id));
+            thread_links::defer_parent_input(&mut self.thread_views);
+            return Ok(());
+        }
         self.select_agent_thread(tui, app_server, thread_id).await?;
         if self.active_thread_id() == Some(thread_id)
             && let Some(side_thread_id) = side_thread_to_discard
@@ -1074,13 +1086,23 @@ impl App {
     ) {
         match result {
             Ok(mut fork) => {
-                app_server.observe_sidebar_fork(&mut fork);
+                let child_thread_id = fork.thread.session.thread_id;
+                let conflict = self
+                    .claim_started_thread(app_server, child_thread_id)
+                    .await
+                    .err();
+                if let Some(error) = &conflict {
+                    fork.boundary = Err(error.to_string());
+                } else {
+                    app_server.observe_sidebar_fork(&mut fork);
+                }
                 let forked = fork.thread;
-                let child_thread_id = forked.session.thread_id;
                 if let Err(err) = fork.boundary {
                     let message =
                         format!("Failed to prepare side conversation {child_thread_id}: {err}");
-                    let discarded = self.discard_side_thread(app_server, child_thread_id).await;
+                    // Cleanup by native ID would discard the original owner's state.
+                    let discarded = conflict.is_some()
+                        || self.discard_side_thread(app_server, child_thread_id).await;
                     if let Some(pending) = self
                         .threads
                         .sidebars

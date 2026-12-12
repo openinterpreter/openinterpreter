@@ -14,11 +14,14 @@ use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::SubAgentActivityKind;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemPayload;
-use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::WebSearchAction as ApiWebSearchAction;
 use codex_core::config::Config;
 use codex_exec_server::BoundOutput;
+use codex_protocol::ToolName;
+use codex_protocol::models::LocalShellStatus;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::models::VIEW_IMAGE_TOOL_NAME;
 use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_utils_path_uri::PathUri;
@@ -35,6 +38,7 @@ use crate::exec_events::CollabToolCallStatus;
 use crate::exec_events::CommandExecutionItem;
 use crate::exec_events::CommandExecutionStatus as ExecCommandExecutionStatus;
 use crate::exec_events::ErrorItem;
+use crate::exec_events::ErrorSeverity;
 use crate::exec_events::FileChangeItem;
 use crate::exec_events::FileUpdateChange;
 use crate::exec_events::ItemCompletedEvent;
@@ -47,6 +51,7 @@ use crate::exec_events::McpToolCallStatus as ExecMcpToolCallStatus;
 use crate::exec_events::PatchApplyStatus as ExecPatchApplyStatus;
 use crate::exec_events::PatchChangeKind as ExecPatchChangeKind;
 use crate::exec_events::ReasoningItem;
+use crate::exec_events::SubAgentActivityKind as ExecSubAgentActivityKind;
 use crate::exec_events::ThreadErrorEvent;
 use crate::exec_events::ThreadEvent;
 use crate::exec_events::ThreadItem as ExecThreadItem;
@@ -65,13 +70,30 @@ pub struct EventProcessorWithJsonOutput {
     last_message_path: Option<PathBuf>,
     next_item_id: AtomicU64,
     raw_to_exec_item_id: HashMap<String, String>,
+    // Keep concurrent calls in invocation order if the turn ends before their results arrive.
+    pending_tool_calls: Vec<PendingToolCall>,
     spawned_thread_ids: HashSet<String>,
     running_todo_list: Option<RunningTodoList>,
-    last_total_token_usage: Option<ThreadTokenUsage>,
+    last_total: Usage,
+    turn_usage: Usage,
     last_critical_error: Option<ThreadErrorEvent>,
     final_message: Option<String>,
     last_agent_message_id: Option<String>,
     emit_final_message_on_shutdown: bool,
+}
+
+// Call IDs are scoped to their output kind. Local shell uses function outputs.
+#[derive(PartialEq)]
+enum RawCall {
+    Function(String),
+    Custom(String),
+    Search(String),
+}
+
+struct PendingToolCall {
+    call: RawCall,
+    tool: String,
+    started_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,9 +115,11 @@ impl EventProcessorWithJsonOutput {
             last_message_path,
             next_item_id: AtomicU64::new(0),
             raw_to_exec_item_id: HashMap::new(),
+            pending_tool_calls: Vec::new(),
             spawned_thread_ids: HashSet::new(),
             running_todo_list: None,
-            last_total_token_usage: None,
+            last_total: Usage::default(),
+            turn_usage: Usage::default(),
             last_critical_error: None,
             final_message: None,
             last_agent_message_id: None,
@@ -120,19 +144,6 @@ impl EventProcessorWithJsonOutput {
             .to_string()
         });
         self.output.stdout(line);
-    }
-
-    fn usage_from_last_total(&self) -> Usage {
-        let Some(usage) = self.last_total_token_usage.as_ref() else {
-            return Usage::default();
-        };
-        Usage {
-            input_tokens: usage.total.input_tokens,
-            cached_input_tokens: usage.total.cached_input_tokens,
-            cache_write_input_tokens: usage.total.cache_write_input_tokens,
-            output_tokens: usage.total.output_tokens,
-            reasoning_output_tokens: usage.total.reasoning_output_tokens,
-        }
     }
 
     pub fn map_todo_items(plan: &[codex_app_server_protocol::TurnPlanStep]) -> Vec<TodoItem> {
@@ -252,10 +263,10 @@ impl EventProcessorWithJsonOutput {
                 id: make_id(),
                 details: ThreadItemDetails::CollabToolCall(CollabToolCallItem {
                     tool: match tool {
-                        CollabAgentTool::SendMessage
-                        | CollabAgentTool::FollowupTask
-                        | CollabAgentTool::InterruptAgent
-                        | CollabAgentTool::ListAgents => return None,
+                        CollabAgentTool::SendMessage => CollabTool::SendMessage,
+                        CollabAgentTool::FollowupTask => CollabTool::FollowupTask,
+                        CollabAgentTool::InterruptAgent => CollabTool::InterruptAgent,
+                        CollabAgentTool::ListAgents => CollabTool::ListAgents,
                         CollabAgentTool::SpawnAgent => CollabTool::SpawnAgent,
                         CollabAgentTool::SendInput => CollabTool::SendInput,
                         CollabAgentTool::ResumeAgent => CollabTool::Wait,
@@ -303,7 +314,7 @@ impl EventProcessorWithJsonOutput {
                         CollabAgentToolCallStatus::InProgress => CollabToolCallStatus::InProgress,
                         CollabAgentToolCallStatus::Completed => CollabToolCallStatus::Completed,
                         CollabAgentToolCallStatus::Failed => CollabToolCallStatus::Failed,
-                        CollabAgentToolCallStatus::Interrupted => return None,
+                        CollabAgentToolCallStatus::Interrupted => CollabToolCallStatus::Interrupted,
                     },
                 }),
             }),
@@ -327,15 +338,152 @@ impl EventProcessorWithJsonOutput {
                     results: item.results,
                 }),
             }),
-            _ => None,
+            ThreadItemPayload::DynamicToolCall {
+                namespace, tool, ..
+            } => Some(ExecThreadItem::tool_call(
+                make_id(),
+                ToolName::new(namespace, tool).to_string(),
+            )),
+            ThreadItemPayload::ImageView { .. } => {
+                Some(ExecThreadItem::tool_call(make_id(), VIEW_IMAGE_TOOL_NAME))
+            }
+            ThreadItemPayload::ImageGeneration(_) => {
+                Some(ExecThreadItem::tool_call(make_id(), "image_generation"))
+            }
+            ThreadItemPayload::Sleep(_) => Some(ExecThreadItem::tool_call(make_id(), "sleep")),
+            ThreadItemPayload::FunctionCallOutput {
+                namespace, name, ..
+            } => Some(ExecThreadItem {
+                id: make_id(),
+                details: ThreadItemDetails::FunctionCallOutput {
+                    name: ToolName::new(namespace, name).to_string(),
+                },
+            }),
+            ThreadItemPayload::HookPrompt { .. } => Some(ExecThreadItem {
+                id: make_id(),
+                details: ThreadItemDetails::HookPrompt,
+            }),
+            ThreadItemPayload::SubAgentActivity { kind, .. } => {
+                let kind = match kind {
+                    // collect_spawn already emits the complete spawn_agent pair.
+                    SubAgentActivityKind::Started => return None,
+                    SubAgentActivityKind::Interacted => ExecSubAgentActivityKind::Interacted,
+                    SubAgentActivityKind::Interrupted => ExecSubAgentActivityKind::Interrupted,
+                    SubAgentActivityKind::Completed => ExecSubAgentActivityKind::Completed,
+                };
+                Some(ExecThreadItem {
+                    id: make_id(),
+                    details: ThreadItemDetails::SubAgentActivity { kind },
+                })
+            }
+            ThreadItemPayload::UserMessage { .. }
+            | ThreadItemPayload::Plan { .. }
+            | ThreadItemPayload::EnteredReviewMode { .. }
+            | ThreadItemPayload::ExitedReviewMode { .. }
+            | ThreadItemPayload::ContextCompaction { .. } => None,
         }
+    }
+
+    // Prefer typed items, which remove their pending call before its raw output arrives.
+    // Code Mode's exec has no typed item and starts before its nested tools.
+    fn raw_tool_event(&mut self, item: ResponseItem) -> Option<ThreadEvent> {
+        let mut code_mode_exec = false;
+        let (call, tool) = match item {
+            ResponseItem::CustomToolCall {
+                call_id,
+                namespace,
+                name,
+                ..
+            } => {
+                let tool = ToolName::new(namespace, name);
+                code_mode_exec = tool.is_default_namespace() && tool.name == "exec";
+                (Some(RawCall::Custom(call_id)), tool.to_string())
+            }
+            ResponseItem::FunctionCall {
+                call_id,
+                namespace,
+                name,
+                ..
+            } => (
+                Some(RawCall::Function(call_id)),
+                ToolName::new(namespace, name).to_string(),
+            ),
+            ResponseItem::ToolSearchCall { call_id, .. } => {
+                (call_id.map(RawCall::Search), "tool_search".into())
+            }
+            // Native image responses have no live typed item. The image tool extension
+            // emits a typed item for a function call, which follows the keyed path above.
+            ResponseItem::ImageGenerationCall { .. } => (None, "image_generation".into()),
+            ResponseItem::LocalShellCall {
+                status: LocalShellStatus::Completed,
+                ..
+            } => (None, "local_shell".into()),
+            ResponseItem::LocalShellCall { call_id, .. } => {
+                let Some(call_id) = call_id else {
+                    let item = ExecThreadItem::tool_call(self.next_item_id(), "local_shell");
+                    return Some(ThreadEvent::ItemStarted(ItemStartedEvent { item }));
+                };
+                (Some(RawCall::Function(call_id)), "local_shell".into())
+            }
+            ResponseItem::CustomToolCallOutput { call_id, .. } => {
+                return self.complete_raw_tool(RawCall::Custom(call_id));
+            }
+            ResponseItem::FunctionCallOutput {
+                call_id: Some(call_id),
+                ..
+            } => return self.complete_raw_tool(RawCall::Function(call_id)),
+            ResponseItem::ToolSearchOutput {
+                call_id: Some(call_id),
+                ..
+            } => return self.complete_raw_tool(RawCall::Search(call_id)),
+            _ => return None,
+        };
+        // Standalone response items have no separate tool output to wait for.
+        let Some(call) = call else {
+            let item = ExecThreadItem::tool_call(self.next_item_id(), tool);
+            return Some(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
+        };
+        let started_id = code_mode_exec.then(|| self.next_item_id());
+        let started = started_id.as_ref().map(|id| {
+            let item = ExecThreadItem::tool_call(id.clone(), &tool);
+            ThreadEvent::ItemStarted(ItemStartedEvent { item })
+        });
+        self.pending_tool_calls.push(PendingToolCall {
+            call,
+            tool,
+            started_id,
+        });
+        started
+    }
+
+    fn complete_raw_tool(&mut self, call: RawCall) -> Option<ThreadEvent> {
+        let index = self
+            .pending_tool_calls
+            .iter()
+            .position(|pending| pending.call == call)?;
+        let pending = self.pending_tool_calls.remove(index);
+        let id = pending.started_id.unwrap_or_else(|| self.next_item_id());
+        let item = ExecThreadItem::tool_call(id, pending.tool);
+        Some(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }))
+    }
+
+    // Only the first event for a typed item replaces a pending raw call.
+    fn new_typed_item_id(&mut self, call_id: &str) -> String {
+        // Searches and Code Mode exec never produce a typed tool item.
+        if let Some(index) = self.pending_tool_calls.iter().position(|pending| {
+            pending.started_id.is_none()
+                && matches!(&pending.call, RawCall::Function(id) | RawCall::Custom(id) if id == call_id)
+        }) {
+            self.pending_tool_calls.remove(index);
+        }
+        self.next_item_id()
     }
 
     fn started_item_id(&mut self, raw_id: &str) -> String {
         if let Some(existing) = self.raw_to_exec_item_id.get(raw_id) {
             return existing.clone();
         }
-        let exec_id = self.next_item_id();
+        let exec_id = self.new_typed_item_id(raw_id);
         self.raw_to_exec_item_id
             .insert(raw_id.to_string(), exec_id.clone());
         exec_id
@@ -344,10 +492,11 @@ impl EventProcessorWithJsonOutput {
     fn completed_item_id(&mut self, raw_id: &str) -> String {
         self.raw_to_exec_item_id
             .remove(raw_id)
-            .unwrap_or_else(|| self.next_item_id())
+            .unwrap_or_else(|| self.new_typed_item_id(raw_id))
     }
 
     fn map_started_item(&mut self, item: ThreadItemPayload) -> Option<ExecThreadItem> {
+        // Async message tools reuse the call ID for a separate agent message.
         match item {
             ThreadItemPayload::AgentMessage { .. } | ThreadItemPayload::Reasoning { .. } => None,
             other => {
@@ -392,7 +541,7 @@ impl EventProcessorWithJsonOutput {
             return;
         }
 
-        let id = self.next_item_id();
+        let id = self.new_typed_item_id(item.id());
         let item = |status| ExecThreadItem {
             id: id.clone(),
             details: ThreadItemDetails::CollabToolCall(CollabToolCallItem {
@@ -450,7 +599,10 @@ impl EventProcessorWithJsonOutput {
             events: vec![ThreadEvent::ItemCompleted(ItemCompletedEvent {
                 item: ExecThreadItem {
                     id: self.next_item_id(),
-                    details: ThreadItemDetails::Error(ErrorItem { message }),
+                    details: ThreadItemDetails::Error(ErrorItem {
+                        message,
+                        severity: Some(ErrorSeverity::Warning),
+                    }),
                 },
             })],
             status: CodexStatus::Running,
@@ -470,18 +622,10 @@ impl EventProcessorWithJsonOutput {
                     }
                     _ => notification.summary,
                 };
-                events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                    item: ExecThreadItem {
-                        id: self.next_item_id(),
-                        details: ThreadItemDetails::Error(ErrorItem { message }),
-                    },
-                }));
-                CodexStatus::Running
+                return self.collect_warning(message);
             }
             ServerNotification::Warning(notification) => {
-                let warning = self.collect_warning(notification.message);
-                events.extend(warning.events);
-                warning.status
+                return self.collect_warning(notification.message);
             }
             ServerNotification::Error(notification) => {
                 let message = match notification.error.additional_details {
@@ -502,15 +646,13 @@ impl EventProcessorWithJsonOutput {
                     }
                     _ => notification.summary,
                 };
-                events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                    item: ExecThreadItem {
-                        id: self.next_item_id(),
-                        details: ThreadItemDetails::Error(ErrorItem { message }),
-                    },
-                }));
-                CodexStatus::Running
+                return self.collect_warning(message);
             }
             ServerNotification::HookStarted(_) | ServerNotification::HookCompleted(_) => {
+                CodexStatus::Running
+            }
+            ServerNotification::RawResponseItemCompleted(notification) => {
+                events.extend(self.raw_tool_event(notification.item));
                 CodexStatus::Running
             }
             ServerNotification::ItemStarted(notification) => {
@@ -535,6 +677,7 @@ impl EventProcessorWithJsonOutput {
                     item: ExecThreadItem {
                         id: self.next_item_id(),
                         details: ThreadItemDetails::Error(ErrorItem {
+                            severity: None,
                             message: format!(
                                 "model rerouted: {} -> {} ({:?})",
                                 notification.from_model, notification.to_model, notification.reason
@@ -546,10 +689,35 @@ impl EventProcessorWithJsonOutput {
             }
             ServerNotification::ModelVerification(_) => CodexStatus::Running,
             ServerNotification::ThreadTokenUsageUpdated(notification) => {
-                self.last_total_token_usage = Some(notification.token_usage);
+                // Compaction can reset the cumulative counters before completion.
+                // Keep tokens already observed and start counting from the reset.
+                let total = notification.token_usage.total;
+                let previous = &mut self.last_total;
+                let delta = |old: &mut i64, new: i64| (new - std::mem::replace(old, new)).max(0);
+                let usage = &mut self.turn_usage;
+                usage.input_tokens += delta(&mut previous.input_tokens, total.input_tokens);
+                usage.cached_input_tokens +=
+                    delta(&mut previous.cached_input_tokens, total.cached_input_tokens);
+                usage.cache_write_input_tokens += delta(
+                    &mut previous.cache_write_input_tokens,
+                    total.cache_write_input_tokens,
+                );
+                usage.output_tokens += delta(&mut previous.output_tokens, total.output_tokens);
+                usage.reasoning_output_tokens += delta(
+                    &mut previous.reasoning_output_tokens,
+                    total.reasoning_output_tokens,
+                );
                 CodexStatus::Running
             }
             ServerNotification::TurnCompleted(notification) => {
+                // Even an aborted call without a result is an attempt. Don't invent a completion.
+                for pending in std::mem::take(&mut self.pending_tool_calls) {
+                    if pending.started_id.is_none() {
+                        events.push(ThreadEvent::ItemStarted(ItemStartedEvent {
+                            item: ExecThreadItem::tool_call(self.next_item_id(), pending.tool),
+                        }));
+                    }
+                }
                 if let Some(running) = self.running_todo_list.take() {
                     events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
                         item: ExecThreadItem {
@@ -577,7 +745,7 @@ impl EventProcessorWithJsonOutput {
                         }
                         self.emit_final_message_on_shutdown = true;
                         events.push(ThreadEvent::TurnCompleted(TurnCompletedEvent {
-                            usage: self.usage_from_last_total(),
+                            usage: std::mem::take(&mut self.turn_usage),
                         }));
                         CodexStatus::InitiateShutdown
                     }
@@ -638,6 +806,8 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::TurnStarted(_) => {
+                self.final_message = None;
+                self.last_agent_message_id = None;
                 self.spawned_thread_ids.clear();
                 events.push(ThreadEvent::TurnStarted(TurnStartedEvent {}));
                 CodexStatus::Running

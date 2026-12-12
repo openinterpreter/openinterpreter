@@ -1,6 +1,8 @@
 //! Bounded, append-only aliases shared by rendering and reads within a live thread.
 //! Step snapshots retain their assignments; aliases are not persisted across resume or fork.
 
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -29,7 +31,17 @@ pub(crate) struct SkillLocator {
 
 impl From<String> for SkillLocator {
     fn from(value: String) -> Self {
-        let alias_source = value.split_once('/').and_then(|(root, suffix)| {
+        let alias_source = Self::parse_alias_source(&value);
+        Self {
+            value,
+            alias_source,
+        }
+    }
+}
+
+impl SkillLocator {
+    pub(crate) fn parse_alias_source(value: &str) -> Option<SkillSourceKind> {
+        value.split_once('/').and_then(|(root, suffix)| {
             if suffix.is_empty() {
                 return None;
             }
@@ -48,11 +60,7 @@ impl From<String> for SkillLocator {
             ]
             .into_iter()
             .find(|source| alias_prefix(source) == Some(prefix))
-        });
-        Self {
-            value,
-            alias_source,
-        }
+        })
     }
 }
 
@@ -213,6 +221,35 @@ impl AliasPlan {
             let root: Arc<str> = root.into();
             plan.known_roots.insert(Arc::clone(&root));
             plan.roots.push(AliasRoot { name, value: root });
+        }
+    }
+
+    /// Keep mappings already printed in this context window valid across inventory changes and resume.
+    #[cfg(test)]
+    pub(crate) fn preserve_host_roots(&mut self, published: &BTreeMap<String, String>) {
+        if published.is_empty() {
+            return;
+        }
+        let current = std::mem::take(&mut self.roots);
+        self.known_roots.clear();
+        let mut next = 0;
+        for (name, path) in published {
+            let value = Arc::<str>::from(path.as_str());
+            self.known_roots.insert(Arc::clone(&value));
+            self.roots.push(AliasRoot {
+                name: name.clone(),
+                value,
+            });
+        }
+        for mut root in current {
+            if self.known_roots.insert(Arc::clone(&root.value)) {
+                while published.contains_key(&format!("r{next}")) {
+                    next += 1;
+                }
+                root.name = format!("r{next}");
+                next += 1;
+                self.roots.push(root);
+            }
         }
     }
 

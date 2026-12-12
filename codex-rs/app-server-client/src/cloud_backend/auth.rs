@@ -36,6 +36,36 @@ pub(crate) struct CloudPluginCatalog {
 }
 
 impl CloudPluginCatalog {
+    pub(crate) async fn uploaded_skills(
+        &self,
+    ) -> Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+        let account_changed =
+            |_| eyre!("Your ChatGPT sign-in changed. Reopen Cloud to load skills.");
+        let catalog = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| eyre!("Could not load your ChatGPT account skills."))?;
+        let auth = self.current_auth().await.map_err(account_changed)?;
+        let response = catalog.uploaded_skills(&auth).await;
+        self.current_auth().await.map_err(account_changed)?;
+        Ok(response
+            .inspect_err(|_| tracing::warn!("Cloud skill discovery failed"))
+            .ok())
+    }
+
+    /// Preview clients remain bound to their original token even when the independent
+    /// plugin catalog can use refreshed credentials for the same account.
+    pub(crate) async fn bound_login_is_current(&self) -> bool {
+        if self.login.permit.check().is_err() {
+            return false;
+        }
+        let current = self.current_auth().await.is_ok_and(|auth| {
+            auth.get_token()
+                .is_ok_and(|token| token == self.login.token)
+        });
+        current && self.login.permit.check().is_ok()
+    }
+
     async fn current_auth(&self) -> io::Result<CodexAuth> {
         let changed = || io::Error::other(CloudRecoverySignInChanged);
         let auth = self
@@ -121,6 +151,7 @@ fn client_requirements(mut requirements: ConfigRequirementsToml) -> Result<Confi
     requirements.rules = None;
     requirements.auto_review = None;
     requirements.guardian_policy_config = None;
+    requirements.additional_developer_instructions = None;
     let mut requirements = device_client_requirements(requirements)?;
 
     // Hooks run on the executor. Other features can configure the client's
@@ -257,4 +288,4 @@ async fn connect_with_policy(
 
 #[cfg(test)]
 #[path = "auth_tests.rs"]
-mod tests;
+pub(super) mod tests;

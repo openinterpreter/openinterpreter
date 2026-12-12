@@ -165,9 +165,10 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
-        self.empty_state_animation.borrow_mut().dismiss();
+        self.dismiss_empty_state();
         if !self.app_event_tx.view_focused()
             || self.input_queue.rate_limit_recovery_pending
+            || (self.daybreak_refresh_pending && !self.turn_lifecycle.agent_turn_running)
             || self.pending_image_submission.is_some()
             || self.safety_recourse.is_some()
         {
@@ -235,6 +236,19 @@ impl ChatWidget {
             && user_message.local_images.is_empty()
             && user_message.remote_image_urls.is_empty()
         {
+            return (false, None);
+        }
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && user_message
+                .mention_bindings
+                .iter()
+                .any(|binding| codex_core_plugins::remote::is_cloud_skill_uri(&binding.path))
+        {
+            self.add_error_message("Remove the Cloud skill or send this prompt in Cloud.".into());
+            self.restore_user_message_to_composer(user_message_for_restore(
+                user_message,
+                &history_record,
+            ));
             return (false, None);
         }
         if (!user_message.local_images.is_empty() || !user_message.remote_image_urls.is_empty())
@@ -328,6 +342,7 @@ impl ChatWidget {
             ),
             UserMessageSource::SafetyRecourse => (CloudSubmissionIntent::UseKnownTurn, source),
         };
+        let mut selected_app_ids = HashSet::new();
         if !text.is_empty() {
             let mut wire_elements = app_server_text_elements(&text_elements);
             let use_link = |binding: &MentionBinding| {
@@ -341,9 +356,14 @@ impl ChatWidget {
                     &mut wire_elements,
                     &mention_bindings,
                     |binding, _| {
-                        use_link(binding)
-                            .then(|| crate::mention_codec::format_plugin_mention_link(binding))
-                            .flatten()
+                        if !use_link(binding) {
+                            return None;
+                        }
+                        let link = crate::mention_codec::format_cloud_mention_link(binding)?;
+                        if let Some(id) = binding.path.strip_prefix("app://") {
+                            selected_app_ids.insert(id.to_string());
+                        }
+                        Some(link)
                     },
                 )
             } else {
@@ -372,7 +392,9 @@ impl ChatWidget {
         let mut selected_skill_paths = HashSet::new();
         let mut selected_plugin_ids: HashSet<String> = HashSet::new();
 
-        if let Some(skills) = self.bottom_pane.skills() {
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && let Some(skills) = self.bottom_pane.skills()
+        {
             skill_names_lower = skills
                 .iter()
                 .map(|skill| skill.name.to_ascii_lowercase())
@@ -442,7 +464,6 @@ impl ChatWidget {
             }
         }
 
-        let mut selected_app_ids: HashSet<String> = HashSet::new();
         if let Some(apps) = self.connectors_for_mentions() {
             for binding in &mention_bindings {
                 let Some(app_id) = binding
