@@ -69,8 +69,7 @@ impl App {
                     backends.picker_views(displayed_owner),
                     displayed_owner,
                 ),
-                self.primary_thread_id
-                    .or(self.current_displayed_thread_id()),
+                self.root_thread_id().or(self.current_displayed_thread_id()),
             )
             .await;
         match selection {
@@ -122,10 +121,16 @@ impl App {
             }
             SessionSelection::Exit
             | SessionSelection::StartFresh
-            | SessionSelection::AgentsOverview => {
-                self.refresh_in_memory_config_from_disk_best_effort("closing the session picker")
-                    .await;
-            }
+            | SessionSelection::AgentsOverview => match self.load_local_settings().await {
+                Ok((settings, show_raw_agent_reasoning)) => {
+                    self.config.show_raw_agent_reasoning = show_raw_agent_reasoning;
+                    self.local_settings = self.local_settings.preserve_live_settings(settings);
+                    self.refresh_live_preferences();
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to reload preferences after closing the session picker")
+                }
+            },
             SessionSelection::Fork(_) => {}
         }
 

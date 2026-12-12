@@ -1916,7 +1916,9 @@ impl MessageProcessor {
                     .await
             }
             ClientRequest::TurnSteer { params, .. } => {
-                self.turn_processor.turn_steer(&request_id, params).await
+                self.turn_processor
+                    .turn_steer(&request_id, params, &self.thread_processor.background_tasks)
+                    .await
             }
             ClientRequest::TurnSettingsUpdate { params, .. } => {
                 self.turn_processor
@@ -2060,6 +2062,11 @@ impl MessageProcessor {
                     .await
                     .map(|response| Some(response.into()))
             }
+            ClientRequest::AccountSessionsAdd { params, .. } => self
+                .account_processor
+                .add_account_session(params)
+                .await
+                .map(|response| Some(response.into())),
             ClientRequest::AccountSessionsList { params, .. } => self
                 .account_processor
                 .list_account_sessions(params)

@@ -46,6 +46,7 @@ pub use thread_lifecycle::ThreadIdleCause;
 pub use thread_lifecycle::ThreadIdleInput;
 pub use thread_lifecycle::ThreadOriginator;
 pub use thread_lifecycle::ThreadReadyInput;
+pub use thread_lifecycle::ThreadReattachInput;
 pub use thread_lifecycle::ThreadResumeInput;
 pub use thread_lifecycle::ThreadStartInput;
 pub use thread_lifecycle::ThreadStopInput;
@@ -132,16 +133,19 @@ pub trait ContextContributor: Send + Sync {
         std::any::type_name::<Self>()
     }
 
-    /// Returns thread-scoped context using the supplied extension state.
+    /// Contributes thread context when building a fresh window, including after compaction.
+    /// Use the prepared step for decisions that must agree with its tools and World State.
     fn contribute_thread_context<'a>(
         &'a self,
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
+        step_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
             let _self = self;
             let _session_store = session_store;
             let _thread_store = thread_store;
+            let _step_store = step_store;
             Vec::new()
         })
     }
@@ -193,6 +197,19 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
 
     /// Called after the host constructs a runtime from persisted history.
     fn on_thread_resume<'a>(&'a self, input: ThreadResumeInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            let _self = self;
+            let _input = input;
+        })
+    }
+
+    /// Called when history prewarm is requested for an already-loaded, idle thread.
+    ///
+    /// The host awaits the callback before prepare returns. Keep it limited to
+    /// starting or reusing extension-owned background work. Use thread-scoped
+    /// state for results and revalidate them before use. Cancel and join any
+    /// remaining work in [Self::on_thread_stop].
+    fn on_thread_reattach<'a>(&'a self, input: ThreadReattachInput<'a>) -> ExtensionFuture<'a, ()> {
         Box::pin(async move {
             let _self = self;
             let _input = input;

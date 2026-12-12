@@ -11,6 +11,7 @@ use crate::legacy_core::config::Config;
 use codex_app_server_protocol as protocol;
 use codex_cloud_client as cloud;
 use codex_config::CloudConfigBundleLoader;
+use codex_config::ConfigLayerSource;
 use codex_config::ConfigLoadOptions;
 use codex_config::ConfigRequirementsToml;
 use codex_config::LoaderOverrides;
@@ -23,6 +24,7 @@ use color_eyre::eyre::Result;
 use color_eyre::eyre::bail;
 use color_eyre::eyre::eyre;
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -53,6 +55,10 @@ impl CloudPluginCatalog {
             .ok())
     }
 
+    pub(crate) fn supports_recovery(&self) -> bool {
+        self.login.supports_recovery()
+    }
+
     /// Preview clients remain bound to their original token even when the independent
     /// plugin catalog can use refreshed credentials for the same account.
     pub(crate) async fn bound_login_is_current(&self) -> bool {
@@ -64,6 +70,25 @@ impl CloudPluginCatalog {
                 .is_ok_and(|token| token == self.login.token)
         });
         current && self.login.permit.check().is_ok()
+    }
+
+    pub(super) async fn builtin_skill_files(&self, uris: &[String]) -> Result<Vec<String>> {
+        let changed = |_| {
+            super::PreflightRejection(
+                "Reopen Cloud to load skills with your current ChatGPT sign-in.",
+            )
+        };
+        let catalog = self.catalog.as_ref().ok_or(super::PreflightRejection(
+            "Could not load your ChatGPT account skills.",
+        ))?;
+        let auth = self.current_auth().await.map_err(changed)?;
+        let files = catalog.builtin_skill_files(&auth, uris).await;
+        self.current_auth().await.map_err(changed)?;
+        files.map_err(|_| {
+            super::PreflightRejection(
+            "Could not load the selected ChatGPT skill as text. Try again or remove the mention.",
+        ).into()
+        })
     }
 
     async fn current_auth(&self) -> io::Result<CodexAuth> {
@@ -195,7 +220,17 @@ pub async fn connect_cli(
     ) -> std::io::Result<CloudConfigBundleLoader>,
 ) -> Result<AppServerClient> {
     validate_cli_config(config)?;
-    connect_with_policy(config, async |storage, auth| {
+    let user_config_files = config
+        .config_layer_stack
+        .layers_low_to_high()
+        .filter_map(|layer| match &layer.name {
+            ConfigLayerSource::User { file, .. } if !loader_overrides.ignore_user_config => {
+                Some(file.to_path_buf())
+            }
+            _ => None,
+        })
+        .collect();
+    connect_with_policy(config, user_config_files, async |storage, auth| {
         let original = config.config_layer_stack.requirements_toml();
         let cloud_config_bundle = load_bundle(storage.clone(), auth, original).await?;
         let (current, layers) = codex_config::loader::load_managed_requirements_with_layers(
@@ -225,6 +260,7 @@ pub async fn connect_cli(
 
 async fn connect_with_policy(
     config: &Config,
+    user_config_files: Vec<PathBuf>,
     check_policy: impl AsyncFnOnce(&AuthConfig, &CodexAuth) -> Result<()>,
 ) -> Result<AppServerClient> {
     // The preview borrows Local's policy without owning credential updates.
@@ -283,6 +319,7 @@ async fn connect_with_policy(
             workspace_routing: None,
         },
         title_client,
+        user_config_files,
     ))
 }
 

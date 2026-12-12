@@ -112,7 +112,9 @@ impl QueuedUserMessage {
         match self.action {
             QueuedInputAction::Literal => true,
             QueuedInputAction::Plain => self.user_message.text.trim_start().starts_with('/'),
-            QueuedInputAction::ParseSlash | QueuedInputAction::RunShell => false,
+            QueuedInputAction::ParseSlash
+            | QueuedInputAction::PersistentCommand
+            | QueuedInputAction::RunShell => false,
         }
     }
 
@@ -223,10 +225,12 @@ pub(crate) struct ThreadInputState {
     pub(super) submit_pending_steers_after_interrupt: bool,
     pub(super) current_collaboration_mode: CollaborationMode,
     pub(super) active_collaboration_mask: Option<CollaborationModeMask>,
+    pub(super) effort_before_persistent: HashMap<super::ModeKind, ReasoningEffortConfig>,
     pub(super) plan_mode_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(super) status_surface_overrides: StatusSurfaceOverrides,
     pub(super) task_running: bool,
     pub(super) agent_turn_running: bool,
+    pub(super) input_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

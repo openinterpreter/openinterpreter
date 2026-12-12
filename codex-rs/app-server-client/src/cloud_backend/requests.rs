@@ -22,6 +22,7 @@ pub(super) struct UnsupportedOperation(pub(super) String);
 pub(super) struct Requests {
     pub(super) client: std::sync::Arc<cloud::Client>,
     pub(super) account: protocol::GetAccountResponse,
+    pub(super) user_config_files: Vec<std::path::PathBuf>,
     pub(super) loaded: Option<Box<protocol::ThreadResumeResponse>>,
     pub(super) warned_partial_history: Option<String>,
 }
@@ -102,12 +103,9 @@ impl Requests {
         if params.include_turns {
             bail!("Use paginated history for cloud conversations.");
         }
-        let loaded = self
-            .loaded
-            .as_deref()
-            .map(|settings| &settings.thread)
+        let loaded = parked
+            .or_else(|| self.loaded.as_deref().map(|settings| &settings.thread))
             .filter(|thread| thread.id == params.thread_id)
-            .or(parked)
             .ok_or_else(|| eyre!("Open this cloud conversation before reading its transcript."))?;
         let mut thread = serde_json::to_value(loaded)?;
         if let Some(status) = status {
@@ -121,6 +119,7 @@ impl Requests {
         request: protocol::ClientRequest,
         mode: cloud::SubmissionMode,
         environment: Option<cloud::EnvironmentSelection>,
+        skill_files: Vec<String>,
         output: &mpsc::UnboundedSender<crate::AppServerEvent>,
     ) -> Result<Response> {
         use protocol::ClientRequest as Request;
@@ -172,9 +171,24 @@ impl Requests {
                         "Cloud conversations start with server defaults. Custom settings are not supported yet."
                     );
                 }
+                let (model, effort) = if model.is_none()
+                    && provider.is_none()
+                    && let Some((saved, effort)) =
+                        super::model_defaults::load(&self.user_config_files, &self.client).await
+                {
+                    (Some(saved), effort)
+                } else {
+                    (model, None)
+                };
                 let settings = self
                     .client
-                    .prewarm_thread_with_service_name(model, provider, environment, service_name)
+                    .prewarm_thread_with_service_name(
+                        model,
+                        provider,
+                        environment,
+                        service_name,
+                        effort,
+                    )
                     .await?;
                 return attach_response(settings);
             }
@@ -260,6 +274,7 @@ impl Requests {
             Request::TurnStart { params, .. } => {
                 let mut message = cloud_message(params)?;
                 message.mode = mode;
+                message.skill_files = skill_files;
                 let admission = match self.client.add_user_message(&message).await {
                     Err(cloud::MutationError::InvalidRequest) => {
                         return Err(PreflightRejection(
@@ -369,6 +384,33 @@ fn history_order(direction: protocol::SortDirection) -> cloud::HistoryOrder {
     }
 }
 
+// Only a bound composer span selects a built-in. Bare names and pasted links are text.
+pub(crate) fn selected_builtin_skills(input: &[protocol::UserInput]) -> Vec<String> {
+    let mut selected = std::collections::BTreeSet::new();
+    for item in input {
+        let protocol::UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        else {
+            continue;
+        };
+        selected.extend(text_elements.iter().filter_map(|element| {
+            let name = element.placeholder()?.strip_prefix('$')?;
+            let link = text.get(element.byte_range.start..element.byte_range.end)?;
+            let (label, uri) = link
+                .strip_prefix("[$")?
+                .strip_suffix(')')?
+                .split_once("](")?;
+            (uri.starts_with("skill://system/")
+                && uri.rsplit('/').next() == Some(name)
+                && (label == name || label.strip_prefix("skill-") == Some(name)))
+            .then_some(uri)
+        }));
+    }
+    selected.into_iter().map(str::to_owned).collect()
+}
+
 fn cloud_message(
     mut params: protocol::TurnStartParams,
 ) -> Result<cloud::AddUserMessageRequest, PreflightRejection> {
@@ -467,6 +509,7 @@ fn cloud_message(
         thread_id,
         client_user_message_id,
         input: content,
+        skill_files: Vec::new(),
         turn_trigger,
         model,
         effort: effort.map(|effort| effort.to_string()),

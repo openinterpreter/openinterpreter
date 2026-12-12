@@ -57,18 +57,37 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 
 impl Session {
+    pub(super) async fn record_submission_context(
+        &self,
+        turn_context: &TurnContext,
+        model_info: &ModelInfo,
+        section: Option<AdditionalContextState>,
+    ) {
+        let input = turn_context.extension_data.remove::<WorldState>();
+        if input.is_none() && section.is_none() {
+            return;
+        }
+        let mut input = input.map(WorldState::for_input).unwrap_or_default();
+        if let Some(section) = section {
+            input.add_section(section);
+        }
+        self.record_input_world_state(turn_context, model_info, input)
+            .await;
+    }
+
     pub(super) async fn record_input_world_state(
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        section: AdditionalContextState,
+        input: WorldState,
     ) {
-        let (snapshot, updates, patch) = self
+        let (snapshot, mut updates, patch) = self
             .state
             .lock()
             .await
             .history
-            .render_input_world_state(section);
+            .render_input_world_state(&input);
+        input.resolve_host_roster(&mut updates).await;
         let items = crate::context_manager::updates::merge_world_state_updates(updates)
             .into_iter()
             .map(|item| {
@@ -117,7 +136,17 @@ impl Session {
         state.history.has_tool_declarations()
     }
 
-    #[tracing::instrument(name = "world_state.build", level = "info", skip_all)]
+    #[tracing::instrument(
+        name = "world_state.build",
+        level = "info",
+        skip_all,
+        fields(
+            thread_id = %self.thread_id,
+            turn_id = %step_context.turn.sub_id,
+            preparation_id = step_context.extension_data.get::<super::PreparationId>()
+                .map(|id| tracing::field::display(id.0))
+        )
+    )]
     pub(crate) async fn build_world_state_for_step(
         &self,
         step_context: &StepContext,
@@ -252,7 +281,11 @@ impl Session {
                 model_messages.incremental_tools(),
                 definitions,
                 Some(Arc::clone(&extension_metrics)),
-            )?;
+            )?
+            .with_tool_router(
+                Arc::clone(&step_context.tool_router),
+                turn_context.code_mode_available,
+            );
             if let Some(entries) = step_context.tool_router.exec_definitions() {
                 top_level = top_level.with_incremental_exec_tools(Some(entries));
             }

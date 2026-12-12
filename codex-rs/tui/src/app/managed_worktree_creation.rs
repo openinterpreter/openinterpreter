@@ -96,7 +96,7 @@ impl App {
                 "Managed worktrees are only supported for local sessions.".to_string(),
             );
         } else if self
-            .primary_thread_id
+            .root_thread_id()
             .is_none_or(|thread_id| !self.chat_widget.can_change_working_directory(thread_id))
         {
             self.chat_widget.add_error_message(
@@ -116,12 +116,12 @@ impl App {
             {
                 return self.working_directory_error("MCP inventory is still loading.");
             }
-            let Some(thread_id) = self.primary_thread_id else {
+            let Some(thread_id) = self.root_thread_id() else {
                 return self.working_directory_error(
                     "Creating a worktree requires an idle primary session without queued input.",
                 );
             };
-            let agents = self.threads.agent_navigation.ordered_threads();
+            let agents = self.agents().ordered_threads();
             let closed_agents: HashSet<_> = agents
                 .iter()
                 .filter_map(|(id, agent)| agent.is_closed.then_some(*id))
@@ -189,9 +189,10 @@ impl App {
             {
                 return self.working_directory_error(message);
             }
+            let source_cwd = self.chat_widget.config_ref().cwd.clone();
             let setup = async {
                 anyhow::ensure!(
-                    !self.worktree_source_is_untrusted(&self.config.cwd).await?,
+                    !self.worktree_source_is_untrusted(&source_cwd).await?,
                     "Cannot create a worktree from an explicitly untrusted source."
                 );
                 let host = crate::legacy_core::config::load_config_toml_with_layer_stack(
@@ -212,7 +213,6 @@ impl App {
             match setup {
                 Ok(manager) => {
                     self.pending_managed_worktree_creation = true;
-                    let source_cwd = self.config.cwd.clone();
                     let sender = self.app_event_tx.clone();
                     tokio::spawn(async move {
                         let create_cwd = source_cwd.to_path_buf();
@@ -257,9 +257,9 @@ impl App {
                 &self.app_server_target,
                 self.environment_manager.as_ref(),
             )
-            && self.primary_thread_id == Some(created.source_thread_id)
+            && self.root_thread_id() == Some(created.source_thread_id)
             && !crate::session_resume::cwds_differ(
-                self.config.cwd.as_path(),
+                self.chat_widget.config_ref().cwd.as_path(),
                 created.source_cwd.as_path(),
             )
             && self

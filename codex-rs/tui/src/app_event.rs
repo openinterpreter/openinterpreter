@@ -499,11 +499,11 @@ pub(crate) enum AppEvent {
     /// Open the agent picker for switching active threads.
     OpenAgentPicker,
     /// Discover saved subagents on the owning backend after attaching a primary thread.
-    DiscoverSidebarAgents(ThreadId),
+    DiscoverSidebarAgents(crate::backend_id::ThreadKey),
     ReplayAgentApprovals(crate::backend_id::ThreadKey),
     /// Merge a completed root-scoped agent-picker refresh without blocking terminal input.
     AgentPickerThreadsLoaded {
-        primary_thread_id: ThreadId,
+        root: crate::backend_id::ThreadKey,
         request_id: Uuid,
         result: Result<AgentPickerThreadRefresh, String>,
     },
@@ -836,6 +836,12 @@ pub(crate) enum AppEvent {
     /// Release input and drawing after the destination snapshot's queued history edits.
     ThreadReplayFinished(ThreadId),
 
+    /// A restored passive agent needs its transcript before focus returns to the parent.
+    FocusParentAfterAgentReplay {
+        parent: ThreadId,
+        agent: ThreadId,
+    },
+
     /// Deliver the original pointer press after the target conversation's replay finishes.
     SidePanePressAfterReplay {
         peer: ThreadId,
@@ -905,6 +911,12 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         nth_user_message: usize,
     },
+
+    /// Start another bounded attempt to reconnect to the current app server.
+    RetryReconnect,
+
+    /// Ask for confirmation before exiting from the timeout picker.
+    ExitFromReconnect,
 
     /// Request to exit the application.
     ///
@@ -1195,6 +1207,16 @@ pub(crate) enum AppEvent {
     FetchInstalledConnectorMentions {
         force_refresh: bool,
         generation: ConnectorScopeGeneration,
+    },
+
+    /// Check the current chat's plugin setting before exposing cached actions.
+    CheckPlugins {
+        thread_id: ThreadId,
+        request_id: uuid::Uuid,
+    },
+    PluginsChecked {
+        request_id: uuid::Uuid,
+        enabled: Result<bool, String>,
     },
 
     /// Fetch plugin marketplace state for the provided working directory.

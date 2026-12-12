@@ -17,6 +17,7 @@ use codex_app_server_protocol::ThreadSetNameParams;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnStartParams;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -40,6 +41,12 @@ pub enum CloudOperation {
     Request(Box<ClientRequest>),
     /// Opens a provisional attachment and serves its initial history on a scoped channel.
     PrepareThreadResume {
+        request_id: RequestId,
+        params: Box<codex_app_server_protocol::ThreadResumeParams>,
+        history: mpsc::Receiver<CloudCommand>,
+    },
+    /// Prepare a visible background conversation without selecting it.
+    PrepareVisibleThread {
         request_id: RequestId,
         params: Box<codex_app_server_protocol::ThreadResumeParams>,
         history: mpsc::Receiver<CloudCommand>,
@@ -99,6 +106,7 @@ pub enum CloudUserMessageReceipt {
 /// An operation and its single response. Dropping a caller does not undo admission;
 /// cloud workers must not retry mutations when the receiver has gone away.
 pub struct CloudCommand {
+    pub(super) download: Option<SkillDownload>,
     pub operation: CloudOperation,
     pub response: oneshot::Sender<io::Result<RequestResult>>,
 }
@@ -144,15 +152,63 @@ pub(super) enum IdleReconnect {
 #[error("Prepared Cloud resume ended.")]
 pub struct PreparedResumeEnded;
 
+/// Each queued skill submission owns a distinct cancellation receiver.
+pub(super) struct SkillDownload {
+    pub(super) selected: Vec<String>,
+    cancel: oneshot::Receiver<()>,
+}
+
+impl SkillDownload {
+    pub(super) async fn run<T>(mut self, fetch: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = &mut self.cancel => None,
+            result = fetch => {
+                // Closing before checking makes a concurrent interrupt either win or
+                // report that admission can no longer be withdrawn.
+                self.cancel.close();
+                self.cancel.try_recv().is_err().then_some(result)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SkillDownloads(tokio::sync::watch::Sender<Vec<(String, oneshot::Sender<()>)>>);
+
+impl SkillDownloads {
+    fn register(&self, thread: &str, selected: Vec<String>) -> SkillDownload {
+        let (sender, cancel) = oneshot::channel();
+        self.0.send_modify(|pending| {
+            pending.retain(|(_, sender)| !sender.is_closed());
+            pending.push((thread.to_owned(), sender));
+        });
+        SkillDownload { selected, cancel }
+    }
+
+    fn cancel(&self, thread: &str) -> bool {
+        let mut canceled = false;
+        self.0.send_modify(|pending| {
+            for (_, sender) in pending.extract_if(.., |(id, _)| id == thread) {
+                canceled |= sender.send(()).is_ok();
+            }
+        });
+        canceled
+    }
+}
+
 #[derive(Clone)]
 pub struct CloudRequestHandle {
+    skill_download: SkillDownloads,
     pub(super) reconnect: tokio::sync::watch::Sender<IdleReconnect>,
+    pub(super) visible: Option<tokio::sync::watch::Sender<HashSet<String>>>,
+    history_login: Option<Arc<CloudPluginCatalog>>,
     pub(super) attached: Arc<AtomicBool>,
     commands: mpsc::Sender<CloudCommand>,
     native: Option<Arc<codex_cloud_client::Client>>,
     prepared_turns: Option<(Arc<str>, Arc<codex_cloud_client::Client>)>,
     title_client: Option<Arc<CloudTitleClient>>,
-    plugin_catalog: Option<Arc<CloudPluginCatalog>>,
+    pub(super) plugin_catalog: Option<Arc<CloudPluginCatalog>>,
 }
 
 /// Tracks disconnects and orderly releases queued for delivery. The worker remains the sole owner
@@ -234,6 +290,10 @@ impl CloudClient {
         mpsc::Receiver<CloudCommand>,
         mpsc::UnboundedSender<AppServerEvent>,
     ) {
+        let automatic = native.is_none()
+            || plugin_catalog
+                .as_ref()
+                .is_some_and(CloudPluginCatalog::supports_recovery);
         let (commands, receiver) = mpsc::channel(capacity.max(1));
         let (events, event_receiver) = mpsc::unbounded_channel();
         (
@@ -243,9 +303,12 @@ impl CloudClient {
                     commands,
                     reconnect: Default::default(),
                     attached: Default::default(),
+                    visible: automatic.then(Default::default),
+                    history_login: None,
                     native: native.map(Arc::new),
                     prepared_turns: None,
                     title_client: title_client.map(Arc::new),
+                    skill_download: SkillDownloads::default(),
                     plugin_catalog: plugin_catalog.map(Arc::new),
                 },
                 events: event_receiver,
@@ -324,6 +387,23 @@ impl CloudClient {
 }
 
 impl CloudRequestHandle {
+    /// Wait for this thread's cancellable phase without blocking the worker.
+    pub async fn wait_for_skill_download(&self, thread: &str) {
+        let mut state = self.skill_download.0.subscribe();
+        let _ = state
+            .wait_for(|pending| {
+                pending
+                    .iter()
+                    .any(|(id, sender)| id == thread && !sender.is_closed())
+            })
+            .await;
+    }
+
+    /// Returns false once the prompt can no longer be withdrawn.
+    pub fn cancel_skill_download(&self, thread: &str) -> bool {
+        self.skill_download.cancel(thread)
+    }
+
     pub(crate) async fn uploaded_skills(
         &self,
     ) -> color_eyre::eyre::Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
@@ -585,6 +665,15 @@ impl CloudRequestHandle {
         crate::decode_typed_response("cloud/submitUserMessage", response)
     }
 
+    /// Keep these conversations subscribed across navigation and idle turns.
+    /// Returns false if the serving login cannot be rechecked for an automatic attach.
+    pub fn set_visible_threads(&self, ids: HashSet<String>) -> bool {
+        if let Some(visible) = &self.visible {
+            visible.send_replace(ids);
+        }
+        self.visible.is_some()
+    }
+
     /// Returns the activation snapshot and a handle restricted to this resume's history.
     /// Dropping the scoped handle without committing discards the new attachment.
     pub async fn prepare_thread_resume(
@@ -592,18 +681,47 @@ impl CloudRequestHandle {
         request_id: RequestId,
         params: codex_app_server_protocol::ThreadResumeParams,
     ) -> Result<(codex_app_server_protocol::ThreadResumeResponse, Self), TypedRequestError> {
+        self.prepare_resume(request_id, params, /*visible*/ false)
+            .await
+    }
+
+    /// Read history on an independent scope. Committing parks the stream without
+    /// granting write admission. Use `select_visible_thread` to select it in the background.
+    pub async fn prepare_visible_thread(
+        &self,
+        request_id: RequestId,
+        params: codex_app_server_protocol::ThreadResumeParams,
+    ) -> Result<(ThreadResumeResponse, Self), TypedRequestError> {
+        self.prepare_resume(request_id, params, /*visible*/ true)
+            .await
+    }
+
+    async fn prepare_resume(
+        &self,
+        request_id: RequestId,
+        params: codex_app_server_protocol::ThreadResumeParams,
+        visible: bool,
+    ) -> Result<(ThreadResumeResponse, Self), TypedRequestError> {
         let prepared_turns = self
             .native
             .as_ref()
             .map(|client| (Arc::from(params.thread_id.as_str()), Arc::clone(client)));
         let (commands, history) = mpsc::channel(/*capacity*/ 1);
-        let response = self
-            .send(CloudOperation::PrepareThreadResume {
+        let params = Box::new(params);
+        let operation = if visible {
+            CloudOperation::PrepareVisibleThread {
                 request_id,
-                params: Box::new(params),
+                params,
                 history,
-            })
-            .await;
+            }
+        } else {
+            CloudOperation::PrepareThreadResume {
+                request_id,
+                params,
+                history,
+            }
+        };
+        let response = self.send(operation).await;
         let snapshot = crate::decode_typed_response("thread/resume", response)?;
         Ok((
             snapshot,
@@ -611,9 +729,12 @@ impl CloudRequestHandle {
                 commands,
                 reconnect: self.reconnect.clone(),
                 attached: self.attached.clone(),
+                visible: None,
+                history_login: self.plugin_catalog.clone().filter(|_| visible),
                 native: None,
                 prepared_turns,
                 title_client: None,
+                skill_download: SkillDownloads::default(),
                 plugin_catalog: None,
             },
         ))
@@ -628,6 +749,21 @@ impl CloudRequestHandle {
 
     /// Makes a loaded stream writable. A miss leaves the foreground attachment in place.
     pub async fn select_loaded_thread(&self, thread_id: String) -> Result<bool, TypedRequestError> {
+        Ok(self.select_batch(thread_id).await? == Some(true))
+    }
+
+    /// Select without reloading after a busy batch. Call only while the UI can handle input.
+    pub async fn select_visible_thread(&self, id: String) -> Result<bool, TypedRequestError> {
+        // An unbroken stream of events must not prevent command admission forever.
+        for _ in 0..32 {
+            if let Some(selected) = self.select_batch(id.clone()).await? {
+                return Ok(selected);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn select_batch(&self, thread_id: String) -> Result<Option<bool>, TypedRequestError> {
         let select = CloudOperation::SelectLoadedThread(thread_id);
         crate::decode_typed_response("select loaded Cloud thread", self.send(select).await)
     }
@@ -652,8 +788,22 @@ impl CloudRequestHandle {
 
     async fn send(&self, operation: CloudOperation) -> io::Result<RequestResult> {
         let (response, result) = oneshot::channel();
+        let params = match &operation {
+            CloudOperation::SubmitUserMessage(params) => Some(params.as_ref()),
+            CloudOperation::Request(request) => match request.as_ref() {
+                ClientRequest::TurnStart { params, .. } => Some(params),
+                _ => None,
+            },
+            _ => None,
+        };
+        let download = params.and_then(|params| {
+            let selected = crate::cloud_backend::selected_builtin_skills(&params.input);
+            (!selected.is_empty())
+                .then(|| self.skill_download.register(&params.thread_id, selected))
+        });
         self.commands
             .send(CloudCommand {
+                download,
                 operation,
                 response,
             })
@@ -675,6 +825,20 @@ impl CloudRequestHandle {
     }
 
     pub(crate) async fn request(&self, request: ClientRequest) -> io::Result<RequestResult> {
+        // Limit stack use in the shared TUI request path, including for local sessions.
+        let result = Box::pin(self.request_page_or_command(request)).await;
+        if let Some(catalog) = &self.history_login
+            && !Box::pin(catalog.bound_login_is_current()).await
+        {
+            return Err(io::Error::other(crate::CloudRecoverySignInChanged));
+        }
+        result
+    }
+
+    async fn request_page_or_command(&self, request: ClientRequest) -> io::Result<RequestResult> {
+        if let ClientRequest::TurnInterrupt { params, .. } = &request {
+            self.cancel_skill_download(&params.thread_id);
+        }
         // Prepared turn metadata is stateless. Read it alongside the worker's item
         // page, which owns partial-history warnings. Retiring the scope cancels the read.
         if let (Some((id, client)), ClientRequest::ThreadTurnsList { params, .. }) =
@@ -684,8 +848,14 @@ impl CloudRequestHandle {
             return tokio::select! {
                 biased;
                 () = self.commands.closed() => Err(io::Error::other(PreparedResumeEnded)),
-                page = Box::pin(crate::cloud_backend::list_turns(client, params.clone())) =>
-                    Ok(crate::cloud_backend::request_result(page)),
+                page = Box::pin(async {
+                    if let Some(catalog) = &self.history_login
+                        && !catalog.bound_login_is_current().await {
+                        return Err(io::Error::other(crate::CloudRecoverySignInChanged));
+                    }
+                    let page = crate::cloud_backend::list_turns(client, params.clone()).await;
+                    crate::cloud_backend::history_result(page, self.history_login.is_some())
+                }) => page,
             };
         }
         // Catalog reads must not occupy the serialized send and attachment lane.

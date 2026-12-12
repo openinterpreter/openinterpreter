@@ -165,7 +165,7 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
-        self.dismiss_empty_state();
+        self.dismiss_turn_welcome(/*replay_kind*/ None);
         if !self.app_event_tx.view_focused()
             || self.input_queue.rate_limit_recovery_pending
             || (self.daybreak_refresh_pending && !self.turn_lifecycle.agent_turn_running)
@@ -607,6 +607,9 @@ impl ChatWidget {
         self.dismiss_backend_banner_for_new_turn();
         self.note_realtime_typed_input(&submitted_message.text);
         if render_in_history {
+            // Pin the submitted selection, including a staged Cloud effort, before TurnStarted.
+            self.turn_lifecycle.persistent_turn =
+                self.selected_model_and_effort().1 == Some(ReasoningEffortConfig::Persistent);
             self.input_queue.user_turn_pending_start = true;
             self.input_queue.pending_user_message_client_id = Some(client_user_message_id.clone());
             self.input_queue.pending_user_message_history_record = Some(history_record.clone());
@@ -643,7 +646,7 @@ impl ChatWidget {
                 Some(text) => (text.as_str(), &[][..]),
                 None => (text.as_str(), elements),
             };
-            self.append_message_history_entry(encode_history_mentions_at_elements(
+            let mut entry = encode_history_mentions_at_elements(
                 text,
                 &encoded_mentions,
                 elements,
@@ -652,7 +655,14 @@ impl ChatWidget {
                 } else {
                     HistoryMentionMode::Standard
                 },
-            ));
+            );
+            // Cross-session history only stores text. Escape literal commands on recall.
+            if matches!(history_record, UserMessageHistoryRecord::UserMessageText)
+                && crate::bottom_pane::slash_commands::is_goal_prompt(text)
+            {
+                entry.insert(0, ' ');
+            }
+            self.append_message_history_entry(entry);
         }
 
         if let Some(pending_steer) = pending_steer {

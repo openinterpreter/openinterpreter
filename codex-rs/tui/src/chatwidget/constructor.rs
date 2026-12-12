@@ -24,6 +24,9 @@ impl ChatWidget {
 
     pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
         self.view_id().set_parked_key(Some(key));
+        if let Some(welcome) = &mut self.model_welcome {
+            welcome.park();
+        }
         self.statusline_read = None;
     }
 
@@ -162,6 +165,7 @@ impl ChatWidget {
         );
         let config_panel_tui = local_settings.tui.clone();
         let mut widget = Self {
+            model_welcome: (!is_first_run).then(crate::app::ModelWelcome::default),
             empty_state_animation: std::cell::RefCell::new(empty_state_animation),
             daybreak_enabled: false,
             app_event_tx: app_event_tx.clone(),
@@ -191,6 +195,7 @@ impl ChatWidget {
             skills_initial_state: None,
             current_collaboration_mode,
             active_collaboration_mask,
+            effort_before_persistent: HashMap::new(),
             has_chatgpt_account,
             requires_openai_auth,
             has_codex_backend_auth,
@@ -318,6 +323,7 @@ impl ChatWidget {
             #[cfg(test)]
             pet_image_support_override: None,
             thread_id: None,
+            pending_cloud_thread: None,
             thread_name: None,
             thread_rename_block_message: None,
             active_side_conversation: false,
@@ -417,7 +423,7 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_collaboration_modes_enabled(/*enabled*/ true);
-        widget.sync_service_tier_commands();
+        widget.sync_model_commands();
         widget.sync_worktrees_enabled();
         widget.sync_plugins_command_enabled();
         widget.sync_goal_command_enabled();

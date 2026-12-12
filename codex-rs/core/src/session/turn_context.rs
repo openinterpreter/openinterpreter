@@ -438,6 +438,7 @@ pub struct TurnContext {
     pub(crate) extension_data: Arc<codex_extension_api::ExtensionData>,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
     pub(crate) terminal_error: Arc<Mutex<Option<ErrorEvent>>>,
+    pub(super) retained_prompts: Arc<std::sync::OnceLock<crate::elicitation::Pause>>,
     /// Shares the session-owned store; session approvals remain live across turns.
     session_grants: Arc<StdMutex<HashMap<String, AdditionalPermissionProfile>>>,
     /// Retained by background cells so a later active turn cannot replace their grants.
@@ -540,6 +541,7 @@ impl TurnContext {
             extension_data,
             turn_timing_state: Arc::new(TurnTimingState::default()),
             terminal_error: Arc::new(Mutex::new(None)),
+            retained_prompts: Arc::default(),
             session_grants: Arc::clone(&self.session_grants),
             turn_grants: Arc::default(),
             server_model_warning_emitted: AtomicBool::new(false),
@@ -1011,6 +1013,7 @@ impl TurnContext {
             extension_data: Arc::clone(&self.extension_data),
             turn_timing_state: Arc::clone(&self.turn_timing_state),
             terminal_error: Arc::clone(&self.terminal_error),
+            retained_prompts: Arc::clone(&self.retained_prompts),
             session_grants: Arc::clone(&self.session_grants),
             turn_grants: Arc::clone(&self.turn_grants),
             server_model_warning_emitted: AtomicBool::new(
@@ -1295,6 +1298,7 @@ impl Session {
             extension_data,
             turn_timing_state: Arc::new(TurnTimingState::default()),
             terminal_error: Arc::new(Mutex::new(None)),
+            retained_prompts: Arc::default(),
             session_grants,
             turn_grants: Arc::default(),
             server_model_warning_emitted: AtomicBool::new(false),
@@ -1469,7 +1473,11 @@ impl Session {
                 )
             }
         };
-        let plugins_input = per_turn_config.plugins_config_input();
+        let plugins_input = per_turn_config.plugins_config_input().with_skill_catalog(
+            (per_turn_config.include_skill_instructions
+                && per_turn_config.uses_grouped_skill_catalog(&model_info))
+            .then(|| per_turn_config.cwd.clone()),
+        );
         let plugin_outcome = self
             .services
             .plugins_manager
@@ -1569,6 +1577,11 @@ impl Session {
             overridden_direct_only_tool_namespaces;
         turn_context.code_mode_available = self.services.code_mode_service.is_available();
         turn_context.extension_data.insert(trusted_plugin_roots);
+        if !plugin_outcome.skill_catalog.plugins.is_empty() {
+            turn_context
+                .extension_data
+                .insert_arc(Arc::clone(&plugin_outcome.skill_catalog));
+        }
         turn_context.active_host_plugin_identities = Some(
             plugin_outcome
                 .plugins()

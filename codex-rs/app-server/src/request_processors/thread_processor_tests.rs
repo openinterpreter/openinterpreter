@@ -232,8 +232,9 @@ mod thread_processor_behavior_tests {
     use tempfile::TempDir;
 
     #[tokio::test]
-    async fn full_resume_restores_only_recoverable_mcp_results() -> Result<()> {
-        use codex_protocol::protocol::HasLegacyEvent;
+    async fn full_resume_restores_only_evicted_payloads() -> Result<()> {
+        use codex_app_server_protocol::LiveThreadProjection;
+        use codex_app_server_protocol::TurnStartedNotification;
         use core_test_support::responses;
 
         let server = responses::start_mock_server().await;
@@ -254,8 +255,22 @@ mod thread_processor_behavior_tests {
         let thread_id = test.session_configured.thread_id;
         let started: EventMsg =
             serde_json::from_value(json!({"type": "turn_started", "turn_id": "turn"}))?;
-        let mut live = ThreadHistoryBuilder::new();
-        live.handle_live_paginated_event(&started);
+        let mut live = LiveThreadProjection::all_items();
+        live.observe(&ServerNotification::TurnStarted(TurnStartedNotification {
+            thread_id: thread_id.to_string(),
+            turn: Turn {
+                id: "turn".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
+                items: Vec::new(),
+                items_view: TurnItemsView::Full,
+                status: TurnStatus::InProgress,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+            },
+        }));
         let mut saved = vec![RolloutItem::EventMsg(started)];
         let completion = |id: &str, text: &str, view: &str| -> serde_json::Result<EventMsg> {
             serde_json::from_value(json!({
@@ -270,18 +285,23 @@ mod thread_processor_behavior_tests {
                 }
             }))
         };
-        let deliver = |live: &mut ThreadHistoryBuilder, event: &EventMsg| {
-            live.handle_live_paginated_event(event);
-            for legacy in event.as_legacy_events(/*show_raw_agent_reasoning*/ false) {
-                live.handle_live_paginated_event(&legacy);
-            }
+        let deliver = |live: &mut LiveThreadProjection, event: &EventMsg| {
+            live.observe(
+                &codex_app_server_protocol::item_event_to_server_notification(
+                    event.clone(),
+                    &thread_id.to_string(),
+                    "turn",
+                ),
+            );
         };
 
         // The prepared full page predates a correction to this same call ID.
         let old = completion("exact", "old result", "detail")?;
         deliver(&mut live, &old);
         saved.push(RolloutItem::EventMsg(old));
-        let mut page = live.active_turn_snapshot().expect("prepared turn");
+        let mut page = live
+            .current_turn_snapshot(TurnItemsView::Full)
+            .expect("prepared turn");
         let ids = ["exact", "preview", "metadata", "missing", "failed"];
         let oversized = "x".repeat(200_000);
         for id in ids {
@@ -310,6 +330,8 @@ mod thread_processor_behavior_tests {
                 thread_id: thread_id.to_string(),
                 turn_id: "turn".to_string(),
                 item_ids: ids.map(str::to_string).into(),
+                defer_images: false,
+                defer_output: None,
             },
         )
         .await
@@ -322,17 +344,55 @@ mod thread_processor_behavior_tests {
             ["exact", "preview", "metadata", "failed"]
         );
 
-        let expected = live.active_turn_snapshot().expect("full turn");
+        let empty_message = |id: &str| ThreadItemPayload::AgentMessage {
+            id: id.to_string(),
+            text: String::new(),
+            phase: None,
+            memory_citation: None,
+            delivery: None,
+            questions: None,
+            moderation: None,
+        };
+        live.observe(&ServerNotification::ItemCompleted(
+            codex_app_server_protocol::ItemCompletedNotification::new(
+                thread_id.to_string(),
+                "turn".to_string(),
+                empty_message("empty"),
+                Some(2100),
+                /*completed_at_ms*/ 2200,
+            ),
+        ));
+        live.observe(&ServerNotification::ItemStarted(
+            codex_app_server_protocol::ItemStartedNotification::new(
+                thread_id.to_string(),
+                "turn".to_string(),
+                empty_message("streaming"),
+                /*started_at_ms*/ 3000,
+            ),
+        ));
+        let expected = live
+            .current_turn_snapshot(TurnItemsView::Full)
+            .expect("full turn");
         assert_eq!(
             expected
                 .items
                 .iter()
                 .map(ThreadItem::id)
                 .collect::<Vec<_>>(),
-            ids
+            [
+                "exact",
+                "preview",
+                "metadata",
+                "missing",
+                "failed",
+                "empty",
+                "streaming"
+            ]
         );
         live.release_saved_mcp_results(&rows.data);
-        let mut resumed = live.active_turn_snapshot().expect("evicted turn");
+        let mut resumed = live
+            .current_turn_snapshot(TurnItemsView::Full)
+            .expect("evicted turn");
         let mut evicted = expected.clone();
         let ThreadItemPayload::McpToolCall { result, .. } = &mut evicted.items[0].payload else {
             panic!("expected MCP call")
@@ -344,6 +404,7 @@ mod thread_processor_behavior_tests {
             store,
             thread_id,
             &mut resumed,
+            &live.evicted_agent_message_ids(),
             std::iter::once(&mut page),
         )
         .await
@@ -1578,51 +1639,47 @@ mod thread_processor_behavior_tests {
     }
 
     #[tokio::test]
-    async fn adding_connection_to_thread_updates_has_connections_watcher() -> Result<()> {
+    async fn nested_child_inherits_each_open_ancestor_and_preserves_explicit_resume() -> Result<()>
+    {
+        use crate::thread_state::SubscriptionRetention;
+        use crate::thread_state::SubscriptionState;
+
         let manager = ThreadStateManager::new();
-        let thread_id = ThreadId::from_string("ad7f0408-99b8-4f6e-a46f-bd0eec433370")?;
-        let connection_a = ConnectionId(1);
-        let connection_b = ConnectionId(2);
-
+        let (root, parent, child) = (ThreadId::new(), ThreadId::new(), ThreadId::new());
+        let client = ConnectionId(1);
         manager
-            .connection_initialized(connection_a, ConnectionCapabilities::default())
+            .connection_initialized(client, ConnectionCapabilities::default())
             .await;
+        let ancestors = [parent, root];
+        for id in ancestors {
+            assert!(manager.try_add_connection_to_thread(id, client).await);
+        }
+        let attach = async || {
+            let state = manager.created_listener_state(child).await;
+            let inherit = SubscriptionRetention::InheritFromAncestors(&ancestors);
+            manager
+                .subscribe_and_install_listener(child, &state, &[client], inherit, |_| {
+                    anyhow::Ok(())
+                })
+                .await
+        };
+        let (_, retained, _) = attach().await?.expect("install child");
         manager
-            .connection_initialized(connection_b, ConnectionCapabilities::default())
+            .unsubscribe_connection_from_thread(parent, client)
             .await;
-        assert!(
-            manager
-                .try_add_connection_to_thread(thread_id, connection_a)
-                .await,
-            "connection_a should be live"
-        );
-        let mut has_connections = manager
-            .subscribe_to_has_connections(thread_id)
-            .await
-            .expect("thread should have a has-connections watcher");
-        assert!(*has_connections.borrow());
+        assert_eq!(retained.borrow().0, SubscriptionState::Owned);
 
-        assert!(
-            manager
-                .unsubscribe_connection_from_thread(thread_id, connection_a)
-                .await
-        );
-        tokio::time::timeout(Duration::from_secs(1), has_connections.changed())
-            .await
-            .expect("timed out waiting for no-subscriber update")
-            .expect("has-connections watcher should remain open");
-        assert!(!*has_connections.borrow());
-
-        assert!(
-            manager
-                .try_add_connection_to_thread(thread_id, connection_b)
-                .await
-        );
-        tokio::time::timeout(Duration::from_secs(1), has_connections.changed())
-            .await
-            .expect("timed out waiting for subscriber update")
-            .expect("has-connections watcher should remain open");
-        assert!(*has_connections.borrow());
+        // A late creation callback must preserve the explicit child subscription.
+        assert!(manager.try_add_connection_to_thread(child, client).await);
+        attach().await?.expect("late creation");
+        manager
+            .unsubscribe_connection_from_thread(root, client)
+            .await;
+        assert_eq!(retained.borrow().0, SubscriptionState::Owned);
+        manager
+            .unsubscribe_connection_from_thread(child, client)
+            .await;
+        assert_eq!(retained.borrow().0, SubscriptionState::Unsubscribed);
         Ok(())
     }
 

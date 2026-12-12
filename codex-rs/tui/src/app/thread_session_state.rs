@@ -7,66 +7,34 @@ use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 
 impl App {
+    pub(super) fn root_channel(&self) -> Option<&super::ThreadEventChannel> {
+        let root = self.task_root?;
+        self.check_thread_owner(root).ok()?;
+        self.threads.thread_event_channels.get(&root.thread_id)
+    }
+
+    pub(super) async fn root_session(&self) -> Option<ThreadSessionState> {
+        self.root_channel()?.store.lock().await.session.clone()
+    }
+
     pub(super) async fn sync_active_thread_service_tier_to_cached_session(&mut self) {
-        let Some(active_thread_id) = self.active_thread_id() else {
-            return;
-        };
-
-        let service_tier = self.chat_widget.current_service_tier().map(str::to_string);
-        let update_session = |session: &mut ThreadSessionState| {
-            session.service_tier = service_tier.clone();
-        };
-
-        if self.primary_thread_id == Some(active_thread_id)
-            && let Some(session) = self.primary_session_configured.as_mut()
+        if let Some(channel) = self.active_thread_channel()
+            && let Some(session) = channel.store.lock().await.session.as_mut()
         {
-            update_session(session);
-        }
-
-        if let Some(channel) = self.threads.thread_event_channels.get(&active_thread_id) {
-            let mut store = channel.store.lock().await;
-            if let Some(session) = store.session.as_mut() {
-                update_session(session);
-            }
+            session.service_tier = self.chat_widget.current_service_tier().map(str::to_string);
         }
     }
 
     pub(super) async fn sync_active_thread_permission_settings_to_cached_session(&mut self) {
-        let Some(active_thread_id) = self.active_thread_id() else {
-            return;
-        };
-
-        let approval_policy = AskForApproval::from(self.config.permissions.approval_policy.value());
-        let approvals_reviewer = self.config.approvals_reviewer;
-        let permission_profile = self
-            .chat_widget
-            .config_ref()
-            .permissions
-            .permission_profile()
-            .clone();
-        let active_permission_profile = self
-            .chat_widget
-            .config_ref()
-            .permissions
-            .active_permission_profile();
-        let update_session = |session: &mut ThreadSessionState| {
-            session.approval_policy = approval_policy;
-            session.approvals_reviewer = approvals_reviewer;
-            session.permission_profile = permission_profile.clone();
-            session.active_permission_profile = active_permission_profile.clone();
-        };
-
-        if self.primary_thread_id == Some(active_thread_id)
-            && let Some(session) = self.primary_session_configured.as_mut()
+        if let Some(channel) = self.active_thread_channel()
+            && let Some(session) = channel.store.lock().await.session.as_mut()
         {
-            update_session(session);
-        }
-
-        if let Some(channel) = self.threads.thread_event_channels.get(&active_thread_id) {
-            let mut store = channel.store.lock().await;
-            if let Some(session) = store.session.as_mut() {
-                update_session(session);
-            }
+            let permissions = &self.chat_widget.config_ref().permissions;
+            session.approval_policy =
+                AskForApproval::from(self.config.permissions.approval_policy.value());
+            session.approvals_reviewer = self.config.approvals_reviewer;
+            session.permission_profile = permissions.permission_profile().clone();
+            session.active_permission_profile = permissions.active_permission_profile();
         }
     }
 
@@ -78,7 +46,7 @@ impl App {
     ) -> ThreadSessionState {
         let permission_profile = self.current_permission_profile();
         let active_permission_profile = self.current_active_permission_profile();
-        let mut session = if let Some(mut session) = self.primary_session_configured.clone() {
+        let mut session = if let Some(mut session) = self.root_session().await {
             session.read_only_history = true;
             if session.thread_id != thread_id {
                 // `thread/read` does not include all thread settings, so do not carry
@@ -247,9 +215,8 @@ mod tests {
             ..test_thread_session(side_thread_id, test_path_buf("/tmp/side"))
         };
 
-        app.primary_thread_id = Some(main_thread_id);
+        app.bind_task_root(main_thread_id);
         app.bind_thread_view(Some(main_thread_id));
-        app.primary_session_configured = Some(main_session.clone());
         app.threads.thread_event_channels.insert(
             main_thread_id,
             ThreadEventChannel::new_with_session(
@@ -297,10 +264,6 @@ mod tests {
             active_permission_profile: Some(expected_active_permission_profile),
             ..main_session
         };
-        assert_eq!(
-            app.primary_session_configured,
-            Some(expected_main_session.clone())
-        );
 
         let main_store_session = app
             .threads
@@ -359,9 +322,8 @@ mod tests {
             ..test_thread_session(thread_id, test_path_buf("/tmp/main"))
         };
 
-        app.primary_thread_id = Some(thread_id);
+        app.bind_task_root(thread_id);
         app.bind_thread_view(Some(thread_id));
-        app.primary_session_configured = Some(session.clone());
         app.threads.thread_event_channels.insert(
             thread_id,
             ThreadEventChannel::new_with_session(/*capacity*/ 4, session.clone(), Vec::new()),
@@ -378,10 +340,6 @@ mod tests {
             permission_profile: profile,
             ..session
         };
-        assert_eq!(
-            app.primary_session_configured,
-            Some(expected_session.clone())
-        );
 
         let store_session = app
             .threads
@@ -406,9 +364,8 @@ mod tests {
             ..test_thread_session(thread_id, test_path_buf("/tmp/main"))
         };
 
-        app.primary_thread_id = Some(thread_id);
+        app.bind_task_root(thread_id);
         app.bind_thread_view(Some(thread_id));
-        app.primary_session_configured = Some(session.clone());
         app.threads.thread_event_channels.insert(
             thread_id,
             ThreadEventChannel::new_with_session(/*capacity*/ 4, session.clone(), Vec::new()),
@@ -423,10 +380,6 @@ mod tests {
             service_tier: None,
             ..test_thread_session(thread_id, test_path_buf("/tmp/main"))
         };
-        assert_eq!(
-            app.primary_session_configured,
-            Some(expected_session.clone())
-        );
 
         let store_session = app
             .threads
@@ -444,7 +397,7 @@ mod tests {
     #[tokio::test]
     async fn reconstructed_session_uses_target_lineage_and_active_permissions() {
         let mut app = make_test_app().await;
-        let primary_thread_id =
+        let root_thread_id =
             ThreadId::from_string("00000000-0000-0000-0000-000000000404").expect("valid thread");
         let read_thread_id =
             ThreadId::from_string("00000000-0000-0000-0000-000000000405").expect("valid thread");
@@ -453,7 +406,7 @@ mod tests {
             forked_from_id: Some(ThreadId::new()),
             fork_parent_title: Some("Previous parent".into()),
             permission_profile: PermissionProfile::workspace_write(),
-            ..test_thread_session(primary_thread_id, test_path_buf("/tmp/primary"))
+            ..test_thread_session(root_thread_id, test_path_buf("/tmp/primary"))
         };
         let mut read_thread = Thread {
             originator: None,
@@ -492,8 +445,15 @@ mod tests {
             turns: Vec::new(),
         };
 
-        app.primary_session_configured = Some(primary_session.clone());
-        app.configure_test_session(primary_session);
+        app.enqueue_primary_thread_session(primary_session, Vec::new())
+            .await
+            .unwrap();
+        app.chat_widget
+            .set_permission_profile_with_active_profile(
+                PermissionProfile::read_only(),
+                /*active_permission_profile*/ None,
+            )
+            .unwrap();
 
         let session = app
             .session_state_for_thread_read(

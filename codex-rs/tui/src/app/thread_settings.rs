@@ -234,12 +234,6 @@ impl App {
         if let Some(blank) = self.threads.overview.blank_sessions.get_mut(&thread_id) {
             apply_thread_settings_to_session(&mut blank.session, settings, &cwd);
         }
-        if self.primary_thread_id == Some(thread_id)
-            && let Some(session) = self.primary_session_configured.as_mut()
-        {
-            apply_thread_settings_to_session(session, settings, &cwd);
-        }
-
         if let Some(channel) = self.threads.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
@@ -267,8 +261,16 @@ impl App {
         {
             return false;
         }
+        let track = thread_id == self.active_thread_id()
+            && thread_id == self.chat_widget.thread_id()
+            && self.selected_backend_id() == app_server.backend_id()
+            && self.chat_widget.model_welcome.is_some();
+        let sent = track.then(|| Box::new(params.clone()));
         match app_server.thread_settings_update(params).await {
             Ok(settings_updated) => {
+                if settings_updated && let Some(sent) = sent {
+                    self.track_welcome_write(sent);
+                }
                 if settings_updated
                     && changes_permissions
                     && let Some(thread_id) = thread_id

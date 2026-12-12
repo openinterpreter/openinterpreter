@@ -200,7 +200,7 @@ impl App {
         cached: &ThreadSessionState,
     ) {
         if self.current_displayed_thread_id() != Some(session.thread_id)
-            && self.primary_thread_id != Some(session.thread_id)
+            && self.root_thread_id() != Some(session.thread_id)
         {
             return;
         }
@@ -257,16 +257,53 @@ impl App {
             ReconnectPresentation::Startup(_)
         ) {
             self.begin_reconnect();
-            self.reconnect.failed = true;
-            self.chat_widget.reconnect_failed(/*can_retry*/ false);
+            self.reconnect_failed();
             return true;
         }
         self.begin_reconnect_inner(/*preserve_startup_input*/ true)
     }
 
+    pub(super) fn reconnect_failed(&mut self) {
+        self.reconnect.failed = true;
+        let can_retry = self.can_retry_reconnect();
+        self.chat_widget.reconnect_failed(can_retry);
+        if let Ok(mut state) = self.agents_overview.view_state.lock() {
+            state.connection_notice = Some(self.offline_overview_notice());
+        }
+    }
+
+    pub(super) fn confirm_reconnect_exit(&mut self) {
+        // The picker can take focus mid-keystroke, and drafts may be parked in other views.
+        let confirmation = SelectionViewParams {
+            view_id: Some(ChatWidget::RECONNECT_DISCARD_VIEW_ID),
+            title: Some("Exit Codex?".into()),
+            subtitle: Some("Any unsent work will be lost.".into()),
+            allow_input_when_disconnected: true,
+            items: vec![
+                SelectionItem {
+                    name: "Stay in Codex".into(),
+                    dismiss_on_select: true,
+                    ..Default::default()
+                },
+                SelectionItem {
+                    name: "Discard and exit".into(),
+                    actions: vec![Box::new(|tx| {
+                        tx.send(AppEvent::Exit(ExitMode::ShutdownFirst))
+                    })],
+                    dismiss_on_select: true,
+                    require_explicit_confirmation: true,
+                    ..Default::default()
+                },
+            ],
+            ..SelectionViewParams::picker()
+        };
+        self.chat_widget
+            .replace_selection_view_if_present(ChatWidget::RECONNECT_VIEW_ID, confirmation);
+    }
+
     pub(super) fn offline_overview_notice(&self) -> &'static str {
         if self.can_retry_reconnect() {
-            "Reconnect failed — return to the conversation and press Ctrl+R to retry"
+            "Offline — Ctrl+R to retry"
         } else if self.reconnect.failed {
             "Reconnect failed — agent list is stale; relaunch to retry"
         } else {
@@ -277,20 +314,33 @@ impl App {
     pub(super) fn can_retry_reconnect(&self) -> bool {
         self.reconnect.offline
             && self.reconnect.failed
-            && !matches!(
+            && matches!(
                 self.app_server_target,
-                AppServerTarget::Embedded | AppServerTarget::Cloud
+                AppServerTarget::LocalDaemon { .. } | AppServerTarget::Remote { .. }
             )
-            && !matches!(
-                self.reconnect.presentation,
-                ReconnectPresentation::Startup(_)
-            )
+            && match self.reconnect.presentation {
+                ReconnectPresentation::Conversation => self.reconnect_thread_id().is_some(),
+                ReconnectPresentation::Overview => true,
+                ReconnectPresentation::Startup(_) => false,
+            }
+    }
+
+    pub(super) fn leave_reconnect_overview(&mut self) {
+        // Without a conversation to resume, even a dismissed picker needs overview recovery.
+        if self.reconnect.presentation == ReconnectPresentation::Overview
             && self.reconnect_thread_id().is_some()
+        {
+            self.reconnect.presentation = ReconnectPresentation::Conversation;
+        }
     }
 
     // Let the event loop start a fresh bounded attempt without pausing input again.
     pub(super) fn retry_reconnect(&mut self) {
-        self.reconnect.presentation = ReconnectPresentation::Conversation;
+        if self.agents_overview_has_focus() {
+            self.reconnect.presentation = ReconnectPresentation::Overview;
+        } else {
+            self.leave_reconnect_overview();
+        }
         self.reconnect.failed = false;
         self.chat_widget.show_reconnecting();
         if let Ok(mut state) = self.agents_overview.view_state.lock() {
@@ -576,8 +626,8 @@ impl App {
                 self.pending_managed_worktree_creation = false;
             }
         }
-        self.threads.agent_navigation.picker_refresh = None;
-        self.last_subagent_backfill_attempt = None;
+        self.agents_mut().picker_refresh = None;
+        self.agents_mut().backfilled = false;
         self.rate_limit_refresh_state.invalidate_recovery();
         session.inherit_task_tool_capabilities(app_server);
         *app_server = session;
@@ -645,7 +695,7 @@ impl App {
             }
             self.runtime_permission_profile_override = None;
         }
-        self.pending_primary_events.clear();
+        self.thread_views.current_mut().startup_events.clear();
         self.reconnect.startup_cloud_losses.clear();
         self.pending_plugin_enabled_writes.clear();
         self.pending_hook_enabled_writes.clear();
@@ -743,20 +793,19 @@ impl App {
                 .iter()
                 .any(|turn| turn.status == TurnStatus::InProgress)
             {
-                self.threads.agent_navigation.mark_running(id);
+                self.agents_mut().mark_running(id);
             } else {
-                self.threads.agent_navigation.mark_stopped(id);
+                self.agents_mut().mark_stopped(id);
             }
-            if self.primary_thread_id == Some(id) {
+            if self.root_thread_id() == Some(id) {
                 self.restore_sidebar_agent_outcomes(
                     id,
                     &started.turns,
                     super::sidebar_subagents::OutcomeReplay::Reconnect,
                 );
-                self.primary_session_configured = Some(started.session.clone());
             }
             if started.blocks_direct_input {
-                self.threads.agent_navigation.mark_parent_owned(id);
+                self.agents_mut().mark_parent_owned(id);
             }
             let mut channel = ThreadEventChannel::new(THREAD_EVENT_CHANNEL_CAPACITY);
             channel.backend_id = Some(app_server.backend_id());
@@ -786,7 +835,7 @@ impl App {
             }
             self.config = self.chat_widget.config_ref().clone();
             if self.thread_unavailable(id) && !self.chat_widget.is_read_only_view() {
-                self.threads.agent_navigation.mark_stopped(id);
+                self.agents_mut().mark_stopped(id);
                 self.chat_widget.pause_unavailable_thread();
                 self.chat_widget.add_info_message("This conversation is unavailable. Its cached transcript and draft remain here; input is paused. Open the agent picker or return to the parent to continue.".into(), /*hint*/ None);
             } else {
@@ -794,8 +843,7 @@ impl App {
             }
         } else {
             self.thread_views.detach();
-            self.primary_thread_id = None;
-            self.primary_session_configured = None;
+            self.task_root = None;
             self.park_dot();
             let init = self.chatwidget_init_for_forked_or_resumed_thread(
                 tui,

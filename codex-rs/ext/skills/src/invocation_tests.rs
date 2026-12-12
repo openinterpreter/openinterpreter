@@ -38,6 +38,7 @@ fn detect_executor_skill(command: &str, environments: &[&str]) -> Option<SkillIn
     );
     let step_store = ExtensionData::new("step");
     step_store.insert(crate::step_state::SkillsStepState {
+        catalog_layout: Default::default(),
         discovery_v2: false,
         tools_enabled: true,
         catalog: step_catalog,
@@ -46,6 +47,7 @@ fn detect_executor_skill(command: &str, environments: &[&str]) -> Option<SkillIn
         cloud_status: crate::step_state::CatalogStatus::Unavailable,
         config: crate::SkillsExtensionConfig {
             include_instructions: true,
+            catalog_layout: Default::default(),
             catalog_deltas_enabled: false,
             omit_descriptions: false,
             max_context_tokens: None,

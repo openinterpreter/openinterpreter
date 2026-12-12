@@ -15,6 +15,7 @@ use crate::session::inject::validate_injected_response_item;
 use crate::session::new_submission_id;
 use crate::session::session::AppServerClientMetadata;
 use crate::session::session::Session;
+use crate::session::startup_prewarm::PrewarmEligibility;
 use crate::session::startup_prewarm::PrewarmInput;
 use crate::session::step_settings::StepSettingsUpdate;
 use crate::thread_startup_metadata::ThreadStartupMetadata;
@@ -421,10 +422,29 @@ impl CodexThread {
     /// Schedule an idle-thread warmup with existing history when the connection needs preparation.
     /// Sends `generate: false`; the next turn reuses the prepared response only if its prompt
     /// still extends this history and its request settings match. Uses the same handoff as `prewarm`.
+    /// Also awaits the thread reattach lifecycle hook, independently of the model connection.
     pub async fn prewarm_with_history(&self) {
-        self.session
+        let PrewarmEligibility::Eligible = self
+            .session
             .schedule_startup_prewarm(PrewarmInput::History)
-            .await;
+            .await
+        else {
+            return;
+        };
+
+        for contributor in self
+            .session
+            .services
+            .extensions
+            .thread_lifecycle_contributors()
+        {
+            contributor
+                .on_thread_reattach(codex_extension_api::ThreadReattachInput {
+                    session_store: &self.session.services.session_extension_data,
+                    thread_store: &self.session.services.thread_extension_data,
+                })
+                .await;
+        }
     }
 
     /// Whether analytics is enabled for this thread after configuration and host overrides.
@@ -513,6 +533,10 @@ impl CodexThread {
             return None;
         }
         Some(task.turn_context.capture_current_model_info().slug.clone())
+    }
+
+    pub fn tool_policy(&self) -> &codex_extension_api::ToolPolicy {
+        &self.session.tool_policy
     }
 
     pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
@@ -626,6 +650,11 @@ impl CodexThread {
         op: Op,
         trace: Option<W3cTraceContext>,
     ) -> CodexResult<String> {
+        if self.tool_policy().dynamic_tools_only && matches!(op, Op::Review { .. }) {
+            return Err(CodexErr::InvalidRequest(
+                "This session policy does not support delegated reviews. Use turn/start.".into(),
+            ));
+        }
         // Use the same admission guard as MAv2 sends, retaining it through dispatch.
         let residency_guard = if matches!(op, Op::InterAgentCommunication { .. }) {
             self.session
@@ -1338,7 +1367,7 @@ impl CodexThread {
     }
 
     /// Inject Responses items with persisted retention policies. After the durable checkpoint,
-    /// plaintext mail can wake native roots and hosted roots parked in durable sleep.
+    /// plaintext agent mail follows the same wake policy for native and hosted roots.
     pub async fn inject_response_items_with_retention(
         &self,
         items: Vec<impl Into<InjectedResponseItem>>,
@@ -1930,6 +1959,13 @@ impl CodexThread {
     }
 
     pub async fn increment_out_of_band_elicitation_count(&self) -> CodexResult<i64> {
+        // Publish the pause before idle eviction can inspect this runtime.
+        let _pin = self
+            .session
+            .services
+            .local_agent_runtime
+            .pin_v2_residency(self)
+            .await?;
         let mut elicitations = self.out_of_band_elicitations.lock().await;
         let incremented = elicitations.count.checked_add(1).ok_or_else(|| {
             CodexErr::Fatal("out-of-band elicitation count overflowed".to_string())

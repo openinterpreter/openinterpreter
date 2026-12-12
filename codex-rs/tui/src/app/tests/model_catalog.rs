@@ -76,9 +76,8 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     let thread_id = ThreadId::new();
     let mut session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     session.model = "gpt-5.5".to_string();
-    app.primary_thread_id = Some(thread_id);
+    app.bind_task_root(thread_id);
     app.bind_thread_view(Some(thread_id));
-    app.primary_session_configured = Some(session.clone());
     app.threads.thread_event_channels.insert(
         thread_id,
         ThreadEventChannel::new_with_session(/*capacity*/ 4, session.clone(), Vec::new()),
@@ -148,10 +147,7 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     session.service_tier = fast.map(str::to_string);
     let channel = &app.threads.thread_event_channels[&thread_id];
     let cached = channel.store.lock().await.session.clone();
-    assert_eq!(
-        (&app.primary_session_configured, &cached),
-        (&Some(session.clone()), &Some(session.clone()))
-    );
+    assert_eq!(cached.as_ref(), Some(&session));
     app.chat_widget.handle_thread_session(test_thread_session(
         ThreadId::new(),
         test_path_buf("/tmp/other"),
@@ -208,6 +204,13 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     let mut alternate = stripped[0].clone();
     alternate.model = "alternate-only".into();
     alternate.default_service_tier = None;
+    alternate.show_in_picker = true;
+    alternate.supported_reasoning_efforts.push(
+        codex_protocol::openai_models::ReasoningEffortPreset {
+            effort: ReasoningEffortConfig::Persistent,
+            description: "Continue working".into(),
+        },
+    );
     Box::pin(app.handle_event(
         &mut tui,
         &mut app_server,
@@ -218,6 +221,13 @@ async fn model_picker_refresh_updates_app_catalog_from_app_server() -> Result<()
     ))
     .await?;
     assert_eq!(app.model_catalog.models(), vec![alternate]);
+
+    Arc::make_mut(&mut app.model_catalog).backend = Some(app_server.backend_id());
+    let cfg = serde_json::from_value(serde_json::json!({"config":{"model_provider":"alternate"}}))?;
+    let mut destination = app.config.clone();
+    let prefs = &app.local_settings;
+    let choices = app.new_session_execution(&mut destination, &app_server, prefs, Some(&cfg));
+    assert!(choices.persistent_available);
 
     let mut config = app.config.clone();
     config.service_tier = None;
@@ -454,12 +464,27 @@ async fn prepare_startup_tooltip_override_persists_model_availability_nux_count(
     });
 
     let mut local_settings = crate::test_support::client_settings(&config);
+    let stored = std::fs::read(&local_settings.user_config_path).ok();
+    let hidden = prepare_startup_tooltip_override(
+        &mut local_settings,
+        &presets,
+        /*is_first_run*/ false,
+        /*owned_screen*/ true,
+        /*selected*/ None,
+    )
+    .await;
+    let counts = &local_settings.tui.model_availability_nux.shown_count;
+    assert!(counts.is_empty());
+    assert_eq!(std::fs::read(&local_settings.user_config_path).ok(), stored);
     let tooltip = prepare_startup_tooltip_override(
         &mut local_settings,
         &presets,
         /*is_first_run*/ false,
+        /*owned_screen*/ false,
+        /*selected*/ None,
     )
     .await;
+    assert_eq!(hidden, tooltip);
 
     assert_eq!(tooltip.as_deref(), Some("gpt-5.6-terra is available"));
     assert_eq!(

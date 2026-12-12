@@ -648,7 +648,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
     const OFFLINE_PREFIX: &str = "Finish";
     const LONGER: &str = "Finished before sleep and after";
     use HistoryCase::*;
-    for ((case, partial, wider, started_user), local_interrupt) in [
+    for ((case, partial, wider, started_user), local_interrupt, terminal_window) in [
         Unchanged,
         SwitchThread,
         Changed,
@@ -691,16 +691,19 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
     ])
     .map(|case| (case, false))
     .chain([((Interrupted(None), false, false, false), true)])
+    .map(|(case, interrupt)| (case, interrupt, false))
+    .chain([((FinishedLive, false, true, false), false, true)])
     {
         let destination = (case == SwitchThread).then(ThreadId::new);
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
         let id = ThreadId::new();
         app.app_server_target = AppServerTarget::Cloud;
-        if case == ScanLimit {
+        let owned_window = wider && !terminal_window;
+        if case == ScanLimit || terminal_window {
             app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
         }
         let long_steer = matches!(case, LongSteer(_));
-        if partial || wider || long_steer {
+        if partial || owned_window || long_steer {
             app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
         }
         let long_fragment = matches!(case, ScopedFragment | HiddenCompletion);
@@ -785,6 +788,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
         let reply = test_agent_message("live-reply", prefix);
         let question = test_user_message("live-prompt", "Can we ship?");
         let mut tui = crate::tui::test_support::make_test_tui()?;
+        tui.set_alt_screen_enabled(/*enabled*/ !terminal_window);
         tui.set_owned_screen(/*owned*/ gap && wider)?;
         if live {
             // Startup also requests background terminals, outside this recovery mock.
@@ -987,7 +991,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
                     let response = match *request {
                         ClientRequest::ThreadTurnsList { .. } if case == ScanLimit => {
                             reads.push("turns");
-                            serde_json::json!({"data": saved_turns, "nextCursor": null})
+                            serde_json::json!({"data": [], "nextCursor": "older-turns"})
                         }
                         ClientRequest::ThreadTurnsList { params, .. } if ended && params.cursor.is_some() => {
                             let turns = (reads.iter().filter(|p| **p == "turns").count() != 2).then(|| test_turn("saved", TurnStatus::Completed, vec![]));
@@ -1390,7 +1394,7 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             }
         }
         if gap || neighbor {
-            assert_eq!(tui.is_owned_screen(), wider);
+            assert_eq!(tui.is_owned_screen(), owned_window);
             let messages = ["Can we ship?", "Ready?", "Checking", prefix, "Later item"];
             let rendered = app
                 .transcript_cells
@@ -1436,11 +1440,15 @@ async fn quiet_cloud_recovery_keeps_the_draft() -> Result<()> {
             }
             let page = serde_json::from_value(serde_json::json!({"data":rows,"nextCursor":null}))?;
             let cells = app.transcript_cells.len();
-            tui.set_owned_screen(/*owned*/ true)?;
+            tui.set_owned_screen(/*owned*/ !terminal_window)?;
+            if terminal_window {
+                app.open_transcript_overlay(&mut tui);
+            }
             app.handle_older_history_page(&mut tui, &mut server, id, &cursor, Ok(page))
                 .await?;
             tui.set_owned_screen(/*owned*/ false)?;
             assert!(!app.scrollback_has_older_history);
+            assert_eq!(app.chat_widget.composer_text_with_pending(), expected_draft);
             let saved = app.ensure_thread_channel(id).store.lock().await.turns[0].clone();
             assert_eq!(saved.status, TurnStatus::Completed);
             if wider {
@@ -1656,6 +1664,8 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         Legacy,
         Short,
         NativeCursor,
+        OfflineReplies,
+        TerminalOfflineReplies,
         TurnCursor,
         OwnedCursor,
         MissingTurn,
@@ -1679,6 +1689,9 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         (None, Some("confirmed-prompt"), Legacy, NoQuestion),
         (None, None, Short, NoQuestion),
         (None, None, NativeCursor, NoQuestion),
+        (None, None, OfflineReplies, NoQuestion),
+        (None, None, TerminalOfflineReplies, NoQuestion),
+        (None, Some("middle"), OfflineReplies, NoQuestion),
         (None, None, TurnCursor, NoQuestion),
         (None, Some("middle"), OwnedCursor, NoQuestion),
         (None, None, OwnedCursor, RemoteAnswer),
@@ -1697,7 +1710,8 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
         app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
         let native = matches!(pages, NativeCursor | TurnCursor);
         let malformed = matches!(pages, MissingTurn | RepeatedTurn | EndlessTurns);
-        if native {
+        let offline = matches!(pages, OfflineReplies | TerminalOfflineReplies);
+        if native || pages == TerminalOfflineReplies {
             app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
             app.local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
         }
@@ -1831,7 +1845,13 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                 let offline = test_turn("offline", TurnStatus::InProgress, vec![new]);
                 thread.turns.push(offline);
             }
-            if pages == Short || native || malformed {
+            if offline {
+                // Fill the first viewport with unseen activity. The next page contains
+                // the saved replies, optionally with a genuine hole in the middle.
+                let missed = test_agent_message("missed", &"offline reply\n\n".repeat(500));
+                rows.insert(0, serde_json::json!({"turnId":"active","item":missed}));
+            }
+            if pages == Short || offline || native || malformed {
                 rows.insert(
                     0,
                     serde_json::json!({"turnId":"active","item":remote_answer}),
@@ -1868,14 +1888,21 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                                         rows.insert(0, serde_json::json!({"turnId":"active","item":remote_answer}));
                                     }
                                 }
-                                let data = if params.cursor.is_none() { rows.as_slice() } else { &[] };
-                                serde_json::json!({"data":data,"nextCursor":(!matches!(pages, Short | TurnCursor)).then(|| page.to_string())})
+                                let (data, more) = match (offline, params.cursor.is_none()) {
+                                    (true, true) => (&rows[..2], true),
+                                    (true, false) => (&rows[2..], false),
+                                    (_, first) => (
+                                        if first { rows.as_slice() } else { &[] },
+                                        !matches!(pages, Short | TurnCursor),
+                                    ),
+                                };
+                                serde_json::json!({"data":data,"nextCursor":more.then(|| page.to_string())})
                             }
                             ClientRequest::ThreadTurnsList { params, .. } => {
                                 let mut turns = vec![
                                     test_turn("earlier", TurnStatus::Completed, Vec::new()),
                                 ];
-                                if late_answer || pages == Short || native {
+                                if late_answer || pages == Short || offline || native {
                                     turns.insert(0, test_turn("active", TurnStatus::Completed, Vec::new()));
                                 }
                                 let index = params.cursor.as_deref().unwrap_or("0").parse::<usize>().unwrap();
@@ -2039,6 +2066,15 @@ async fn cloud_async_question_reply_uses_cloud_admission() -> Result<()> {
                     expected.items_view = codex_app_server_protocol::TurnItemsView::Summary;
                 }
                 assert_eq!(store.turns[0], expected);
+                if offline {
+                    assert_eq!(store.turns.len(), 2);
+                    let recovered = store.turns[1]
+                        .items
+                        .iter()
+                        .map(codex_app_server_protocol::ThreadItem::id)
+                        .collect::<Vec<_>>();
+                    assert_eq!(recovered, ["missed", "remote-answer"]);
+                }
                 let title = &store.session.as_ref().unwrap().fork_parent_title;
                 assert_eq!(title.as_deref(), Some("Known parent"));
             }
@@ -2305,8 +2341,10 @@ async fn cloud_startup_loss_holds_input_and_preserves_event_order() -> Result<()
             crate::ThreadParamsMode::Cloud,
         );
         if !will_retry {
-            app.enqueue_primary_thread_notification(turn_started_notification(id, "interrupted"))
-                .await?;
+            app.startup_events
+                .push_back(ThreadBufferedEvent::Notification(Box::new(
+                    turn_started_notification(id, "interrupted"),
+                )));
         }
         if stale {
             app.handle_app_server_event(&server, cloud_stream_loss(id, will_retry))
@@ -4260,6 +4298,7 @@ async fn returning_from_side_chat_reads_parent_only_when_reattaching() -> Result
         /*failed_thread_name*/ None,
     )
     .await?;
+    app.bind_test_backend(server.backend_id());
     let started = server.start_thread(&app.config).await?;
     let parent = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -4279,10 +4318,13 @@ async fn returning_from_side_chat_reads_parent_only_when_reattaching() -> Result
         app.select_agent_thread(&mut tui, &mut server, child)
             .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(child));
-        assert_eq!(app.terminal_resume_candidate().unwrap().thread_id, parent);
+        assert_eq!(
+            app.terminal_resume_candidate().await.unwrap().thread_id,
+            parent
+        );
         if needs_reattach {
             app.ensure_thread_channel(parent).mark_replay_only();
-            assert!(app.terminal_resume_candidate().is_none());
+            assert!(app.terminal_resume_candidate().await.is_none());
             server
                 .thread_set_name(parent, "Saved parent".to_string())
                 .await?;
@@ -4297,9 +4339,17 @@ async fn returning_from_side_chat_reads_parent_only_when_reattaching() -> Result
         app.select_agent_thread(&mut tui, &mut server, parent)
             .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(parent));
-        let channel = &app.threads.thread_event_channels[&parent];
-        let live = channel.store.lock().await;
-        assert_eq!(app.terminal_resume_candidate(), live.session.as_ref());
+        if needs_reattach {
+            let session = app.terminal_resume_candidate().await.unwrap();
+            assert_eq!(session.thread_name.as_deref(), Some("Saved parent"));
+            assert_eq!(
+                session
+                    .active_permission_profile
+                    .as_ref()
+                    .map(|p| p.id.as_str()),
+                Some(":workspace")
+            );
+        }
         let reads = recorded_params(&requests, "thread/read");
         assert_eq!(
             reads
@@ -5185,8 +5235,8 @@ async fn approve_for_me_updates_only_the_initially_resumed_thread() -> Result<()
         /*new_thread_name*/ None,
     )
     .await;
-    let fresh = app.primary_session_configured.as_ref().unwrap();
-    assert_eq!(permissions(fresh), defaults);
+    let fresh = app.root_session().await.unwrap();
+    assert_eq!(permissions(&fresh), defaults);
     let other = create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "other")?;
     let other = server
         .resume_thread(&local, app.config.clone(), other, model.clone())
@@ -5300,7 +5350,7 @@ async fn read_only_history_hides_the_statusline_until_interactive_resume() -> Re
     app.enqueue_primary_thread_session(view.session, view.turns)
         .await?;
     assert!(app.chat_widget.statusline_state().is_none());
-    assert!(app.terminal_resume_candidate().is_none());
+    assert!(app.terminal_resume_candidate().await.is_none());
     let footer = render_bottom_popup(&app.chat_widget, /*width*/ 100);
     insta::assert_snapshot!(footer, @r"
     › Ask Codex to do anything
@@ -5331,8 +5381,10 @@ async fn read_only_history_hides_the_statusline_until_interactive_resume() -> Re
     app.enqueue_primary_thread_session(live.session, live.turns)
         .await?;
     assert!(app.chat_widget.statusline_state().is_some());
-    let resumed = app.terminal_resume_candidate().unwrap();
-    assert_eq!(resumed.thread_id, thread_id);
+    assert_eq!(
+        app.terminal_resume_candidate().await.unwrap().thread_id,
+        thread_id
+    );
     let footer = render_bottom_popup(&app.chat_widget, /*width*/ 100);
     assert!(footer.contains(&thread_id.to_string()), "{footer}");
     app.chat_widget
@@ -5559,7 +5611,7 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
         assert_eq!(
             (
                 app.active_thread_id(),
-                app.primary_thread_id,
+                app.root_thread_id(),
                 app.chat_widget.thread_id()
             ),
             (None, None, None)
@@ -6107,7 +6159,7 @@ async fn archive_current_thread_returns_to_agents() -> Result<()> {
         assert_eq!(
             (
                 app.active_thread_id(),
-                app.primary_thread_id,
+                app.root_thread_id(),
                 app.chat_widget.thread_id()
             ),
             (None, None, None)
@@ -8809,7 +8861,7 @@ terminal_visualization_instructions = true
         .1
         .cwd
         .clone();
-    app.primary_thread_id = Some(ThreadId::new());
+    app.bind_task_root(ThreadId::new());
     crate::boxed_future!(app.handle_event(
         &mut tui,
         &mut server,
@@ -8821,7 +8873,7 @@ terminal_visualization_instructions = true
         .take()
         .expect("deferred checkout completion");
     app.finish_managed_worktree(*created).await;
-    app.primary_thread_id = Some(original);
+    app.bind_task_root(original);
     assert_eq!(app.chat_widget.thread_id(), Some(original));
     assert!(!app.pending_managed_worktree_creation);
     let stale_error = std::iter::from_fn(|| events.try_recv().ok())
@@ -8846,6 +8898,8 @@ terminal_visualization_instructions = true
         cwd: stale_cwd,
         owner: crate::worktree_browser::Owner::None,
     });
+    // Another client can move the active chat while the app still caches the previous cwd.
+    app.config.cwd = home.clone().abs();
     // Only the dirty source names this profile. The checkout uses its committed settings.
     app.harness_overrides.permission_profile = None;
     fs::write(
@@ -9236,8 +9290,7 @@ async fn change_directory_scenario() -> Result<()> {
     let (child, capacity) = (tracked.session.thread_id, THREAD_EVENT_CHANNEL_CAPACITY);
     let channel = ThreadEventChannel::new_with_session(capacity, tracked.session, tracked.turns);
     app.threads.thread_event_channels.insert(child, channel);
-    app.threads
-        .agent_navigation
+    app.agents_mut()
         .upsert(child, nick, role, /*is_closed*/ false);
     let store = app.threads.thread_event_channels[&child].store.clone();
     let config_path = codex_home.path().join("config.toml");
@@ -9309,9 +9362,7 @@ async fn change_directory_scenario() -> Result<()> {
             app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             fs::write(&requirements, "allowed_approvals_reviewers = [\"user\"]")?;
         }
-        app.threads
-            .agent_navigation
-            .set_running(child, kind == "running");
+        app.agents_mut().set_running(child, kind == "running");
         store.lock().await.active_turn_id = (kind == "active").then(|| "active".into());
         app.loader_overrides.system_requirements_path = matches!(
             kind,
@@ -9392,9 +9443,9 @@ async fn change_directory_scenario() -> Result<()> {
         tracked.turns,
     );
     app.threads.thread_event_channels.insert(closed, channel);
-    app.threads.agent_navigation.mark_closed(child);
+    app.agents_mut().mark_closed(child);
     for has_stale_replay_turn in [false, true] {
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             closed, /*agent_nickname*/ None, /*agent_role*/ None,
             /*is_closed*/ false,
         );
@@ -9410,7 +9461,7 @@ async fn change_directory_scenario() -> Result<()> {
         )]);
         if has_stale_replay_turn {
             channel.mark_replay_only();
-            app.threads.agent_navigation.mark_closed(closed);
+            app.agents_mut().mark_closed(closed);
         } else {
             app.enqueue_thread_notification(closed, thread_closed_notification(closed))
                 .await?;
@@ -9427,7 +9478,7 @@ async fn change_directory_scenario() -> Result<()> {
             assert_snapshot!(output, @"■ Failed to change: thread/fork failed during TUI bootstrap: thread/fork failed: forced thread/name/set failure (code -32603)");
         }
     }
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
     app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::AutoReview);
@@ -9466,7 +9517,7 @@ async fn change_directory_scenario() -> Result<()> {
     let base = meta.meta.history_base;
     assert!(copied.contains("saved history") || base.is_some_and(|h| h.thread_id == original));
     assert_eq!(app.config.cwd, trusted.clone().abs());
-    let configured = app.primary_session_configured.as_ref().expect("session");
+    let configured = app.root_session().await.expect("session");
     let source = codex_utils_path_uri::PathUri::from_abs_path(&agents.abs());
     assert!(configured.instruction_source_paths.contains(&source));
     assert_eq!(configured.approvals_reviewer, ApprovalsReviewer::AutoReview);
@@ -10049,7 +10100,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                 // Include the selected root’s receipt as well as the loaded child metadata.
                 assert_eq!(take_backfill_counts(&requests), (1, expected_reads + 1));
                 assert_eq!(
-                    app.threads.agent_navigation.get(&child_thread_id),
+                    app.agents().get(&child_thread_id),
                     Some(&AgentPickerThreadEntry {
                         agent_nickname: Some("worker".to_string()),
                         agent_role: Some("worker".to_string()),
@@ -10111,7 +10162,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                     ),
                     /*replay_kind*/ None,
                 );
-                app.threads.agent_navigation.mark_stopped(child_thread_id);
+                app.agents_mut().mark_stopped(child_thread_id);
                 release_tx.send(()).expect("release blocked thread list");
                 let discovered_thread_id = ThreadId::new();
                 let mut completion = tokio::time::timeout(Duration::from_secs(5), async {
@@ -10143,18 +10194,13 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                 }
                 Box::pin(app.handle_event(&mut tui, &mut app_server, completion)).await?;
                 assert_eq!(
-                    app.threads
-                        .agent_navigation
+                    app.agents()
                         .ordered_threads()
                         .last()
                         .map(|(thread_id, _)| *thread_id),
                     Some(discovered_thread_id)
                 );
-                assert!(
-                    !app.threads
-                        .agent_navigation
-                        .is_parent_owned(discovered_thread_id)
-                );
+                assert!(!app.agents().is_parent_owned(discovered_thread_id));
                 assert_eq!(
                     app.chat_widget.selected_index_for_present_view(
                         super::super::agent_picker::AGENT_PICKER_VIEW_ID
@@ -10163,8 +10209,7 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
                 );
                 assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("echo hello"));
                 assert!(
-                    app.threads
-                        .agent_navigation
+                    app.agents()
                         .get(&child_thread_id)
                         .is_some_and(|entry| !entry.is_running)
                 );
@@ -10204,7 +10249,7 @@ async fn external_writer_escape_preserves_snapshot_and_explicit_quits() -> Resul
         .await?;
         app.app_server_target = target;
         app.bind_thread_view(Some(thread_id));
-        app.primary_thread_id = Some(thread_id);
+        app.bind_task_root(thread_id);
         app.ensure_thread_channel(thread_id).mark_external_writer();
         app.chat_widget.show_external_writer_thread();
         app.chat_widget.insert_str("Retained draft");
