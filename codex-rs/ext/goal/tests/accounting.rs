@@ -311,7 +311,7 @@ fn no_progress_automatic_turns_escalate_backoff_and_block_after_three() {
         state.record_item(&id, &text_item);
         assert_eq!(
             (turn == 3).then(|| "goal-spin".to_string()),
-            state.no_progress_spin_goal(&id)
+            state.no_progress_spin_goal(&id, /*has_progress_evidence*/ false)
         );
         state.finish_turn(&id);
     }
@@ -322,7 +322,32 @@ fn no_progress_automatic_turns_escalate_backoff_and_block_after_three() {
 }
 
 #[test]
-fn successful_tool_or_user_turn_resets_no_progress_spin_counter() {
+fn repeated_successful_status_polls_back_off_and_block() {
+    let state = GoalAccountingState::default();
+    for (index, seconds) in [5, 60, 60].into_iter().enumerate() {
+        let id = format!("poll-{index}");
+        state.start_turn(&id, ModeKind::Default, &TokenUsage::default());
+        state.mark_turn_goal_active(&id, "goal-spin");
+        state.mark_goal_continuation(id.clone());
+        state.record_tool_outcome(
+            &id,
+            &ToolName::plain("shell"),
+            ToolCallOutcome::Completed { success: true },
+        );
+        assert_eq!(
+            (index == 2).then(|| "goal-spin".to_string()),
+            state.no_progress_spin_goal(&id, /*has_progress_evidence*/ false)
+        );
+        assert_eq!(
+            Some(std::time::Duration::from_secs(seconds)),
+            state.no_progress_spin_backoff()
+        );
+        state.finish_turn(&id);
+    }
+}
+
+#[test]
+fn verified_progress_or_user_turn_resets_no_progress_spin_counter() {
     let text_item = TurnItem::AgentMessage(AgentMessageItem {
         moderation: None,
         id: "msg".into(),
@@ -342,7 +367,10 @@ fn successful_tool_or_user_turn_resets_no_progress_spin_counter() {
         state.mark_turn_goal_active(&id, "goal-spin");
         state.mark_goal_continuation(id.clone());
         state.record_item(&id, &text_item);
-        assert_eq!(None, state.no_progress_spin_goal(&id));
+        assert_eq!(
+            None,
+            state.no_progress_spin_goal(&id, /*has_progress_evidence*/ false)
+        );
         state.finish_turn(&id);
     }
     assert_eq!(
@@ -350,28 +378,34 @@ fn successful_tool_or_user_turn_resets_no_progress_spin_counter() {
         state.no_progress_spin_backoff()
     );
 
-    // A successful tool call resets the streak and backoff.
+    // A separately verified effect resets the streak and backoff.
     state.start_turn("tool-turn", ModeKind::Default, &TokenUsage::default());
     state.mark_turn_goal_active("tool-turn", "goal-spin");
     state.mark_goal_continuation("tool-turn".to_string());
     state.record_item("tool-turn", &text_item);
     state.record_tool_outcome(
         "tool-turn",
-        &ToolName::plain("shell"),
+        &ToolName::plain("apply_patch"),
         ToolCallOutcome::Completed { success: true },
     );
-    assert_eq!(None, state.no_progress_spin_goal("tool-turn"));
+    assert_eq!(
+        None,
+        state.no_progress_spin_goal("tool-turn", /*has_progress_evidence*/ true)
+    );
     assert_eq!(None, state.no_progress_spin_backoff());
     state.finish_turn("tool-turn");
 
-    // Two more no-tool turns should still not block until a 3rd occurs.
+    // Two more turns without verified progress should not yet block.
     for turn in 1..=2 {
         let id = format!("auto-after-{turn}");
         state.start_turn(&id, ModeKind::Default, &TokenUsage::default());
         state.mark_turn_goal_active(&id, "goal-spin");
         state.mark_goal_continuation(id.clone());
         state.record_item(&id, &text_item);
-        assert_eq!(None, state.no_progress_spin_goal(&id));
+        assert_eq!(
+            None,
+            state.no_progress_spin_goal(&id, /*has_progress_evidence*/ false)
+        );
         state.finish_turn(&id);
     }
 
@@ -379,7 +413,10 @@ fn successful_tool_or_user_turn_resets_no_progress_spin_counter() {
     state.start_turn("user-turn", ModeKind::Default, &TokenUsage::default());
     state.mark_turn_goal_active("user-turn", "goal-spin");
     state.record_item("user-turn", &text_item);
-    assert_eq!(None, state.no_progress_spin_goal("user-turn"));
+    assert_eq!(
+        None,
+        state.no_progress_spin_goal("user-turn", /*has_progress_evidence*/ false)
+    );
     assert_eq!(None, state.no_progress_spin_backoff());
     state.finish_turn("user-turn");
 }

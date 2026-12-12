@@ -7,8 +7,10 @@ use codex_analytics::ArtifactOperation;
 use codex_analytics::ArtifactOperationLifecycle;
 use codex_analytics::build_track_events_context;
 use codex_apply_patch::AppliedPatchDelta;
+use codex_apply_patch::AppliedPatchFileChange;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::recognize_artifact_operation;
+use codex_extension_api::ExtensionData;
 use codex_otel::ARTIFACT_OPERATION_EXPECTED_OUTPUT_COUNT_METRIC;
 use codex_otel::ARTIFACT_OPERATION_STARTED_METRIC;
 use codex_protocol::error::CodexErrorDetails;
@@ -99,6 +101,36 @@ enum TurnDiffTrackerUpdate<'a> {
     },
     Invalidate,
     None,
+}
+
+struct CommittedFileChange;
+
+/// Reports positive, turn-local evidence of a host-applied file mutation.
+/// Tool exit status, output, and the proposed patch are not evidence.
+pub fn turn_has_committed_file_change(turn_store: &ExtensionData) -> bool {
+    turn_store.get::<CommittedFileChange>().is_some()
+}
+
+fn contains_verified_file_change(delta: &AppliedPatchDelta) -> bool {
+    delta.is_exact()
+        && delta.changes().iter().any(|entry| match &entry.change {
+            AppliedPatchFileChange::Add {
+                content,
+                overwritten_content,
+            } => overwritten_content.as_ref() != Some(content),
+            AppliedPatchFileChange::Delete { .. } => true,
+            AppliedPatchFileChange::Update {
+                move_path,
+                old_content,
+                new_content,
+                ..
+            } => {
+                move_path
+                    .as_ref()
+                    .is_some_and(|destination| destination != &entry.path)
+                    || old_content != new_content
+            }
+        })
 }
 
 fn tracker_update_for_known_delta<'a>(
@@ -613,6 +645,12 @@ async fn emit_patch_end(
     status: PatchApplyStatus,
     tracker_update: TurnDiffTrackerUpdate<'_>,
 ) {
+    if matches!(status, PatchApplyStatus::Completed)
+        && let TurnDiffTrackerUpdate::Track { delta, .. } = &tracker_update
+        && contains_verified_file_change(delta)
+    {
+        ctx.turn.extension_data.insert(CommittedFileChange);
+    }
     ctx.session
         .emit_turn_item_completed(
             ctx.turn,
@@ -717,6 +755,9 @@ mod tests {
         .expect_err("failed patch");
 
         let completed = rx_event.recv().await.expect("item completed event");
+        assert!(!turn_has_committed_file_change(
+            turn.extension_data.as_ref()
+        ));
         assert!(matches!(
             completed.msg,
             EventMsg::ItemCompleted(event)
@@ -765,6 +806,50 @@ mod tests {
             PatchApplyStatus::Declined,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn successful_patch_with_identical_bytes_is_not_new_progress() {
+        let dir = tempdir().expect("tempdir");
+        let cwd = PathUri::from_host_native_path(dir.path()).expect("absolute cwd");
+        let patch = "*** Begin Patch\n*** Add File: a.txt\n+one\n*** End Patch";
+        for expected in [true, false] {
+            let (session, turn, _rx_event) =
+                make_session_and_context_with_dynamic_tools_and_rx(Vec::new()).await;
+            let delta = codex_apply_patch::apply_patch(
+                patch,
+                &cwd,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                LOCAL_FS.as_ref(),
+                /*sandbox*/ None,
+            )
+            .await
+            .expect("apply patch");
+            assert!(delta.is_exact());
+            emit_patch_end(
+                ToolEventCtx::new(
+                    session.as_ref(),
+                    turn.as_ref(),
+                    turn.model_info(),
+                    "call-id",
+                    /*turn_diff_tracker*/ None,
+                ),
+                HashMap::new(),
+                String::new(),
+                String::new(),
+                PatchApplyStatus::Completed,
+                TurnDiffTrackerUpdate::Track {
+                    environment_id: None,
+                    delta: &delta,
+                },
+            )
+            .await;
+            assert_eq!(
+                turn_has_committed_file_change(turn.extension_data.as_ref()),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
