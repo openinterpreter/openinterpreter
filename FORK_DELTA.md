@@ -60,6 +60,11 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/exec-server-cli/src/command.rs` | Take the product name in exec-server help from the brand crate. |
 | `codex-rs/exec/Cargo.toml` | Link the build-time brand constants. |
 | `codex-rs/exec/src/cli.rs` | Take the product name in exec help from the brand crate. |
+| `codex-rs/ext/goal/src/accounting.rs` | Track repeated goal turns without tool progress and compute bounded continuation backoff. |
+| `codex-rs/ext/goal/src/extension.rs` | Apply the no-progress circuit breaker when a goal turn completes. |
+| `codex-rs/ext/goal/src/runtime.rs` | Back off continuation and block only the goal matching the circuit breaker. |
+| `codex-rs/ext/goal/templates/goals/continuation.md` | Direct waiting goal turns to use native wakes rather than repeated model polling. |
+| `codex-rs/ext/goal/tests/accounting.rs` | Cover the no-progress threshold, delay, and reset behavior. |
 | `codex-rs/features/src/feature_configs.rs` | Accept the existing max_exec_yield_time_ms host setting. |
 | `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue. |
 | `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints. |
