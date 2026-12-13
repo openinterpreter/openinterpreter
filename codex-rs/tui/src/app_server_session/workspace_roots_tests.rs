@@ -36,7 +36,7 @@ async fn thread_start_preserves_foreign_workspace_and_writable_roots() -> Result
         "sandbox": { "type": "workspaceWrite", "writableRoots": [writable] }
     }))?;
     let path_uri = |text: &str| PathUri::try_from(LegacyAppPathString::from_string(text));
-    let started = started_thread_from_start_response(
+    let (started, _) = started_thread_from_start_response(
         response,
         &crate::test_support::client_settings(&config),
         &config,
@@ -248,7 +248,7 @@ stream_max_retries = 0
                 let added = client_config.cwd.join(if cfg!(unix) { "shared\tfiles" } else { "shared files" });
                 std::fs::create_dir(added.as_path())?;
                 choices.additional_dirs = vec![added.to_path_buf()];
-                let selected = app_server.start_thread_with_environment(
+                let (selected, _) = app_server.start_thread_with_environment(
                     crate::session_start::SessionStartConfig {
                         local_settings: &local_settings,
                         config: &server_config,
@@ -279,10 +279,30 @@ stream_max_retries = 0
 }
 
 #[tokio::test]
-async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Result<()> {
+async fn embedded_lifecycle_requests_preserve_constrained_profile_and_workspace_roots() -> Result<()>
+{
     let home = tempfile::tempdir()?;
+    let requirements = home.path().join("requirements.toml");
+    std::fs::write(
+        &requirements,
+        r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    )?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+default_permissions = "dev"
+approval_policy = "on-request"
+[permissions.dev.filesystem]
+":root" = "write"
+":workspace_roots" = "deny"
+"#,
+    )?;
     let config = ConfigBuilder::default()
         .codex_home(home.path().to_path_buf())
+        .loader_overrides(codex_config::LoaderOverrides {
+            system_requirements_path: Some(requirements),
+            ..codex_config::LoaderOverrides::without_managed_config_for_tests()
+        })
         .harness_overrides(ConfigOverrides {
             additional_writable_roots: vec![home.path().to_path_buf()],
             ..Default::default()
@@ -290,6 +310,7 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         .build()
         .await?;
     let expected = Some(LegacyAppPathString::from_abs_paths(&config.workspace_roots));
+    assert_eq!(config.permissions.active_permission_profile(), None);
     let thread_id = ThreadId::new();
     let start = thread_start_params_from_config(
         crate::app_server_session::LaunchOverrides::for_session(
@@ -323,6 +344,13 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,
     );
+    for (sandbox, permissions) in [
+        (start.sandbox, start.permissions),
+        (resume.sandbox, resume.permissions),
+        (fork.sandbox, fork.permissions),
+    ] {
+        assert_eq!((sandbox, permissions.as_deref()), (None, Some("dev")));
+    }
     assert_eq!(
         [
             start.runtime_workspace_roots,

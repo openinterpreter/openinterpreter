@@ -1,9 +1,19 @@
 //! Lay out prepared text, rows, and columns within a terminal viewport.
 
+mod allocate;
+mod cache;
+mod constraints;
 mod flex;
+mod output;
 mod prepare;
 mod text;
+#[cfg(test)]
+mod trace;
 
+use self::constraints::Constraints;
+use self::constraints::Height;
+use self::constraints::LayoutPass;
+use self::output::LayoutTree;
 use self::prepare::NodeKind;
 use self::prepare::PreparedNode;
 use self::text::Chunk;
@@ -14,25 +24,19 @@ use super::TextProps;
 use super::TextWeight;
 use super::UiTree;
 use super::theme::RenderTheme;
-use crate::terminal_hyperlinks::mark_hyperlink_cells;
-use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 use ratatui::layout::Size;
 use ratatui::style::Modifier;
-use ratatui::style::Style;
 use std::borrow::Cow;
-use syntect::highlighting::Theme;
 use unicode_segmentation::UnicodeSegmentation;
 use vtparse::CollectingVTActor;
 use vtparse::VTAction;
 use vtparse::VTParser;
 
-#[derive(Debug, PartialEq)]
-pub(crate) struct PreparedUiTree(Option<PreparedNode>);
+pub(crate) use cache::PreparedUiTree;
 
 impl UiTree {
     pub(crate) fn prepare(self) -> PreparedUiTree {
-        PreparedUiTree(
+        PreparedUiTree::new(
             self.0
                 .and_then(|node| PreparedNode::from_node(node, Paint::default())),
         )
@@ -40,39 +44,16 @@ impl UiTree {
 }
 
 impl PreparedUiTree {
-    pub(crate) fn measure(&self, bounds: Size) -> Size {
-        layout(self.0.as_ref(), bounds, /*draw*/ None)
+    fn layout(&self, bounds: Size) -> LayoutTree {
+        self.layout_with_pass(bounds, &LayoutPass::default())
     }
 
-    /// A plain style paints the same layout with theme styling and hyperlinks suppressed.
-    pub(crate) fn render(
-        &self,
-        area: Rect,
-        theme: &Theme,
-        buf: &mut Buffer,
-        plain_style: Option<Style>,
-    ) {
-        let area = area.intersection(buf.area);
-        let mut theme = RenderTheme::new(theme);
-        layout(
-            self.0.as_ref(),
-            area.as_size(),
-            Some(&mut |row, col, text, cells, paint| {
-                let x = area.x + col as u16;
-                let y = area.y + row as u16;
-                buf.set_string(
-                    x,
-                    y,
-                    text,
-                    plain_style.unwrap_or_else(|| paint.style(&mut theme)),
-                );
-                if plain_style.is_none()
-                    && let Some(href) = &paint.href
-                {
-                    mark_hyperlink_cells(buf, Rect::new(x, y, cells as u16, 1), href);
-                }
-            }),
-        );
+    fn layout_with_pass(&self, bounds: Size, pass: &LayoutPass) -> LayoutTree {
+        let mut result = LayoutTree::default();
+        result.size = layout(self.root.as_deref(), bounds, &mut result, pass);
+        #[cfg(test)]
+        result.check_geometry(bounds);
+        result
     }
 }
 
@@ -226,52 +207,12 @@ struct Row<'a> {
     last_paint: Option<Cow<'a, Paint>>,
 }
 
-type Draw<'a> = dyn FnMut(usize, usize, &str, usize, &Paint) + 'a;
-
-#[derive(Clone, Copy)]
-struct AvailableWidth {
-    cells: usize,
-    // Cells remaining in the viewport after ancestor offsets, before flex sizing.
-    visible: usize,
-    in_aligned_row: bool,
-    // A row used as a flex item has an allocated width, unlike the root viewport.
-    fill_background: bool,
-    height: Height,
-}
-
-#[derive(Clone, Copy)]
-enum Height {
-    // Intrinsic height only. Count gaps arithmetically and skip nested stretch passes.
-    Measure,
-    Grow(usize),
-}
-
-impl Height {
-    fn extra(self) -> usize {
-        match self {
-            Self::Grow(extra) => extra,
-            Self::Measure => 0,
-        }
-    }
-
-    // layout_visible reserves the last row to detect overflow. Gaps and stretched
-    // space can push later content into that row, but cannot trigger an ellipsis alone.
-    fn spacing_limit(self, limit: usize) -> usize {
-        match self {
-            Self::Measure => limit,
-            Self::Grow(_) => limit.saturating_sub(1),
-        }
-    }
-
-    fn with_extra(self, extra: usize) -> Self {
-        match self {
-            Self::Grow(_) => Self::Grow(extra),
-            Self::Measure => Self::Measure,
-        }
-    }
-}
-
-fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<'_>>) -> Size {
+fn layout(
+    root: Option<&PreparedNode>,
+    bounds: Size,
+    result: &mut LayoutTree,
+    pass: &LayoutPass,
+) -> Size {
     let Some(root) = root else {
         return Size::default();
     };
@@ -281,7 +222,8 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
         return Size::default();
     }
     let mut rows = Vec::<Row>::new();
-    let available = AvailableWidth {
+    let available = Constraints {
+        pass,
         cells: width,
         visible: width,
         in_aligned_row: false,
@@ -309,12 +251,12 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
             if start < width {
                 if row.width >= width {
                     row.edge = Some((start, fragment));
-                } else if let Some(draw) = draw.as_deref_mut() {
+                } else {
                     fragment.visit(
                         usize::MAX,
                         text::Cut::Viewport,
                         |offset, text, cells, paint| {
-                            draw(y, start + offset, text, cells, &paint);
+                            result.push(y, start + offset, text, cells, &paint, fragment);
                             row.last_paint = Some(paint);
                         },
                     );
@@ -331,9 +273,7 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
         if clipped && width == 1 {
             end = 0;
             last_paint = None;
-        } else if let Some((start, edge)) = row.edge
-            && (clipped || draw.is_some())
-        {
+        } else if let Some((start, edge)) = row.edge {
             let limit = width - usize::from(clipped) - start;
             let cut = if clipped {
                 text::Cut::LineClamp {
@@ -344,18 +284,14 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
             };
             end = start
                 + edge.visit(limit, cut, |offset, text, cells, paint| {
-                    if let Some(draw) = draw.as_deref_mut() {
-                        draw(y, start + offset, text, cells, &paint);
-                    }
+                    result.push(y, start + offset, text, cells, &paint, edge);
                     last_paint = Some(paint);
                 });
         }
         if clipped {
-            if let Some(draw) = draw.as_deref_mut() {
-                let mut paint = last_paint.map(Cow::into_owned).unwrap_or_default();
-                paint.href = None;
-                draw(y, end, "…", 1, &paint);
-            }
+            let mut paint = last_paint.map(Cow::into_owned).unwrap_or_default();
+            paint.href = None;
+            result.overflow(y, end, paint);
             end += 1;
         }
         measured.width = measured.width.max(end as u16);
@@ -367,7 +303,7 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
 // overflow marker. Defer the suffix starting at that padding until we see the next line.
 fn layout_visible<'a>(
     root: &'a PreparedNode,
-    width: AvailableWidth,
+    width: Constraints<'_>,
     height: usize,
     marker: Option<&'a Paint>,
     visit: &mut Visit<'a, '_>,
@@ -427,10 +363,26 @@ fn layout_visible<'a>(
 
 fn layout_node<'a>(
     node: &'a PreparedNode,
-    width: AvailableWidth,
+    width: Constraints<'_>,
     limit: usize,
     visit: &mut Visit<'a, '_>,
 ) -> usize {
+    if matches!(width.height, Height::Measure) {
+        return width.pass.measure(node, width, limit, || {
+            layout_uncached(node, width, limit, &mut |_, _| {})
+        });
+    }
+    layout_uncached(node, width, limit, visit)
+}
+
+fn layout_uncached<'a>(
+    node: &'a PreparedNode,
+    width: Constraints<'_>,
+    limit: usize,
+    visit: &mut Visit<'a, '_>,
+) -> usize {
+    #[cfg(test)]
+    constraints::record_visit();
     match &node.kind {
         NodeKind::Empty | NodeKind::Spacer => 0,
         NodeKind::ListItem {
@@ -448,7 +400,7 @@ fn layout_node<'a>(
             body,
             paint,
         } => {
-            let content = AvailableWidth {
+            let content = Constraints {
                 cells: width.cells.saturating_sub(*indent),
                 visible: width.visible.saturating_sub(*indent),
                 ..width
@@ -565,3 +517,6 @@ impl TextProps {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use constraints::counted as counted_layout;

@@ -17,23 +17,35 @@ pub(crate) async fn open(path: &Path, mode: FsOpenMode) -> io::Result<tokio::fs:
 
 /// Opens a regular file without blocking on Unix FIFOs or impersonating Windows pipe servers.
 pub(crate) fn open_sync(path: &Path, mode: FsOpenMode) -> io::Result<std::fs::File> {
+    open_sync_with_metadata(path, mode, std::fs::File::metadata)
+}
+
+fn open_sync_with_metadata(
+    path: &Path,
+    mode: FsOpenMode,
+    read_metadata: impl FnOnce(&std::fs::File) -> io::Result<std::fs::Metadata>,
+) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     match mode {
         FsOpenMode::Read => {
             options.read(true);
         }
         FsOpenMode::Replace => {
-            options.write(true).create(true).truncate(true);
+            options.write(true).create(true);
         }
     }
     configure_open(&mut options);
 
     let file = options.open(path)?;
-    if !is_disk_file(&file) || !file.metadata()?.is_file() {
+    if !is_disk_file(&file) || !read_metadata(&file)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("path `{}` is not a file", path.display()),
         ));
+    }
+    // A writable file can still deny metadata access. Validate it before truncating.
+    if mode == FsOpenMode::Replace {
+        file.set_len(/*size*/ 0)?;
     }
     Ok(file)
 }

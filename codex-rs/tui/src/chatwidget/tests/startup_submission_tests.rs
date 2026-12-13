@@ -1,5 +1,6 @@
 use super::*;
 use crate::app_event::HistoryLookupResponse;
+use crate::bottom_pane::RestrictedInputMode;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
@@ -20,24 +21,26 @@ async fn host_switch_snapshot_preserves_buffered_typing() {
 
 #[tokio::test]
 async fn initial_prompt_recall_precedes_cross_session_history() {
-    for submit_follow_up in [false, true] {
+    for (prompt, recalled, submit_follow_up) in
+        [("/goal", " /goal", false), ("CURRENT_A", "CURRENT_A", true)]
+    {
         let (mut chat, mut events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
         let thread_id = ThreadId::new();
         chat.thread_id = Some(thread_id);
         chat.bottom_pane
             .set_history_metadata(thread_id, /*log_id*/ 7, /*entry_count*/ 1);
         chat.initial_user_message =
-            create_initial_user_message(Some("CURRENT_A".into()), Vec::new(), Vec::new());
+            create_initial_user_message(Some(prompt.into()), Vec::new(), Vec::new());
 
         chat.submit_initial_user_message_if_pending();
         chat.submit_initial_user_message_if_pending();
         assert_matches!(next_submit_op(&mut ops), Op::UserTurn { items, .. }
-            if items == vec![UserInput::Text { text: "CURRENT_A".into(), text_elements: Vec::new() }]);
+            if items == vec![UserInput::Text { text: prompt.into(), text_elements: Vec::new() }]);
         assert_no_submit_op(&mut ops);
         handle_turn_started(&mut chat, "initial");
         handle_turn_completed(&mut chat, "initial", /*duration_ms*/ None);
 
-        let mut expected = vec!["CURRENT_A"];
+        let mut expected = vec![recalled];
         if submit_follow_up {
             chat.handle_paste("CURRENT_B".into());
             chat.handle_key_event(KeyCode::Enter.into());
@@ -450,4 +453,63 @@ async fn voice_shortcut_cancels_startup_submission_before_app_dispatch() -> colo
     );
     server.shutdown().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn cloud_pending_submission_waits_for_destination_and_protected_input_once() {
+    let (mut chat, _events, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let backend = crate::backend_id::BackendId::new();
+    let destination = ThreadId::new();
+    let prompt = format!("{}end", "pasted text ".repeat(400));
+    chat.handle_paste(prompt.clone());
+    let mut keymap = RuntimeKeymap::defaults();
+    keymap.composer.submit = vec![crate::key_hint::plain(KeyCode::F(6))];
+    chat.apply_keymap_update(codex_config::types::TuiKeymap::default(), &keymap);
+    chat.handle_restricted_key(KeyCode::F(6).into(), RestrictedInputMode::CloudHandoff);
+    chat.thread_id = Some(destination);
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    chat.bind_cloud_submission_destination(backend.thread(destination));
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    chat.app_event_tx = chat.app_event_tx.for_widget(Some(backend));
+    chat.thread_id = Some(ThreadId::new());
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    assert_no_submit_op(&mut ops);
+    chat.thread_id = Some(destination);
+    chat.interrupts.push_user_input(UserInputRequest {
+        request_id: codex_app_server_protocol::RequestId::Integer(1),
+        thread_id: destination,
+        questions: Vec::new(),
+        is_blocking: true,
+    });
+    let before = chat.composer_draft_snapshot();
+    chat.handle_key_event(KeyCode::Enter.into());
+    chat.handle_paste("must not bypass a deferred protected request".into());
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    chat.interrupts = Default::default();
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    assert_eq!(chat.composer_draft_snapshot(), before);
+    assert_no_submit_op(&mut ops);
+    chat.handle_restricted_key(KeyCode::F(6).into(), RestrictedInputMode::CloudHandoff);
+    chat.bind_cloud_submission_destination(backend.thread(destination));
+    chat.open_approvals_popup();
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    assert_no_submit_op(&mut ops);
+    chat.handle_key_event(KeyCode::Esc.into());
+    assert!(chat.cloud_submission_pending());
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    let Op::UserTurn {
+        cloud_submission: crate::app_command::CloudSubmissionIntent::StartOrSteer,
+        client_user_message_id,
+        items,
+        ..
+    } = next_submit_op(&mut ops)
+    else {
+        panic!("expected the normal Enter submission");
+    };
+    assert_matches!(&items[..], [UserInput::Text { text, .. }] if *text == prompt);
+    chat.restore_rejected_user_message(&client_user_message_id, "Rejected for this test".into());
+    assert_eq!(chat.composer_text_with_pending(), prompt);
+    chat.restore_startup_input_when_ready(&mut None, &mut false);
+    assert_no_submit_op(&mut ops);
 }

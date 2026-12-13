@@ -19,8 +19,22 @@ mod source_telemetry_tests;
 #[path = "tool_metrics_tests.rs"]
 mod tool_metrics_tests;
 
+#[path = "host_read_tests.rs"]
+mod host_read_tests;
+
 #[path = "name_resolution_tests.rs"]
 mod name_resolution_tests;
+
+fn host_skills_read() -> std::io::Result<codex_skills_extension::HostSkillsRead> {
+    Ok(codex_skills_extension::HostSkillsRead {
+        file_system: Arc::clone(&LOCAL_FS),
+        sandbox: codex_exec_server::FileSystemSandboxContext::from_permission_profile(
+            codex_protocol::models::PermissionProfile::read_only(),
+            PathUri::from_host_native_path(std::env::temp_dir())?,
+        ),
+        on_invocation: Box::new(|_| Box::pin(std::future::ready(()))),
+    })
+}
 
 fn cloud_skill(name: &str) -> SkillCatalogEntry {
     let package = format!("skill://Plugin_123/{name}");
@@ -87,6 +101,7 @@ impl MergeHarness {
         config: TestConfig,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let providers = SkillProviders::new()
+            .with_host_provider(Arc::new(HostSkillProvider::new()))
             .with_executor_provider(Arc::new(executor))
             .with_cloud_provider(Arc::new(cloud));
         let mut builder = ExtensionRegistryBuilder::new();
@@ -298,6 +313,49 @@ fn selected_plugins(roots: &[Option<&str>], disabled: &[&str]) -> SelectedPlugin
         disabled_plugin_ids: disabled.iter().map(|id| (*id).to_string()).collect(),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn grouped_v2_catalog_routes_through_the_cloud_package_to_an_executor() -> TestResult {
+    let mut config = default_config();
+    config.catalog_layout = Some(codex_config::SkillCatalogLayout::DescriptionsAndNames);
+    let cloud = cloud_skill("work");
+    let installed = installed_skill("matching", "work")?;
+    let harness = MergeHarness::new(
+        provider(vec![installed.clone()]),
+        provider(vec![cloud.clone()]),
+        config,
+    )
+    .await?;
+    harness
+        .turn_store
+        .insert(selected_plugins(&[None, Some("env-1:matching")], &[]));
+    let tools = harness.tools(&harness.step_store).await;
+    let rendered = harness.render().await?;
+    assert!(
+        rendered.contains(
+            "- deploy [cloud, executor via skills.installations] (plugin, 1 skill) | work"
+        ),
+        "{rendered}"
+    );
+    let list = call_tool(&tools, "list", json!({"authority":{"kind":"cloud"}})).await?;
+    let package = &list["skills"][0]["package"];
+    assert_eq!(package, &json!(cloud.id.0));
+    let locations = call_tool(&tools, "installations", json!({"package":package})).await?;
+    let environment = locations["installations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|location| location.get("environment_id"))
+        .expect("executor installation");
+    let result = call_tool(
+        &tools,
+        "read",
+        json!({"package":package,"source":{"kind":"executor","environment_id": environment}}),
+    )
+    .await?;
+    assert_eq!(result["resource"], installed.main_prompt.as_str());
+    Ok(())
 }
 
 #[tokio::test]

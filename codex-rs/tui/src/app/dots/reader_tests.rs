@@ -394,6 +394,7 @@ async fn dot_reply_history_404_rechecks_room_access_before_revoking() -> Result<
 
     for (status, parked) in [(200, false), (404, false), (404, true), (500, false)] {
         let http = MockServer::start().await;
+        mock_dot_account(&http).await;
         let mut app = make_test_app().await;
         app.config.chatgpt_base_url = http.uri();
         let token = seed_dot_login(&app);
@@ -436,7 +437,7 @@ async fn dot_reply_history_404_rechecks_room_access_before_revoking() -> Result<
         Mock::given(method("GET"))
             .and(path(format!("/messaging/rooms/{key}")))
             .respond_with(ResponseTemplate::new(status).set_body_json(json!({
-                "id":key, "aeon_id":"dot", "members":[
+                "id":key, "aeon_id":"dot", "membership_status":"active", "members":[
                     {"account_user_id":"viewer"}, {"account_user_id":"dot-member", "aeon_id":"dot"}
                 ]
             })))
@@ -929,14 +930,30 @@ fn dot_header_sanitizes_display_and_copy_text() {
     );
 }
 #[tokio::test]
-async fn dot_reconnect_targets_parked_coding_thread() {
-    let mut app = make_test_app().await;
+async fn dot_reconnect_targets_parked_coding_thread() -> Result<()> {
+    let (mut app, mut events, _) = crate::app::tests::make_test_app_with_channels().await;
     let coding_thread = ThreadId::new();
     app.chat_widget.dot_room = Some("room".into());
     assert_eq!(app.reconnect_thread_id(), None);
+    app.app_server_target = AppServerTarget::LocalDaemon {
+        allow_embedded_fallback: true,
+        endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
+    };
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.begin_reconnect();
+    app.reconnect_failed();
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Enter.into()))
+        .await?;
+    while let Ok(event) = events.try_recv() {
+        app.handle_event(&mut tui, &mut server, event).await?;
+    }
+    assert!(app.is_offline() && !app.reconnect.failed);
+
     app.threads.dots.origin = Some(coding_thread);
     assert_eq!(app.reconnect_thread_id(), Some(coding_thread));
     assert_eq!(app.current_displayed_thread_id(), None);
+    Ok(())
 }
 
 #[tokio::test]
@@ -999,25 +1016,45 @@ async fn ctrl_slash_cycles_through_docked_agents_and_recovers_from_dot_open_fail
     Ok(())
 }
 
+pub(super) async fn mock_dot_account(http: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::path("/wham/accounts/check"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accounts": [{"id":"account", "structure":"personal"}]
+            })),
+        )
+        .mount(http)
+        .await;
+}
+
 pub(super) fn seed_dot_login(app: &App) -> String {
     seed_dot_login_with_account(app, "account")
 }
 
 pub(super) fn seed_dot_login_with_account(app: &App, account: &str) -> String {
+    seed_dot_membership(app, account, Some("membership"))
+}
+
+pub(super) fn seed_dot_membership(app: &App, account: &str, membership: Option<&str>) -> String {
     use app_test_support::ChatGptAuthFixture;
     use app_test_support::write_chatgpt_auth;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use serde_json::json;
 
-    let token = URL_SAFE_NO_PAD
-        .encode(json!({"https://api.openai.com/auth": {"chatgpt_account_id":account}}).to_string());
+    let claims = json!({"https://api.openai.com/auth": {
+        "chatgpt_account_id": account,
+        "chatgpt_user_id": "viewer",
+        "chatgpt_account_user_id": membership
+    }});
+    let token = URL_SAFE_NO_PAD.encode(claims.to_string());
     let token = format!("e30.{token}.signature");
     write_chatgpt_auth(
         app.config.codex_home.as_path(),
         ChatGptAuthFixture::new(token.clone())
             .account_id(account)
-            .chatgpt_account_id(account),
+            .chatgpt_account_id(account)
+            .chatgpt_user_id("viewer"),
         app.config.cli_auth_credentials_store_mode,
     )
     .expect("write fixture login");
@@ -1058,7 +1095,7 @@ async fn open_dot_for_history_test(
     .await?
 }
 
-pub(super) async fn connect_with_stable_fixture_login(
+pub(crate) async fn connect_with_stable_fixture_login(
     token: String,
     mode: crate::app_server_session::ThreadParamsMode,
 ) -> Result<(AppServerSession, AbortOnDropHandle<Result<()>>)> {
@@ -1157,6 +1194,7 @@ async fn deleted_dot_message_on_an_older_page_does_not_survive_reopening() -> Re
     use wiremock::matchers::query_param_is_missing;
 
     let http = MockServer::start().await;
+    mock_dot_account(&http).await;
     let mut app = make_test_app().await;
     app.config.chatgpt_base_url = http.uri();
     app.config.features.enable(Feature::TuiDots)?;
@@ -1248,7 +1286,7 @@ async fn deleted_dot_message_on_an_older_page_does_not_survive_reopening() -> Re
     Mock::given(method("GET"))
         .and(path(room_path))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": room, "aeon_id": "dot", "read_receipts": [], "members": [
+            "id": room, "aeon_id": "dot", "read_receipts": [], "membership_status":"active", "members": [
                 {"account_user_id": "viewer"},
                 {"aeon_id": "dot", "account_user_id": "dot-member"}
             ]
@@ -1527,7 +1565,7 @@ async fn deleted_dot_message_on_an_older_page_does_not_survive_reopening() -> Re
     Mock::given(method("GET"))
         .and(path(format!("/messaging/rooms/{shared_room}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": shared_room, "aeon_id": "shared", "members": [
+            "id": shared_room, "aeon_id": "shared", "membership_status":"active", "members": [
                 {"account_user_id": "viewer"},
                 {"account_user_id": "dot-member", "aeon_id": "shared"}
             ]
@@ -3276,8 +3314,12 @@ async fn reconnect_retains_the_publication_identity_of_a_replaced_image() -> Res
             .await;
     }
     app.config.chatgpt_base_url = http.uri();
-    seed_dot_login(&app);
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let token = seed_dot_login(&app);
+    let (mut server, rpc) = connect_with_stable_fixture_login(
+        token,
+        crate::app_server_session::ThreadParamsMode::Embedded,
+    )
+    .await?;
     let client = Client::connect(&app.config, &server.request_handle())
         .await
         .expect("connect with fixture login");
@@ -3444,5 +3486,6 @@ async fn reconnect_retains_the_publication_identity_of_a_replaced_image() -> Res
         [255, 0, 0]
     );
     server.shutdown().await?;
+    tokio::time::timeout(Duration::from_secs(10), rpc).await???;
     Ok(())
 }

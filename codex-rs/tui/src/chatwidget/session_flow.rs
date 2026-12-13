@@ -32,7 +32,7 @@ impl ChatWidget {
 
     /// Reconcile this task with retained account state before sending its initial or queued prompt.
     pub(crate) fn schedule_backend_banner_fallback(&mut self, thread_id: ThreadId) -> bool {
-        if !self.should_prefetch_rate_limits()
+        if self.rate_limit_source() != Some(RateLimitSource::Account)
             || (self.current_model() != crate::model_catalog::LUNA_RESERVE_MODEL
                 && self.backend_banner_fallback().is_none())
         {
@@ -64,8 +64,8 @@ impl ChatWidget {
         Ok(())
     }
 
-    /// Offer the flourish only for a successful primary thread/start without initial work.
-    pub(crate) fn mark_fresh_task_for_sparkle(
+    /// Show first-run guidance and the composer flourish only on an empty, fresh task.
+    pub(crate) fn mark_fresh_task(
         &mut self,
         started: &crate::app_server_session::AppServerStartedThread,
     ) {
@@ -75,6 +75,10 @@ impl ChatWidget {
             && self.initial_user_message.is_none()
             && !self.is_user_turn_pending_or_running()
         {
+            if self.show_welcome_banner && self.local_settings.tui.show_tooltips {
+                self.transcript.getting_started = Some(history_cell::getting_started());
+                self.bump_active_cell_revision();
+            }
             self.bottom_pane
                 .mark_fresh_task_for_sparkle(&started.session.model, &self.local_settings.tui);
         } else {
@@ -103,7 +107,10 @@ impl ChatWidget {
     }
 
     pub(crate) fn custom_statusline_enabled(&self) -> bool {
+        // Provider reads use the displayed thread's MCP connection, which native Cloud lacks.
         self.statusline_feature_enabled
+            && !self.statusline_blocked_by_policy
+            && self.thread_params_mode != crate::ThreadParamsMode::Cloud
     }
 
     fn on_session_configured_with_display_and_fork_parent_title(
@@ -112,6 +119,11 @@ impl ChatWidget {
         display: SessionConfiguredDisplay,
         fork_parent_title: Option<String>,
     ) {
+        let pending = self.pending_cloud_thread;
+        if pending.is_some_and(|id| id != session.thread_id) {
+            return;
+        }
+        self.instruction_source_paths = session.instruction_source_paths.clone();
         self.windows_sandbox_host =
             if !self.windows_sandbox_local_server && self.remote_connection.is_some() {
                 crate::app::WindowsSandboxHost::Remote
@@ -129,8 +141,18 @@ impl ChatWidget {
             history_metadata.entry_count,
         );
         self.set_skills(/*skills*/ None);
+        self.set_cloud_account_skills(Vec::new());
         self.session_network_proxy = session.network_proxy.clone();
         let previous_thread_id = self.thread_id;
+        let needs_catalog_check = self.daybreak_refresh_pending;
+        if self.provider_usage_changed(Some(&session)) {
+            self.rate_limit_snapshots_by_limit_id.clear();
+            self.provider_usage_unavailable_for = None;
+            self.usage_notice_state.spend_notice = None;
+        }
+        if previous_thread_id != Some(session.thread_id) {
+            self.effort_before_persistent.clear();
+        }
         if previous_thread_id != Some(session.thread_id) || self.cloud_picker_selection.is_some() {
             self.dismiss_stale_model_picker();
         }
@@ -160,12 +182,22 @@ impl ChatWidget {
             .set_voice_command_enabled(self.realtime_conversation_available_for_thread);
         self.bottom_pane
             .set_queue_submissions(/*queue_submissions*/ false);
+        // A server-only provider may already match the catalog even though bootstrap used
+        // the client's default (for example, when the server returned an unscoped list).
+        let provider_changed = self.config.model_provider_id != session.model_provider_id;
         self.set_model_provider(&session.model_provider_id);
         if previous_thread_id != self.thread_id {
-            if self.model_popup_request_id.is_none()
-                && (previous_thread_id.is_some() || cwd_changed)
-                && self.status_account_display == Some(StatusAccountDisplay::ApiKey)
-            {
+            if previous_thread_id.is_some() {
+                self.dismiss_getting_started();
+            }
+            let refresh_provider = (previous_thread_id.is_some()
+                || cwd_changed
+                || provider_changed
+                || needs_catalog_check)
+                && self.daybreak_uses_api_key_auth();
+            let load_cloud_models = self.thread_params_mode == crate::ThreadParamsMode::Cloud
+                && self.model_catalog.models().is_empty();
+            if self.model_popup_request_id.is_none() && (refresh_provider || load_cloud_models) {
                 self.refresh_account_scoped_models();
             }
             self.backend_banner_notice_model = None;
@@ -260,6 +292,12 @@ impl ChatWidget {
             Some(collaboration_mode) => {
                 self.set_effective_collaboration_mode(collaboration_mode.clone());
             }
+            None if pending.is_some() && self.active_mode_kind() == ModeKind::Plan => {
+                if let Some(mask) = &mut self.active_collaboration_mask {
+                    mask.model = Some(default_model);
+                    mask.reasoning_effort = Some(session.reasoning_effort.clone());
+                }
+            }
             None => {
                 self.active_collaboration_mask = Self::initial_collaboration_mask(
                     &self.config,
@@ -280,7 +318,7 @@ impl ChatWidget {
         if previous_thread_id != self.thread_id {
             self.schedule_backend_banner_fallback(session.thread_id);
         }
-        self.sync_service_tier_commands();
+        self.sync_model_commands();
         self.sync_worktrees_enabled();
         self.sync_plugins_command_enabled();
         self.sync_goal_command_enabled();
@@ -313,7 +351,11 @@ impl ChatWidget {
             && !matches!(display, SessionConfiguredDisplay::SideConversation)
             && self.daybreak_enabled_for_model(self.current_model())
         {
-            self.add_info_message("Daybreak is on for new turns.".into(), /*hint*/ None);
+            let notice = history_cell::new_info_event(
+                "Daybreak is on for new turns.".into(),
+                /*hint*/ None,
+            );
+            self.add_to_history(history_cell::SessionNoticeCell(notice));
         }
         self.transcript.committed_turn_response = None;
         self.refresh_skills_for_current_cwd(/*force_reload*/ true);
@@ -336,7 +378,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_thread_session(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         let fork_parent_title = session.fork_parent_title.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
@@ -346,7 +387,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_thread_session_quiet(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
             SessionConfiguredDisplay::Quiet,
@@ -355,7 +395,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn handle_side_thread_session(&mut self, session: ThreadSessionState) {
-        self.instruction_source_paths = session.instruction_source_paths.clone();
         let fork_parent_title = session.fork_parent_title.clone();
         self.on_session_configured_with_display_and_fork_parent_title(
             session,
@@ -410,6 +449,7 @@ impl ChatWidget {
             /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ true,
         );
         self.turn_lifecycle.reset_thread();
+        self.turn_lifecycle.has_turn_history = !retained_turns.is_empty();
         self.review = Default::default();
         self.transcript.take_active_cell();
         self.transcript.pending_command_rows.clear();
@@ -462,9 +502,9 @@ impl ChatWidget {
     }
 
     /// Show a provisional or manually chosen name before its server notification arrives.
-    pub(crate) fn display_thread_name(&mut self, thread_id: ThreadId, name: String) {
-        if self.thread_id == Some(thread_id) {
-            self.thread_name = Some(name);
+    pub(crate) fn display_thread_name(&mut self, id: ThreadId, name: impl Into<Option<String>>) {
+        if self.thread_id() == Some(id) {
+            self.thread_name = name.into();
             self.refresh_status_surfaces();
             self.request_redraw();
         }

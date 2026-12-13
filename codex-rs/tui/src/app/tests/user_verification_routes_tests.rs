@@ -50,12 +50,12 @@ async fn inactive_thread_user_verification_replays_queued_request_once() -> Resu
     };
     params.environment_id = Some("env-b".to_string());
 
-    app.primary_thread_id = Some(primary_thread_id);
+    app.bind_task_root(primary_thread_id);
     app.bind_thread_view(Some(side_thread_id));
     app.threads
         .side_threads
         .insert(side_thread_id, SideThreadState::new(primary_thread_id));
-    app.threads.agent_navigation.upsert(
+    app.agents_mut().upsert(
         thread_id,
         Some("Verifier".to_string()),
         Some("worker".to_string()),
@@ -133,7 +133,7 @@ async fn side_toggle_surfaces_pending_verification_from_an_inactive_thread() -> 
         assert_eq!(app.active_thread_id(), Some(side_thread_id));
 
         let agent_thread_id = ThreadId::new();
-        app.threads.agent_navigation.upsert(
+        app.agents_mut().upsert(
             agent_thread_id,
             Some("Verifier".to_string()),
             Some("worker".to_string()),
@@ -227,7 +227,7 @@ async fn inactive_thread_user_verification_preserves_foreground_stream() -> Resu
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let foreground_thread_id = ThreadId::new();
     let thread_id = ThreadId::new();
-    app.primary_thread_id = Some(foreground_thread_id);
+    app.bind_task_root(foreground_thread_id);
     app.bind_thread_view(Some(foreground_thread_id));
     app.chat_widget.handle_thread_session(test_thread_session(
         foreground_thread_id,

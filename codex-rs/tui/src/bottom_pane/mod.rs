@@ -423,8 +423,7 @@ impl BottomPane {
             composer_config,
         );
         composer.set_frame_requester(frame_requester.clone());
-        let keymap = RuntimeKeymap::defaults();
-        composer.set_keymap_bindings(&keymap);
+        let keymap = composer.keymap.clone();
         composer.set_skill_mentions(skills);
         Self {
             composer,
@@ -459,6 +458,14 @@ impl BottomPane {
             context_window_used_tokens: None,
             keymap,
         }
+    }
+
+    pub(crate) fn set_cloud_account_skills(
+        &mut self,
+        skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    ) {
+        self.composer.set_cloud_account_skills(skills);
+        self.request_redraw();
     }
 
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -710,6 +717,11 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn set_persistent_command_description(&mut self, description: Option<&'static str>) {
+        self.composer
+            .set_persistent_command_description(description);
+    }
+
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
         self.composer.set_goal_command_enabled(enabled);
         self.request_redraw();
@@ -945,13 +957,9 @@ impl BottomPane {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> InputResult {
-        if mode == RestrictedInputMode::DraftHandoff {
-            let result = self.composer.handle_restricted_key(key, mode);
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                self.record_composer_activity_at(Instant::now());
-            }
-            self.request_redraw();
-            return result;
+        if mode.is_handoff() {
+            self.handle_draft_handoff_key(key, /*allow_submit*/ false);
+            return InputResult::None;
         }
         self.view_stack.clear();
         self.warnings_view = None;
@@ -1022,6 +1030,7 @@ impl BottomPane {
             questions
                 .composer
                 .copy_history_for_key(&self.composer, key_event);
+            questions.composer.persistent_turn = self.composer.persistent_turn;
             questions.composer.set_task_running(self.is_task_running);
             questions.handle_key_event(key_event);
             self.request_redraw();
@@ -1530,6 +1539,10 @@ impl BottomPane {
     }
 
     // esc_backtrack_hint_visible removed; hints are controlled internally.
+
+    pub(crate) fn set_persistent_turn(&mut self, persistent: bool) {
+        self.composer.persistent_turn = persistent;
+    }
 
     pub fn set_task_running(&mut self, running: bool) {
         let was_running = self.is_task_running;
@@ -2103,6 +2116,12 @@ impl BottomPane {
     /// running and some are not.
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.can_launch_external_editor()
+    }
+
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if self.completion_can_yield_focus() {
+            self.composer.complete_deferred_mention();
+        }
     }
 
     pub(crate) fn clear_composer_selection(&mut self) {

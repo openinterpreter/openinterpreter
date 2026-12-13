@@ -92,7 +92,7 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let foreground_thread_id = ThreadId::new();
     app.bind_thread_view(Some(foreground_thread_id));
-    app.primary_thread_id = Some(foreground_thread_id);
+    app.bind_task_root(foreground_thread_id);
     let request = verification_request();
     let ServerRequest::McpServerElicitationRequest { request_id, params } = &request else {
         unreachable!()
@@ -228,7 +228,7 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     };
     let mut session = AppServerSession::new(crate::backend_id::BackendId::new(), client, mode);
     if scenario == RpcScenario::Success {
-        app.app_server_backend_id = Some(session.backend_id());
+        app.bind_test_backend(session.backend_id());
     }
     let buffered = crate::app::app_server_requests::BufferedServerRequest::new(
         request.clone(),

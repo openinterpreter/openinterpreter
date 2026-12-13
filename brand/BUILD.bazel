@@ -1,0 +1,4 @@
+exports_files([
+    "brand.toml",
+    "examples/example-fork.toml",
+])

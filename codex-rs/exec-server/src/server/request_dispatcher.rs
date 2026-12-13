@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::num::ParseIntError;
 use std::str::FromStr;
@@ -9,9 +11,12 @@ use codex_exec_server_protocol::JSONRPCErrorError;
 use codex_exec_server_protocol::JSONRPCNotification;
 use codex_exec_server_protocol::JSONRPCRequest;
 use codex_exec_server_protocol::JSONRPCResponse;
+use codex_exec_server_protocol::ProcessId;
 use codex_exec_server_protocol::RequestId;
+use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::Instrument;
@@ -22,7 +27,15 @@ use crate::protocol::ENVIRONMENT_INFO_METHOD;
 use crate::protocol::ENVIRONMENT_STATUS_METHOD;
 use crate::protocol::EXEC_SIGNAL_METHOD;
 use crate::protocol::EXEC_TERMINATE_METHOD;
+use crate::protocol::EXEC_WRITE_METHOD;
 use crate::protocol::FS_CLOSE_METHOD;
+use crate::protocol::FS_COPY_METHOD;
+use crate::protocol::FS_CREATE_DIRECTORY_METHOD;
+use crate::protocol::FS_OPEN_METHOD;
+use crate::protocol::FS_REMOVE_METHOD;
+use crate::protocol::FS_WRITE_BLOCK_METHOD;
+use crate::protocol::FS_WRITE_FILE_METHOD;
+use crate::protocol::FsOpenMode;
 use crate::protocol::INITIALIZE_METHOD;
 use crate::protocol::INITIALIZED_METHOD;
 use crate::rpc::RpcCallError;
@@ -42,7 +55,7 @@ pub(super) struct RequestDispatcher {
     requests: RpcServerRequestSender,
     telemetry: ExecServerTelemetry,
     lanes: Option<RequestLanes>,
-    tasks: JoinSet<RequestTaskResult>,
+    tasks: JoinSet<(RequestTaskResult, Option<WriteTarget>)>,
     initialized: bool,
 }
 
@@ -63,6 +76,7 @@ impl RequestDispatcher {
             } => Some(RequestLanes {
                 ordinary: Arc::new(Semaphore::new(max_concurrent_requests.get())),
                 control: Arc::new(Semaphore::new(max_concurrent_requests.get())),
+                last_write: HashMap::new(),
             }),
         };
 
@@ -85,7 +99,17 @@ impl RequestDispatcher {
 
     pub(super) async fn join_next(&mut self) -> RequestTaskResult {
         match self.tasks.join_next().await {
-            Some(Ok(result)) => result,
+            Some(Ok((result, target))) => {
+                // A later write can already own this entry. Only remove a completed tail.
+                if let Some(target) = target
+                    && let Some(lanes) = &mut self.lanes
+                    && let Entry::Occupied(entry) = lanes.last_write.entry(target)
+                    && !entry.get().is_empty()
+                {
+                    entry.remove();
+                }
+                result
+            }
             Some(Err(error)) => {
                 warn!("exec-server request task failed: {error}");
                 RequestTaskResult::ConnectionClosed
@@ -221,6 +245,32 @@ impl RequestDispatcher {
         };
 
         request_span.record("otel.name", method);
+        let stdin = if method == EXEC_WRITE_METHOD && self.lanes.is_some() && self.initialized {
+            request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("processId").or_else(|| params.get(0)))
+                .and_then(|id| ProcessId::deserialize(id).ok())
+        } else {
+            None
+        };
+        let mutates_files = match method {
+            // WireFsOpenParams accepts named or positional arguments and defaults to read.
+            FS_OPEN_METHOD => {
+                request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("mode").or_else(|| params.get(2)))
+                    .and_then(|mode| FsOpenMode::deserialize(mode).ok())
+                    == Some(FsOpenMode::Replace)
+            }
+            FS_WRITE_FILE_METHOD
+            | FS_WRITE_BLOCK_METHOD
+            | FS_CREATE_DIRECTORY_METHOD
+            | FS_REMOVE_METHOD
+            | FS_COPY_METHOD => true,
+            _ => false,
+        };
         let route_setup_started_at = Instant::now();
         let route = route(Arc::clone(&self.handler), request);
         let route_setup_duration = route_setup_started_at.elapsed();
@@ -281,7 +331,7 @@ impl RequestDispatcher {
             RequestTaskResult::Completed
         };
 
-        let Some(RequestLanes { ordinary, control }) = &self.lanes else {
+        let Some(lanes) = &mut self.lanes else {
             // Keep requests ordered when concurrent dispatch is not enabled.
             return task.await;
         };
@@ -299,18 +349,44 @@ impl RequestDispatcher {
                 | EXEC_TERMINATE_METHOD
                 | FS_CLOSE_METHOD
         ) {
-            Arc::clone(control)
+            Arc::clone(&lanes.control)
         } else {
-            Arc::clone(ordinary)
+            Arc::clone(&lanes.ordinary)
+        };
+
+        // Link writes in arrival order. A blocked stdin must not stall other processes or files.
+        // Wait before taking a permit so queued writes leave room for reads.
+        let write_target = if mutates_files {
+            Some(WriteTarget::FileSystem)
+        } else {
+            stdin.map(WriteTarget::Stdin)
+        };
+        let (previous, done) = if let Some(target) = &write_target {
+            let (tx, rx) = oneshot::channel();
+            (lanes.last_write.insert(target.clone(), rx), Some(tx))
+        } else {
+            (None, None)
         };
 
         // TODO(anp) bound queued request bytes without blocking later responses or cleanup.
-        self.tasks.spawn(async move {
+        let run = async move {
+            if let Some(previous) = previous
+                && previous.await.is_err()
+            {
+                return RequestTaskResult::ConnectionClosed;
+            }
             let Ok(_permit) = admission.acquire_owned().await else {
                 return RequestTaskResult::ConnectionClosed;
             };
-            task.await
-        });
+            let result = task.await;
+            if result == RequestTaskResult::Completed
+                && let Some(done) = done
+            {
+                let _ = done.send(());
+            }
+            result
+        };
+        self.tasks.spawn(async move { (run.await, write_target) });
         RequestTaskResult::Completed
     }
 
@@ -327,6 +403,11 @@ pub enum RequestDispatchMode {
     Concurrent {
         max_concurrent_requests: ConcurrentRequestLimit,
     },
+}
+
+impl RequestDispatchMode {
+    /// Default value of the exec-server CLI's `--concurrent-requests` option.
+    pub const DEFAULT_CONCURRENT_REQUESTS: &'static str = "32";
 }
 
 /// A valid request concurrency limit accepted by Tokio's semaphore.
@@ -369,6 +450,13 @@ impl FromStr for RequestDispatchMode {
 struct RequestLanes {
     ordinary: Arc<Semaphore>,
     control: Arc<Semaphore>,
+    last_write: HashMap<WriteTarget, oneshot::Receiver<()>>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum WriteTarget {
+    FileSystem,
+    Stdin(ProcessId),
 }
 
 #[derive(Eq, PartialEq)]

@@ -1,10 +1,61 @@
 //! Retained state for TUI conversations.
+use super::task_agents::TaskAgents;
 use super::*;
 use crate::backend_id::BackendId;
 use crate::backend_id::ThreadKey;
 use codex_app_server_client::AppServerEvent;
 
 impl App {
+    pub(super) fn capture_agents_for_navigation(&mut self, root: ThreadKey) {
+        if self.voice_owner_thread_id().is_some() {
+            return;
+        }
+        for (id, _) in self.threads.agents.get(Some(root)).visible_threads() {
+            let key = root.backend_id.thread(id);
+            if key != root
+                && !self.threads.side_threads.contains_key(&id)
+                && !self.threads.pending_server_profiles.contains_key(&id)
+                && self.check_thread_owner(key).is_ok()
+                && self.can_park_view(id)
+                && let Some(view) = self.thread_views.get_mut(key)
+            {
+                view.task_root = Some(root);
+                view.parked = Some(ParkedView::Agent);
+                // Hand off the subscription even if the agent finished before we left.
+                self.threads
+                    .overview
+                    .dispatched_requests
+                    .entry(id)
+                    .or_default();
+            }
+        }
+    }
+
+    /// Return the original subscription to normal agent routing before replaying approvals.
+    pub(super) fn restore_parked_agents(&mut self, root: ThreadKey) {
+        if self.task_root != Some(root) {
+            return;
+        }
+        for (id, entry) in self.threads.agents.get(Some(root)).visible_threads() {
+            let key = root.backend_id.thread(id);
+            if !entry.is_closed
+                && !self.threads.thread_event_channels.contains_key(&id)
+                && self.check_thread_owner(key).is_ok()
+                && let Some(view) = self.thread_views.get_mut(key)
+                && matches!(view.parked, Some(ParkedView::Agent))
+                && view.task_root == Some(root)
+                && let Some(parked) = self.threads.parked_stores.get(&key)
+                && view.receives_from(&parked.store)
+            {
+                let mut channel = ThreadEventChannel::with_store(Arc::clone(&parked.store));
+                channel.backend_id = Some(key.backend_id);
+                self.threads.parked_stores.remove(&key);
+                self.threads.thread_event_channels.insert(id, channel);
+                view.parked = None;
+            }
+        }
+    }
+
     /// The native worker can see a turn start while the TUI awaits the destination.
     /// Keep the source store alongside that stream until its queued events arrive.
     pub(super) async fn unsubscribe_idle_thread(
@@ -94,13 +145,26 @@ impl App {
         }
         let owner = session.backend_id();
 
-        // Keep the newest idle view warm. Active turns and pending input are never
-        // eviction candidates, including requests from a parked root's children.
+        // Keep the newest idle root and its agents warm. Never evict active work.
         let mut idle = Vec::new();
+        let mut agents = Vec::new();
+        let has_requests = |id| {
+            self.threads
+                .overview
+                .dispatched_requests
+                .get(&id)
+                .is_some_and(|requests| !requests.is_empty())
+        };
         for (&key, parked) in &self.threads.parked_stores {
             if key == destination
+                || self.agents_overview.cloud_rows.contains(key)
                 || key.backend_id != owner
                 || self.thread_views.current_key() == Some(key)
+                || self
+                    .threads
+                    .thread_event_channels
+                    .contains_key(&key.thread_id)
+                || has_requests(key.thread_id)
                 || self.side_pair_key(key.thread_id).is_some()
                 || self
                     .threads
@@ -110,51 +174,43 @@ impl App {
             {
                 continue;
             }
-            let (navigation, parked_at) = if let Some(navigation) = &parked.invalidated {
-                if self
-                    .threads
-                    .thread_event_channels
-                    .contains_key(&key.thread_id)
-                {
-                    continue;
-                }
-                (navigation.as_ref(), None)
-            } else {
-                let Some(view) = self.thread_views.get(key) else {
-                    continue;
-                };
-                let Some(root) = &view.parked else {
-                    continue;
-                };
-                if !view.receives_from(&parked.store)
+            let view = self.thread_views.get(key);
+            if let Some(view) = view
+                && (!view.receives_from(&parked.store)
                     || !view.can_park()
                     || !view.focus_updates.is_empty()
                     || view.chat_widget.has_unsent_input()
-                    || view.chat_widget.is_user_turn_pending_or_running()
-                    || root.navigation.pending_approval_threads().next().is_some()
-                {
-                    continue;
-                }
-                (&root.navigation, Some(root.parked_at))
-            };
-            let has_requests = |id| {
-                self.threads
-                    .overview
-                    .dispatched_requests
-                    .get(&id)
-                    .is_some_and(|requests| !requests.is_empty())
-            };
-            if has_requests(key.thread_id)
-                // The store and widget track the root's turn. Navigation only updates
-                // child liveness while the root is parked.
-                || navigation.ordered_threads().into_iter().any(|(id, entry)| {
-                    id != key.thread_id && (entry.is_running || has_requests(id))
-                })
+                    || view.chat_widget.is_user_turn_pending_or_running())
             {
                 continue;
             }
             let mut store = parked.store.lock().await;
-            if !store.has_parked_turn() && store.pending_replay_requests().is_empty() {
+            if store.has_parked_turn() || !store.pending_replay_requests().is_empty() {
+                continue;
+            }
+            let live = view.and_then(|v| v.parked.as_ref());
+            let Some(root) = parked.invalidated.or_else(|| view?.task_root) else {
+                continue;
+            };
+            if root != key {
+                agents.push((key, Some(root)));
+                continue;
+            }
+            let parked_at = match live {
+                Some(ParkedView::Root(root)) => Some(root.parked_at),
+                _ if parked.invalidated.is_some() => None,
+                _ => continue,
+            };
+            let navigation = self.threads.agents.get(Some(key));
+            if parked_at.is_some() && navigation.pending_approval_threads().next().is_some() {
+                continue;
+            }
+            // The store tracks the root's turn. Navigation tracks its children.
+            if !navigation
+                .ordered_threads()
+                .into_iter()
+                .any(|(id, entry)| id != key.thread_id && (entry.is_running || has_requests(id)))
+            {
                 idle.push((parked_at, key));
             }
         }
@@ -163,7 +219,16 @@ impl App {
         if matches!(idle.last(), Some((Some(_), _))) {
             idle.pop();
         }
-        for (_, key) in idle {
+        // Release agents after their root. A failed unsubscribe or a turn admitted
+        // during handoff leaves the original subscription in the map for the next sweep.
+        for (key, parent) in idle.into_iter().map(|(_, key)| (key, None)).chain(agents) {
+            if let Some(root) = parent
+                && (root == destination
+                    || self.task_root == Some(root)
+                    || self.threads.parked_stores.contains_key(&root))
+            {
+                continue;
+            }
             match self.unsubscribe_idle_thread(session, key.thread_id).await {
                 Ok(true) => {
                     self.abort_thread_event_listener(key.thread_id);
@@ -183,7 +248,7 @@ impl App {
 /// Keep its child activity with this exact store until unsubscribe or replacement.
 pub(super) struct ParkedSubscription {
     pub(super) store: Arc<Mutex<ThreadEventStore>>,
-    pub(super) invalidated: Option<Box<AgentNavigationState>>,
+    pub(super) invalidated: Option<ThreadKey>,
 }
 
 impl ParkedSubscription {
@@ -199,12 +264,17 @@ impl ParkedSubscription {
 pub(super) struct BackendThreads {
     pub(super) overview: agents_overview::OverviewThreads,
     pub(super) thread_event_channels: HashMap<ThreadId, ThreadEventChannel>,
+    /// Saved composer input for conversations that may need a fresh editor.
+    pub(super) input_states: HashMap<ThreadKey, ThreadInputState>,
     /// Subscribed root views and replay buffers for running turns across navigation.
     pub(super) parked_stores: HashMap<ThreadKey, ParkedSubscription>,
     pub(super) thread_event_listener_tasks: HashMap<ThreadId, JoinHandle<()>>,
-    pub(super) agent_navigation: AgentNavigationState,
+    pub(super) agents: TaskAgents,
     /// In-flight remote selections; confirmed settings live in each task's server snapshot.
     pub(super) pending_server_profiles: HashMap<ThreadId, PermissionProfileSelection>,
+    pub(super) rename_errors: HashMap<ThreadKey, String>,
+    pub(super) renames:
+        HashMap<ThreadKey, (super::RenameOrigin, crate::reactive::edits::Edits<String>)>,
     pub(super) side_threads: HashMap<ThreadId, SideThreadState>,
     pub(super) sidebars: HashMap<Option<ThreadId>, sidebar::SidebarPane>,
     pub(super) abandoned_side_threads: HashSet<ThreadId>,
@@ -269,17 +339,33 @@ impl BackendThreads {
             }
         }
         for key in idle {
-            self.parked_stores.remove(&key);
+            self.retire_parked_subscription(key);
+        }
+    }
+
+    /// Successful handoffs take the original store and keep the tree. All
+    /// other releases retire both, including when the editor is already gone.
+    pub(super) fn retire_parked_subscription(&mut self, key: ThreadKey) {
+        if self.parked_stores.remove(&key).is_some() {
+            self.agents.roots.remove(&key);
         }
     }
 
     pub(super) fn forget_parked_stores(&mut self, owner: BackendId) {
-        self.parked_stores.retain(|key, _| key.backend_id != owner);
+        let keys: Vec<_> = self
+            .parked_stores
+            .keys()
+            .copied()
+            .filter(|key| key.backend_id == owner)
+            .collect();
+        for key in keys {
+            self.retire_parked_subscription(key);
+        }
     }
 }
 
 impl App {
-    /// Update durable replay before navigation and live delivery for parked roots.
+    /// Update durable replay before navigation and live delivery for parked conversations.
     pub(super) async fn observe_parked_root_event(
         &mut self,
         owner: BackendId,
@@ -326,7 +412,7 @@ impl App {
                     }
                     // The displayed backend transfers its quota state at selection.
                     ServerNotification::AccountRateLimitsUpdated(update)
-                        if owner != self.thread_views.selected_backend_id() =>
+                        if owner != self.selected_backend_id() =>
                     {
                         for (key, view) in self.thread_views.iter_mut() {
                             if key.is_some_and(|key| key.backend_id == owner)
@@ -353,6 +439,14 @@ impl App {
                 notification,
                 ServerNotification::ThreadArchived(_) | ServerNotification::ThreadDeleted(_)
             );
+        let mut live = std::borrow::Cow::Borrowed(notification);
+        if affects_stream && let Some(parked) = self.threads.parked_stores.get(&key) {
+            let store = parked.store.lock().await;
+            if store.preloaded && store.repeats_cloud_history(live.to_mut()) {
+                return;
+            }
+        }
+        let notification = live.as_ref();
         let receives = affects_stream
             && self
                 .threads
@@ -389,7 +483,7 @@ impl App {
         {
             self.invalidate_parked_view(key);
         } else {
-            self.handle_background_notification(key, notification.clone());
+            self.handle_background_notification(key, live.into_owned());
         }
     }
 }
@@ -431,7 +525,7 @@ impl BackendThreads {
             || (!subscribed && (store.buffer_truncated || !store.has_parked_turn()))
         {
             drop(store);
-            self.parked_stores.remove(&key);
+            self.retire_parked_subscription(key);
             return false;
         }
         has_view

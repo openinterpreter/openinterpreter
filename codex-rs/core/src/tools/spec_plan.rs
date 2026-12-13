@@ -188,6 +188,26 @@ pub(crate) fn build_tool_router(
         Some(ToolRestriction::Remove(policy)) => Arc::new(session.tool_policy.intersect(&policy)),
         None => Arc::clone(&session.tool_policy),
     };
+    let mut registry = ToolRegistry::with_tool_policy(Arc::clone(&tool_policy));
+    if tool_policy.dynamic_tools_only {
+        // Removing a built-in at runtime could expose a previously shadowed client handler.
+        if !session.tool_policy.dynamic_tools_only {
+            return Err(CodexErrorDetails::InvalidRequest(
+                "dynamic-only tool selection must be established at startup".into(),
+            )
+            .into());
+        }
+        append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
+        return assemble_tool_router(
+            turn_context,
+            model_info,
+            registry,
+            Vec::new(),
+            ToolMode::Direct,
+            BTreeMap::new(),
+            /*exec_definitions*/ None,
+        );
+    }
     let context = CoreToolPlanContext {
         tool_policy: &tool_policy,
         turn_context,
@@ -199,7 +219,6 @@ pub(crate) fn build_tool_router(
         default_agent_type_description: &default_agent_type_description,
         wait_agent_timeouts: wait_agent_timeout_options(turn_context),
     };
-    let mut registry = ToolRegistry::with_tool_policy(Arc::clone(&tool_policy));
     add_core_tool_sources(&context, &mut registry);
 
     let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
@@ -241,6 +260,11 @@ pub(crate) fn build_tool_router(
         hosted_specs,
         &session.services.tool_search_handler_cache,
     )?;
+    if crate::skills::pathless_host_skills_enabled(turn_context, model_info)
+        && router.exposes_tool(&ToolName::namespaced("skills", "read"))
+    {
+        step_store.insert(codex_skills_extension::PathlessHostSkills);
+    }
     // The skill calls both tools by their Code Mode names. Check what those
     // names resolve to after exclusions and collisions.
     let exposes = |tool: ConfigTool| {
@@ -601,6 +625,26 @@ pub(crate) fn finalize_tool_router(
         .map_err(|error| CodexErrorDetails::InvalidRequest(error.to_string()))?;
     let (code_mode_tool_names, exec_definitions) =
         register_code_mode_executors(turn_context, model_info, &mut registry, &indirect_prefixes);
+    assemble_tool_router(
+        turn_context,
+        model_info,
+        registry,
+        hosted_specs,
+        tool_mode,
+        code_mode_tool_names,
+        exec_definitions,
+    )
+}
+
+fn assemble_tool_router(
+    turn_context: &TurnContext,
+    model_info: &ModelInfo,
+    registry: ToolRegistry,
+    hosted_specs: Vec<ToolSpec>,
+    tool_mode: ToolMode,
+    code_mode_tool_names: BTreeMap<String, ToolName>,
+    exec_definitions: Option<Arc<codex_code_mode::ExecDefinitions>>,
+) -> CodexResult<ToolRouter> {
     let include_tool_namespaces_info = turn_context
         .config
         .tool_registry
@@ -663,20 +707,29 @@ pub(crate) fn finalize_tool_router(
         }
     }
 
-    let model_visible_specs = build_model_visible_specs(
-        turn_context,
-        model_info,
-        &registry,
-        &code_mode_tool_names,
-        hosted_specs,
-    );
+    let (model_visible_specs, child_management_tools) = if registry.tool_policy.dynamic_tools_only {
+        let specs = registry
+            .entries()
+            .map(|tool| Arc::unwrap_or_clone(tool.spec()))
+            .collect();
+        (specs, Vec::new())
+    } else {
+        (
+            build_model_visible_specs(
+                turn_context,
+                model_info,
+                &registry,
+                &code_mode_tool_names,
+                hosted_specs,
+            ),
+            required_child_management_tool_names(turn_context, model_info),
+        )
+    };
     let tool_namespaces_info = include_tool_namespaces_info
         .then(|| {
             collect_tool_namespaces_info(&registry, &code_mode_tool_names, &model_visible_specs)
         })
         .filter(|info| !info.is_empty());
-    let child_management_tools = required_child_management_tool_names(turn_context, model_info);
-
     let router = ToolRouter::from_parts(
         registry,
         model_visible_specs,
@@ -808,7 +861,6 @@ fn build_model_visible_specs(
                 })
         });
     for tool in registry.entries() {
-        let exposure = tool.exposure;
         let tool_name = tool.runtime.tool_name();
         let is_required_model_search = needs_model_search
             && tool_name == ToolName::plain(TOOL_SEARCH_TOOL_NAME)
@@ -825,7 +877,7 @@ fn build_model_visible_specs(
         specs.push(spec_for_model_request(
             turn_context,
             model_info,
-            exposure,
+            tool,
             &tool_name,
             code_mode_tool_names,
             spec,
@@ -843,14 +895,14 @@ fn build_model_visible_specs(
 fn spec_for_model_request(
     turn_context: &TurnContext,
     model_info: &ModelInfo,
-    exposure: ToolExposure,
+    tool: &RegisteredTool,
     tool_name: &ToolName,
     code_mode_tool_names: &BTreeMap<String, ToolName>,
-    spec: ToolSpec,
+    mut spec: ToolSpec,
 ) -> ToolSpec {
     let tool_mode = effective_tool_mode(turn_context, model_info);
     if matches!(tool_mode, ToolMode::CodeMode | ToolMode::CodeModeOnly)
-        && exposure.is_available_in_code_mode()
+        && tool.exposure.is_available_in_code_mode()
         && !is_excluded_from_code_mode(turn_context, tool_name)
         && codex_code_mode::is_code_mode_nested_tool(spec.name())
         && code_mode_tool_names
@@ -859,10 +911,17 @@ fn spec_for_model_request(
             ))
             .is_some_and(|winner| winner == tool_name)
     {
-        codex_tools::augment_tool_spec_for_code_mode(
-            spec,
-            code_mode_schema_options(&turn_context.config),
-        )
+        let options = code_mode_schema_options(&turn_context.config);
+        // Mixed mode embeds the JavaScript declaration in the direct tool's description.
+        if let ToolSpec::Function(direct) = &mut spec
+            && let Some(nested) = tool.code_mode_spec_override()
+            && let ToolSpec::Function(augmented) =
+                codex_tools::augment_tool_spec_for_code_mode(nested, options)
+        {
+            direct.description = augmented.description;
+            return spec;
+        }
+        codex_tools::augment_tool_spec_for_code_mode(spec, options)
     } else {
         spec
     }
@@ -1136,7 +1195,10 @@ fn code_mode_tools<'a>(
             return None;
         }
 
-        let spec = tool.spec();
+        let spec = tool
+            .code_mode_spec_override()
+            .map(Arc::new)
+            .unwrap_or_else(|| tool.spec());
         // Derive the name without serializing and augmenting every tool schema.
         let code_mode_name = match spec.as_ref() {
             ToolSpec::Function(_) | ToolSpec::Freeform(_) => {
@@ -1853,7 +1915,11 @@ fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, registry: &mut Too
                     multi_agent_v2_handler(
                         SendMessageHandlerV2,
                         tool_namespace,
-                        description("send_message"),
+                        description("send_message").or_else(|| {
+                            turn_context.config.features.enabled(Feature::WakeOnAgentMessages).then_some(
+                                "Send a message to an existing agent. The message is delivered promptly and can wake an idle root if configured. Use followup_task to start a turn on an idle worker.",
+                            )
+                        }),
                         model_messages.multi_agent_tool_parameters_override("send_message"),
                     ),
                     exposure,

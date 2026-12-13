@@ -92,6 +92,10 @@ async fn pending_request(
     ))
 }
 
+const SOFT_LIMIT: i64 = 100_000;
+const ABOVE_SOFT_LIMIT: i64 = 101_000;
+const BELOW_SOFT_LIMIT: i64 = 2_000;
+
 #[test_case::test_case(ContextBudgeting::Fixed; "fixed")]
 #[test_case::test_case(ContextBudgeting::Elastic; "elastic")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -107,15 +111,15 @@ async fn configured_reset_limit_rebuilds_history_without_rejecting_fresh_evidenc
     let large_entry = "evidence ".repeat(/*n*/ 6_000);
     for (limit, tokens, entry, reused) in [
         (1, 0, None, false),
-        (1, 101_000, None, true),
-        (100_000, 0, None, true),
-        (100_000, 101_000, None, true),
-        (100_000, 101_000, Some(large_entry), !elastic),
+        (1, ABOVE_SOFT_LIMIT, None, true),
+        (SOFT_LIMIT, 0, None, true),
+        (SOFT_LIMIT, ABOVE_SOFT_LIMIT, None, true),
+        (SOFT_LIMIT, ABOVE_SOFT_LIMIT, Some(large_entry), true),
     ] {
         let server = responses::start_mock_server().await;
         let fixture = GuardianFailureFixture::with_config(&format!(
-            "[features]\nguardianv2_decisions_comparison = true\n[features.guardianv2]\nasync_classifier_mode = 'conversation'\nasync_classifier_conversation_token_limit = {limit}\nasync_elastic_budgeting = {elastic}\n{}",
-            core_test_support::guardian::async_elastic_sections_toml(),
+            "[features]\nguardianv2_decisions_comparison = true\n[features.guardianv2]\nasync_classifier_mode = 'conversation'\nasync_classifier_conversation_token_limit = {limit}\nsync_elastic_budgeting = true\nasync_elastic_budgeting = {elastic}\n{}",
+            core_test_support::guardian::elastic_sections_toml(),
         ))
         .await?;
         let store = fixture.test.codex.thread_extension_data();
@@ -354,10 +358,10 @@ async fn soft_reset_uses_latest_usage_but_bounds_growth_from_the_fresh_request()
     Ok(())
 }
 
-#[test_case::test_case(101_000, ["C", "D", "E", "F"]; "rebuild above the soft limit")]
-#[test_case::test_case(2_000, ["A", "D", "E", "F"]; "ordinary reuse below the soft limit")]
+#[test_case::test_case(ABOVE_SOFT_LIMIT; "growth above the soft limit")]
+#[test_case::test_case(BELOW_SOFT_LIMIT; "ordinary reuse below the soft limit")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fixed_window_eviction_limits_growth(tokens: i64, expected: [&str; 4]) -> Result<()> {
+async fn fixed_window_eviction_preserves_the_committed_prefix(tokens: i64) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let fixture = GuardianFailureFixture::with_config(
         "[features.guardianv2.transcript]\nmax_recent_non_user_entries = 4\n",
@@ -404,7 +408,7 @@ async fn fixed_window_eviction_limits_growth(tokens: i64, expected: [&str; 4]) -
         .iter()
         .filter_map(|text| text.split_once("evidence-").map(|(_, label)| label.trim()))
         .collect::<Vec<_>>();
-    assert_eq!(evidence, expected);
+    assert_eq!(evidence, ["A", "D", "E", "F"]);
     fixture.test.codex.shutdown_and_wait().await?;
     Ok(())
 }

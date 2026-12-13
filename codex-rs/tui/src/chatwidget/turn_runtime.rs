@@ -11,7 +11,7 @@ const LEGACY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
 const BIO_POLICY_SAFETY_ACCESS_BLOCK_PREFIX: &str =
     "This content was flagged for possible biological risk.";
 
-pub(super) fn is_bio_policy_error(message: &str) -> bool {
+pub(crate) fn is_bio_policy_error(message: &str) -> bool {
     is_safety_access_block_message(message)
         || serde_json::from_str::<serde_json::Value>(message).is_ok_and(|response| {
             response["error"]["code"].as_str() == Some("bio_policy")
@@ -52,6 +52,8 @@ impl ChatWidget {
     /// The bottom pane only has one running flag, but this module treats it as a derived state of
     /// both the agent turn lifecycle and MCP startup lifecycle.
     pub(super) fn update_task_running_state(&mut self) {
+        self.bottom_pane
+            .set_persistent_turn(self.turn_lifecycle.is_persistent_turn());
         self.bottom_pane.set_task_running(
             self.turn_lifecycle.is_running_or_admitted()
                 || self.review.is_review_mode
@@ -99,6 +101,10 @@ impl ChatWidget {
             crate::terminal_program_status::ProgramStatus::Idle;
         self.bottom_pane.dismiss_composer_sparkle();
         self.clear_context_compaction();
+        if !self.input_queue.user_turn_pending_start {
+            self.turn_lifecycle.persistent_turn =
+                self.accepted_reasoning_effort() == Some(ReasoningEffortConfig::Persistent);
+        }
         self.input_queue.user_turn_pending_start = false;
         self.reset_safety_buffering_for_turn_start();
         self.turn_lifecycle.start(Instant::now());
@@ -605,7 +611,7 @@ impl ChatWidget {
         if let Some(drafts) = question_drafts
             && !self.has_misalignment_policy_violation()
         {
-            self.bottom_pane.append_question_drafts(&drafts);
+            self.restore_question_drafts(&drafts);
             self.refresh_pending_input_preview();
             self.request_redraw();
         }

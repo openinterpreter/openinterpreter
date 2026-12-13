@@ -31,14 +31,37 @@ async fn model_picker_opens_after_discovery_populates_an_empty_catalog() {
     let loading_title = loading.lines().find(|line| line.contains("Loading models"));
     insta::assert_snapshot!(loading_title.unwrap().trim(), @"Loading models…");
     let obsolete = chat.model_popup_request_id.unwrap();
+    assert!(chat.welcome_models().is_none());
     chat.handle_key_event(KeyCode::Esc.into());
     assert!(chat.no_modal_or_popup_active());
     chat.open_model_popup();
     assert!(!chat.on_models_loaded(obsolete, Ok(presets.clone())));
     let request_id = chat.model_popup_request_id.unwrap();
     assert!(chat.on_models_loaded(request_id, Ok(presets)));
+    assert!(chat.welcome_models().is_some());
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert_chatwidget_snapshot!("model_selection_popup", popup);
+}
+
+#[tokio::test]
+async fn daybreak_refresh_releases_queued_input_only_after_the_current_lookup_finishes() {
+    let (mut chat, _events, mut ops) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.status_account_display = Some(StatusAccountDisplay::ApiKey);
+    chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ true);
+    chat.set_feature_enabled(Feature::ApiKeyCyberAccessPrograms, /*enabled*/ true);
+    chat.set_daybreak_enabled(/*enabled*/ true);
+    chat.refresh_account_scoped_models();
+    let stale = chat.model_popup_request_id.unwrap();
+    assert!(chat.queue_user_message("queued prompt".into()));
+    chat.refresh_account_scoped_models();
+    let current = chat.model_popup_request_id.unwrap();
+
+    chat.on_models_loaded(stale, Ok(Vec::new()));
+    assert_eq!(chat.queued_user_message_texts(), ["queued prompt"]);
+    chat.on_models_loaded(current, Err("discovery timed out".into()));
+    assert_matches!(next_submit_op(&mut ops), Op::UserTurn { .. });
+    assert!(chat.queued_user_message_texts().is_empty());
 }
 
 #[tokio::test]
@@ -100,6 +123,7 @@ async fn legacy_remote_picker_keeps_the_server_catalog_unscoped() {
     let mut session = configured_thread_session(ThreadId::new());
     session.model_provider_id = "alternate".into();
     chat.handle_thread_session(session);
+    assert!(chat.welcome_models().is_none());
     chat.open_model_popup();
     assert_eq!(chat.model_catalog.provider(), None);
     assert_eq!(chat.model_catalog.models(), &[preset]);

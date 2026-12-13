@@ -105,6 +105,43 @@ impl WorkspaceRoutingResolver for Routing {
 }
 
 #[tokio::test]
+async fn workspace_routing_scopes_automatic_version_to_the_final_origin() {
+    for (origin, configured_version, expect_version) in [
+        ("https://gov.chatgpt.com", None, false),
+        ("https://chatgpt.com", None, true),
+        ("https://gov.chatgpt.com", Some("explicit"), true),
+    ] {
+        let context = WorkspaceRoutingContext::new("https://chatgpt.com/backend-api".into());
+        let auth =
+            AuthManager::from_auth_for_testing(CodexAuth::create_dummy_chatgpt_auth_for_testing());
+        let resolver: Arc<dyn WorkspaceRoutingResolver> = Arc::new(Routing(WorkspaceRouting {
+            chatgpt_account_id: "account_id".into(),
+            backend_origin: origin.into(),
+            account_routing_override: "us_cr".into(),
+        }));
+        auth.set_workspace_routing_resolver(Arc::downgrade(&resolver));
+        let mut info = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+        if let Some(configured_version) = configured_version {
+            info.http_headers = Some([("Version".to_owned(), configured_version.into())].into());
+        }
+        let provider = create_model_provider(info, Some(auth));
+        let routed = provider.responses_api_provider(&context).await.unwrap();
+        assert_eq!(
+            routed.provider.base_url,
+            format!("{origin}/backend-api/codex")
+        );
+        assert_eq!(
+            routed.provider.headers.contains_key("version"),
+            expect_version,
+            "{origin}"
+        );
+        if let Some(configured_version) = configured_version {
+            assert_eq!(routed.provider.headers["version"], configured_version);
+        }
+    }
+}
+
+#[tokio::test]
 async fn workspace_routing_preserves_paths_and_excludes_other_providers() {
     let routing_context = WorkspaceRoutingContext::new("https://chatgpt.com/backend-api".into());
     let auth =
@@ -141,7 +178,10 @@ async fn workspace_routing_preserves_paths_and_excludes_other_providers() {
     unrelated_path.base_url = Some("https://chatgpt.com/v1".into());
     for info in [custom_auth, unrelated_path] {
         let provider = create_model_provider(info, Some(auth.clone()));
-        let ordinary = provider.api_provider().await.unwrap();
+        let mut ordinary = provider.api_provider().await.unwrap();
+        provider
+            .info()
+            .apply_default_openai_compatibility_version(&ordinary.base_url, &mut ordinary.headers);
         let responses = provider
             .responses_api_provider(&routing_context)
             .await

@@ -20,6 +20,7 @@ use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
 use chrono::Utc;
 use codex_app_server_protocol::ActivePermissionProfile;
+use codex_app_server_protocol::AgentMessageDeltaNotification;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientInfo;
@@ -2100,25 +2101,33 @@ async fn thread_resume_restores_collaboration_mode_from_legacy_turn_context() ->
     Ok(())
 }
 
+#[test_case(r#"extends = ":workspace""#; "active")]
+#[test_case(
+    r#"filesystem = { ":root" = "write", ":tmpdir" = "read" }"#;
+    "constrained to read-only"
+)]
 #[tokio::test]
-async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<()> {
+async fn cold_resume_reresolves_persisted_active_permission_profile(profile: &str) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
         let codex_home = TempDir::new()?;
         let previous_workspace_root = TempDir::new()?;
         let profile_workspace = TempDir::new()?;
-        write_dev_permission_config(&server.uri(), codex_home.path(), ":workspace")?;
         let profile_root = serde_json::to_string(profile_workspace.path())?;
-        writeln!(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(codex_home.path().join("config.toml"))?,
-            "\n[permissions.dev.workspace_roots]\n{profile_root} = true"
+        MockResponsesConfig::new(&server.uri())
+            .with_approval_policy("on-request")
+            .with_root_config(r#"default_permissions = ":workspace""#)
+            .with_extra_config(&format!(
+                "[permissions.dev]\n{profile}\n[permissions.dev.workspace_roots]\n{profile_root} = true"
+            ))
+            .write(codex_home.path())?;
+        std::fs::write(
+            codex_home.path().join("requirements.toml"),
+            r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
         )?;
         let thread_id = {
             let mut mcp = TestAppServer::builder()
                 .with_codex_home(codex_home.path())
-                .without_managed_config()
                 .build_initialized()
                 .await?;
             let thread_id = materialize_dev_permission_thread(&mut mcp, history_mode).await?;
@@ -4832,6 +4841,7 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns(compacted: b
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
+            defer_images: false,
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
@@ -4958,6 +4968,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous(
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
             thread_id: thread.id,
+            defer_images: false,
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
@@ -5993,6 +6004,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
                     responses::ev_message_item_added("progress", ""),
                     responses::ev_assistant_message("progress", "Checking"),
                     responses::ev_message_item_added("msg-2", ""),
+                    responses::ev_output_text_delta("Still working"),
                 ]),
             },
             StreamingSseChunk {
@@ -6006,7 +6018,9 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     ])
     .await;
     let codex_home = TempDir::new()?;
-    mock_responses_config(server.uri()).write(codex_home.path())?;
+    mock_responses_config(server.uri())
+        .enable_feature(Feature::OmitAppServerNotificationMedia)
+        .write(codex_home.path())?;
 
     let mut primary = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -6043,14 +6057,23 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
     .await??;
     primary.clear_message_buffer();
 
+    let image = UserInput::Image {
+        image: codex_app_server_protocol::ImageReference::File {
+            file_id: "file_123".to_string(),
+        },
+        detail: None,
+    };
     let running_turn_id = primary
         .send_turn_start_request(TurnStartParams {
             thread_id: thread.id.clone(),
             client_user_message_id: None,
-            input: vec![UserInput::Text {
-                text: "keep running".to_string(),
-                text_elements: Vec::new(),
-            }],
+            input: vec![
+                UserInput::Text {
+                    text: "keep running".to_string(),
+                    text_elements: Vec::new(),
+                },
+                image.clone(),
+            ],
             ..Default::default()
         })
         .await?;
@@ -6077,7 +6100,33 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         assert_eq!(completed.turn_id, running_turn.id);
         live_items.push(completed.item);
     }
-    let summary_items = [live_items[0].clone(), live_items[2].clone()];
+    primary.clear_message_buffer();
+    let original_start: ItemStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/started"),
+    )
+    .await??;
+    assert_eq!(original_start.item.id(), "msg-2");
+    let live_delta: AgentMessageDeltaNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/agentMessage/delta"),
+    )
+    .await??;
+    assert_eq!(live_delta.delta, "Still working");
+    let mut in_progress_item = original_start.item;
+    let ThreadItemPayload::AgentMessage { text, .. } = &mut in_progress_item.payload else {
+        panic!("expected an agent message");
+    };
+    text.push_str(&live_delta.delta);
+    // Only notifications omit media. Resume history retains the original input.
+    let ThreadItemPayload::UserMessage { content, .. } = &mut live_items[0].payload else {
+        panic!("expected user message");
+    };
+    assert!(matches!(content.as_slice(), [UserInput::Text { .. }]));
+    content.push(image);
+    let summary_items = [live_items[0].clone(), in_progress_item.clone()];
+    let mut full_live_items = live_items.clone();
+    full_live_items.push(in_progress_item);
 
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
@@ -6117,6 +6166,35 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         primary.read_stream_until_notification_message("thread/tokenUsage/updated"),
     )
     .await??;
+    primary.clear_message_buffer();
+
+    let replay_resume_id = primary
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id.clone(),
+            exclude_turns: true,
+            initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(1),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::NotLoaded),
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_response(replay_resume_id),
+    )
+    .await??;
+    let replayed_start: ItemStartedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_notification("item/started"),
+    )
+    .await??;
+    assert!(matches!(
+        replayed_start.item.payload,
+        ThreadItemPayload::AgentMessage { id, text, .. }
+            if id == "msg-2" && text == "Still working"
+    ));
 
     let metadata_resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
@@ -6177,7 +6255,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         );
         let page_turn = &page.data[0];
         let expected = if page_turn.items_view == TurnItemsView::Full {
-            live_items.as_slice()
+            full_live_items.as_slice()
         } else {
             &summary_items
         };
@@ -6194,7 +6272,7 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
             let full_turn = resumed.thread.turns.last().expect("full active turn");
             assert_eq!(full_turn.id, running_turn.id);
             assert_eq!(full_turn.items_view, TurnItemsView::Full);
-            assert_eq!(full_turn.items, live_items);
+            assert_eq!(full_turn.items, full_live_items);
         }
     }
 

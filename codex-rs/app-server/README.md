@@ -54,6 +54,16 @@ path lookup, so an external rename can replace a real directory between
 operations. After a lost response, retrying can create a second directory.
 Clients may fall back when the host explicitly rejects the method as unknown.
 
+# Rejoining a running thread
+
+After a successful `thread/resume`, app-server sends the reconnecting client an
+`item/started` for each unfinished item in the current turn missing from the response.
+These notifications arrive before new live events and include streamed assistant text
+and the latest 20,000 characters of command output.
+
+Replay is best effort. If a command is still running after its turn ends, you may
+receive output or `item/completed` for it without seeing `item/started` first.
+
 # Thread memory summary (experimental)
 
 `thread/memory/read` takes `{threadId}` for a loaded thread and returns
@@ -84,6 +94,11 @@ requires its original items.
 Each entry contains `turnId`, a nullable `sourceItemId`, `firstSeenOrdinal`
 and a typed `record`. One item can produce several entries across pages.
 Use `thread/items/read` with the source item ID for details.
+
+A `fileEdits` record carries one patch's ordered paths and preceding command
+working directory. Only a file's last occurrence carries its net added and
+removed lines. Both counts are null for a full revert. Missing or ambiguous
+counts and records larger than their source require the original turn items.
 
 ## Listing records and continuing a summary
 
@@ -210,6 +225,40 @@ ignore irrelevant thread IDs or suppress the method with `optOutNotificationMeth
 Revisions are equality tokens, not clocks: never compare or merge them across
 threads or hosts. When concurrent responses disagree, refresh with `thread/read`.
 Refresh the list after reconnecting to recover changes missed while disconnected.
+
+# Deferred images (experimental)
+
+Clients with `experimentalApi` can set `deferImages: true` on `thread/items/list`,
+`thread/items/read`, or paginated `thread/turns/list` summaries. An `imageRef`
+can replace an inline `url` or `result`. Images stay inline on NFS.
+Omitting the flag or sending `false` keeps the usual inline response.
+File IDs, remote URLs and local paths stay unchanged.
+
+For example, a user image at content index 1 can appear as
+
+```json
+{
+  "type": "image",
+  "imageRef": {
+    "turnId": "T1",
+    "itemId": "I1",
+    "index": 1,
+    "width": 384,
+    "height": 256,
+    "sourceKey": "M1:0"
+  }
+}
+```
+
+Use `width` and `height`, when present, to reserve space for the image.
+The read `index` counts all content entries. For uploads, `sourceKey` combines
+`clientUserMessageId` and the zero-based image position, including file IDs,
+remote URLs and local images. Here `M1:0` identifies the first image in message
+`M1`. Generated images and messages without a client ID have a null key.
+
+On a cache miss, call `thread/images/read` with the thread ID, `turnId`, `itemId`,
+`index` and, when present, `sourceKey`. It returns the original `url` for an
+upload or `result` for a generated image (index 0).
 
 # Guardian circuit-breaker errors
 
@@ -767,6 +816,9 @@ server's startup attempt, even when notifications arrive together. It is null
 when there is no new measurement, including for reused connections, `starting`
 and `cancelled`. Older servers omit the field.
 
+Remote control skips these notifications for the ChatGPT iOS and Android
+clients. They can still request `mcpServerStatus/list`.
+
 # MCP server status
 
 For HTTP servers, `mcpServerStatus/list` returns the full configured endpoint in
@@ -1039,15 +1091,23 @@ current non-project configuration. Pass `threadId` to select a loaded thread's
 provider, including any thread-specific provider definition. The returned
 limits are shared by the provider account across threads.
 
-A provider with `usage_url` uses its own credentials and skips ChatGPT usage
-and reset credits. Provider errors never fall back to a different account.
-A first-party thread reads ChatGPT account limits.
+For managed `[gateway]` configurations, Codex derives `<base_url>/v1/usage/me`.
+Custom providers with `requires_openai_auth = true` use the OpenAI API key
+or ChatGPT login for usage, alongside any configured gateway OAuth credentials.
+Only configure a trusted `usage_url` because it receives those credentials.
+Built-in OpenAI, GCP, and Bedrock providers do not support `usage_url`.
 
-If the thread's provider has neither `usage_url` nor first-party authentication, the
-request fails with code `-32600` and `error.data.reason` set to
-`"usageUnavailable"`. Clients can hide usage for that thread and should not
-retry without `threadId`, which could return a different account's limits.
-Unknown threads and gateway request failures do not carry this reason. Omitting
+A provider with `usage_url` skips ChatGPT usage and reset credits. Provider
+errors never fall back to a different account. A first-party thread reads
+ChatGPT account limits.
+
+The request fails with code `-32600` and `error.data.reason` set to
+`"usageUnavailable"` if the managed gateway's derived usage endpoint returns
+HTTP 404 or if the thread's provider has neither `usage_url` nor first-party
+authentication. Clients can hide usage and should not retry a thread request
+without `threadId`, which could return a different account's limits.
+Unknown threads, explicitly configured usage URLs returning HTTP 404, and
+other gateway failures do not carry this reason. Omitting
 `threadId` or passing `null` preserves the existing account backend behavior
 when the default provider has no `usage_url`.
 
@@ -1063,6 +1123,15 @@ whether the cap has been reached. Both rolling windows stay null.
 
 ChatGPT spend controls also carry `unit` (`"credit"` or `"usd"`). When an
 older server omits it, clients should assume `"credit"`.
+
+# Gateway spend-limit errors
+
+When a gateway rejects inference with HTTP 429, `error.type: "usage_limit_reached"`
+and `error.code: "spend_limit_reached"`, the turn fails without retrying.
+The `error` notification and the failed turn both carry
+`codexErrorInfo: "gatewaySpendLimitExceeded"`. Display the supplied `TurnError.message`
+as plain text so users see the gateway's instructions. Codex supplies a default
+message when the gateway omits its message or sends only whitespace.
 
 # Item history anchors
 
@@ -1086,7 +1155,8 @@ pages with the returned opaque string `nextCursor`; response fields and
 `backwardsCursor` semantics are unchanged.
 
 Experimental clients can request `"deferOutput": {"commandExecution": true, "mcpToolCall": true}`
-with a `turnId`. Each option applies independently to items with a recorded
+on `thread/items/list` with a `turnId` or on `thread/items/read`. These options
+can be combined with `deferImages`. Each applies independently to items with a recorded
 completion time and defaults to false. The server ignores unknown options.
 
 - `commandExecution` returns `item.aggregatedOutput: null` for a successful command with
@@ -1099,17 +1169,33 @@ completion time and defaults to false. The server ignores unknown options.
   The built-in `codex_app` server also keeps its results inline because Desktop
   renders those calls as native tools, including terminal reads.
 
-Both forms set `outputDeferred: true`. Use `thread/items/read` with the turn
-and item ID to retrieve the saved output. For MCP results over the 64 KiB
-history limit, this returns the bounded preview saved at completion.
+Both forms set `outputDeferred: true`. To retrieve the saved output, call
+`thread/items/read` with the turn and item IDs and omit `deferOutput`.
+For MCP results over the 64 KiB history limit, this returns the bounded
+preview saved at completion.
 
-## Workspace switching (experimental)
+## Saved accounts and workspace switching (experimental)
 
-For a managed ChatGPT login, `accountSession/list` returns an opaque
-`sessionId` for that login and its selected workspace. Set
-`refreshWorkspaceMetadata` to fetch the user's memberships.
+The `accountSession/list`, `accountSession/add`, and `accountSession/switch` methods require the connection's `experimentalApi`
+capability. This capability is independent of a client's feature rollout policy.
+Clients must enforce that policy at their request dispatch boundary as well as in
+their UI; the app-server does not evaluate a desktop rollout gate. Other clients
+that explicitly enable experimental APIs can call these methods subject to the
+same authentication, membership, and account-policy checks.
 
-Call `accountSession/switch` with that `sessionId` and the target workspace's
+For managed ChatGPT logins, `accountSession/list` returns opaque `sessionId`
+values, display metadata, the selected workspace for each saved user, and
+`activeSessionId`. Set `refreshWorkspaceMetadata` to fetch the active user's memberships.
+The server does not yet advertise the complete saved-account management contract.
+API-key auth, external auth and signed-out sessions cannot add a login.
+
+Call `accountSession/add` with `{}` to authorize a
+second user in the browser while keeping the current user active. The response
+contains `loginId` and `authUrl`; correlate `account/login/completed` with that
+login ID and check `success` before refreshing the list. Add never switches users; `switchToAddedAccount: true` is rejected. Duplicate and third users
+are rejected; delayed callbacks cannot replace a fresh sign-in of their initiator.
+
+Switching is still limited to the active login. Call `accountSession/switch` with its `sessionId` and the target workspace's
 `accountId`. Core checks the membership, stops loaded threads, exchanges the
 session token and validates the new workspace's routing. Clients receive
 `thread/closed` for unloaded threads and `account/updated` after a successful
@@ -1125,6 +1211,20 @@ that URL and wait for `account/login/completed`. The browser can reuse an
 existing SSO session. Core accepts the callback only for the requesting login
 and target workspace. Cancel through `account/login/cancel` to keep the current
 workspace. Government workspaces require a separate sign-in.
+
+Ordinary `account/logout` signs out all logins.
+
+Desktop publishes `chatgpt_account_switching` for the active user through
+`experimentalFeature/enablement/set`. Core writes the original credential
+format until a second managed ChatGPT login is added. The active credential
+stays at the root and the other login goes in `other_sessions`.
+
+An explicit false hides the second login. The next desktop sign-in or refresh
+writes only the active credential. A standalone CLI refresh preserves both.
+Older clients can read the active credential and may discard the second login
+on refresh. API key sign-in replaces the record. Full logout removes both
+logins even with switching disabled. Export only the active credential to
+another host.
 
 # Model provider configuration
 

@@ -9,6 +9,7 @@ members = [
     "agent-roles",
     "backend-client",
     "cloud-client",
+    "brand",
     "chat-wire-compat",
     "bwrap",
     "build-info",
@@ -177,12 +178,13 @@ members = [
     "codex-experimental-api-macros",
     "plugin",
     "plugin-archive-verification",
+    "plugin-materialization",
     "model-provider",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.0"
+version = "0.0.72"
 # Track the edition for all workspace crates in one place. Individual
 # crates can still override this value, but keeping it here means new
 # crates created with `cargo new -w ...` automatically inherit the 2024
@@ -286,6 +288,7 @@ codex-memories-write = { path = "memories/write" }
 codex-mcp = { path = "codex-mcp" }
 codex-mcp-extension = { path = "ext/mcp" }
 codex-model-provider-info = { path = "model-provider-info" }
+codex-brand = { path = "brand" }
 codex-chat-wire-compat = { path = "chat-wire-compat" }
 codex-provider-catalog = { path = "provider-catalog" }
 codex-product-info = { path = "product-info" }
@@ -298,6 +301,7 @@ codex-otel = { path = "otel" }
 codex-otel-trace-websocket = { path = "otel-trace-websocket" }
 codex-plugin = { path = "plugin" }
 codex-plugin-archive-verification = { path = "plugin-archive-verification" }
+codex-plugin-materialization = { path = "plugin-materialization" }
 codex-model-provider = { path = "model-provider" }
 codex-process-hardening = { path = "process-hardening" }
 codex-protocol = { path = "protocol" }
@@ -424,7 +428,7 @@ file-id = "0.2.3"
 flate2 = "1.1.8"
 futures = { version = "0.3", default-features = false }
 gethostname = "1.1.0"
-gix = { version = "0.89.0", default-features = false, features = ["sha1"] }
+gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
 gix-url = "0.40.0"
 glob = "0.3"
 globset = "0.4"
@@ -499,7 +503,7 @@ regex-automata = { version = "0.4.13", default-features = false, features = ["st
 regex-lite = "0.1.8"
 regex-syntax = "0.8.8"
 reqwest = { version = "0.12", features = ["cookies"] }
-rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "b11a40d889e022087d7f2b8cd23aa28e19ceaf5b", version = "=3.6.0", default-features = false }
+rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "f68d901718a0df0d05ac8d205bc883d93f09aa3e", version = "=3.12.1", default-features = false }
 runfiles = { git = "https://github.com/dzbarsky/rules_rust", rev = "b56cbaa8465e74127f1ea216f813cd377295ad81" }
 rustix = { version = "1.1.4", features = ["net"] }
 rustls = { version = "0.23.46", default-features = false, features = [

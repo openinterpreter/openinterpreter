@@ -436,7 +436,8 @@ impl ChatWidget {
             }
             // Defer terminal transcript rows until their page loads. Active
             // turns must restore their lifecycle even before any items are available.
-            if matches!(turn.status, TurnStatus::Completed | TurnStatus::Interrupted)
+            if (matches!(turn.status, TurnStatus::Completed | TurnStatus::Interrupted)
+                || (turn.status == TurnStatus::Failed && self.cloud_connection_pending()))
                 && turn.items_view == codex_app_server_protocol::TurnItemsView::NotLoaded
                 && turn.items.is_empty()
                 && !was_active
@@ -502,6 +503,13 @@ impl ChatWidget {
                         && !recovery
                             .as_ref()
                             .is_some_and(|r| r.corrected.local_fragments.contains_key(item.id())));
+                if restore_running && let ThreadItemPayload::Sleep(sleep) = &item {
+                    if entry.started_at_ms.is_some() && !finished {
+                        self.turn_lifecycle.sleep_item_id = Some(sleep.id.clone());
+                    } else if self.turn_lifecycle.sleep_item_id.as_ref() == Some(&sleep.id) {
+                        self.turn_lifecycle.sleep_item_id = None;
+                    }
+                }
                 let reply = matches!(&item, ThreadItemPayload::AgentMessage { .. });
                 let rendered = recovery.is_some()
                     && self.transcript.has_replayed_cloud_text(&turn_id, item.id());
@@ -510,7 +518,7 @@ impl ChatWidget {
                         .recovered_cloud_partials
                         .insert((turn_id.clone(), item.id().to_owned()));
                 }
-                if self.thread_stream_disconnected
+                if (self.thread_stream_disconnected || self.cloud_connection_pending())
                     && (entry.completed_at_ms.is_some() || entry.started_at_ms.is_none())
                     && status == TurnStatus::InProgress
                     && let ThreadItemPayload::AgentMessage {

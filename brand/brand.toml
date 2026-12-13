@@ -1,0 +1,55 @@
+# Product identity, fixed at build time.
+#
+# This file is the one place a fork changes to ship under its own name. It is
+# not a user setting: the `codex-brand` crate compiles these values into the
+# binary. To build another brand, edit this file or point the BRAND_FILE
+# environment variable at another file with the same keys when building
+# (see examples/example-fork.toml).
+#
+# Internal identifiers keep their upstream names and are NOT set here: crate
+# and module names, environment variables, protocol names, configuration keys
+# and on-disk file names.
+
+[product]
+# Full product name, used in headings, prose and --help.
+name = "Interpreter Code"
+# Conversational name ("<short_name> wants to run a command").
+short_name = "Interpreter Code"
+# Organisation shown as the author and publisher.
+vendor = "Open Interpreter"
+# Command users type. Shown in usage lines and in suggested commands.
+command = "interpreter"
+# Additional command names installed beside `command`.
+command_aliases = ["i"]
+# First word of `--version` output ("<version_name> 0.0.N"). Clients detect
+# the runtime by this text; change it only together with those clients.
+version_name = "interpreter"
+# Directory name of the runtime home under the user's home directory, as shown
+# to users. The runtime home resolution itself does not read this value.
+home_dir_name = ".openinterpreter"
+
+[package]
+# Release archive name stem: "<asset_stem>-<target>.tar.gz". Clients download
+# by this name; change it only together with them.
+asset_stem = "open-interpreter-package"
+# GitHub repository releases are published to.
+release_repository = "openinterpreter/openinterpreter"
+# Git tag prefix of releases.
+release_tag_prefix = "rust-v"
+
+[urls]
+homepage = "https://www.openinterpreter.com"
+docs = "https://www.openinterpreter.com/docs/terminal"
+issues = "https://github.com/openinterpreter/openinterpreter/issues"
+releases = "https://github.com/openinterpreter/openinterpreter/releases/latest"
+latest_release_api = "https://api.github.com/repos/openinterpreter/openinterpreter/releases/latest"
+install_sh = "https://www.openinterpreter.com/install"
+install_ps1 = "https://www.openinterpreter.com/install.ps1"
+
+[upstream]
+# The project this product is built on. Used for credit text and by the
+# "no user-visible upstream name" check; not shown as the product name.
+name = "OpenAI Codex"
+short_name = "Codex"
+command = "codex"
+url = "https://github.com/openai/codex"
