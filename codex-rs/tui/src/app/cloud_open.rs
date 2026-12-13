@@ -55,7 +55,7 @@ pub(super) fn preview_reader<'a>(
     }
     let opening = rows.preview(views.current_key()?)?;
     opening.update_history(opening.preview.as_ref()?.snapshot(), config, pager);
-    opening.items.is_some().then_some(&mut opening.reader)
+    (!opening.reader.dot_cells().is_empty()).then_some(&mut opening.reader)
 }
 
 impl CloudOpen {
@@ -166,6 +166,12 @@ impl App {
     }
 
     fn handle_cloud_open_event(&mut self, tui: &mut Tui, mut event: TuiEvent) -> Result<()> {
+        if let TuiEvent::Key(key) = &event
+            && key.kind == KeyEventKind::Release
+            && self.chat_widget.consume_view_transition_key_event(*key)
+        {
+            return Ok(());
+        }
         let Some(opening) = self.agents_overview.cloud_open.as_mut() else {
             return Ok(());
         };

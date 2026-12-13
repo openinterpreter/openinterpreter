@@ -777,7 +777,7 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
         }
         let refreshed_catalog = (!switch_backend).then(|| {
             let mut catalog = (*app.chat_widget.model_catalog()).clone();
-            catalog.clear_models();
+            catalog.clear_models(/*except_provider*/ None);
             let catalog = Arc::new(catalog);
             app.model_catalog = Arc::clone(&catalog);
             catalog
@@ -861,7 +861,7 @@ async fn returning_to_a_running_task_restores_its_partial_reply() -> Result<()> 
         drain_active_thread_events(&mut app);
         assert_eq!(app.chat_widget.thread_id(), Some(thread_id));
         if switch_backend && matches!(timing, Timing::DuringTurn) {
-            assert_eq!(app.runtime_approval_policy_override, explicit_policy);
+            assert_eq!(app.runtime_approval_policy_override, None);
             assert!(app.agents_overview.workspace.is_open());
             assert!(!app.workspace_center_owns_input());
         }
