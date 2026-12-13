@@ -5899,6 +5899,24 @@ class ThreadGoalClearedNotification(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
+class ThreadGoalDocument(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    byte_length: Annotated[int, Field(alias="byteLength")]
+    mission_revision: Annotated[int, Field(alias="missionRevision")]
+    path: str
+    sha256: str
+
+
+class ThreadGoalDocumentCreatePrecondition1(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    admission_state: Annotated[str, Field(alias="admissionState")]
+    kind: Literal["absent"]
+
+
 class ThreadGoalGetParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11474,11 +11492,31 @@ class ThreadGoalClearParams(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
-class ThreadGoalGetResponse(BaseModel):
+class ThreadGoalDocumentCreatePrecondition2(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    goal: ThreadGoal | None = None
+    expected_goal_id: Annotated[str, Field(alias="expectedGoalId")]
+    expected_lifecycle_revision: Annotated[int, Field(alias="expectedLifecycleRevision")]
+    expected_mission_revision: Annotated[int, Field(alias="expectedMissionRevision")]
+    expected_status: Annotated[ThreadGoalStatus, Field(alias="expectedStatus")]
+    kind: Literal["completed"]
+
+
+class ThreadGoalDocumentCreatePrecondition(
+    RootModel[ThreadGoalDocumentCreatePrecondition1 | ThreadGoalDocumentCreatePrecondition2]
+):
+    root: ThreadGoalDocumentCreatePrecondition1 | ThreadGoalDocumentCreatePrecondition2
+
+
+class ThreadGoalRevision(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    goal_id: Annotated[str, Field(alias="goalId")]
+    lifecycle_revision: Annotated[int, Field(alias="lifecycleRevision")]
+    mission_revision: Annotated[int, Field(alias="missionRevision")]
+    status: ThreadGoalStatus
 
 
 class ThreadGoalSetParams(BaseModel):
@@ -13481,6 +13519,14 @@ class SubAgentSessionSource(BaseModel):
 
 class SessionSource(RootModel[SessionSourceValue | CustomSessionSource | SubAgentSessionSource]):
     root: SessionSourceValue | CustomSessionSource | SubAgentSessionSource
+
+
+class ThreadGoalGetResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    goal: ThreadGoal | None = None
+    revision: ThreadGoalRevision | None
 
 
 class AgentMessageThreadItem(BaseModel):

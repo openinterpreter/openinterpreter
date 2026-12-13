@@ -2685,11 +2685,10 @@ async fn unloaded_thread_goal_mutations_respect_parent_ownership() -> Result<()>
                         },
                     })
                     .await?;
+                assert_eq!(retained.goal, Some(original.goal.clone()));
                 assert_eq!(
-                    retained,
-                    ThreadGoalGetResponse {
-                        goal: Some(original.goal.clone()),
-                    },
+                    retained.revision.expect("persisted revision").status,
+                    original.goal.status,
                 );
             } else if method == "thread/goal/set" {
                 let _: ThreadGoalSetResponse =

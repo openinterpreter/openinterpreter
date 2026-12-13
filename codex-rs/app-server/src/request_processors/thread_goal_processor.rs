@@ -2,17 +2,31 @@ use super::thread_input::DIRECT_INPUT_TO_MULTI_AGENT_V2_SUBAGENT_ERROR;
 use super::thread_input::can_accept_direct_input;
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
+use codex_app_server_protocol::ThreadGoalDocument;
+use codex_app_server_protocol::ThreadGoalDocumentCreateParams;
+use codex_app_server_protocol::ThreadGoalDocumentCreatePrecondition;
+use codex_app_server_protocol::ThreadGoalDocumentCreateResponse;
+use codex_app_server_protocol::ThreadGoalDocumentGetParams;
+use codex_app_server_protocol::ThreadGoalDocumentGetResponse;
+use codex_app_server_protocol::ThreadGoalDocumentSetParams;
+use codex_app_server_protocol::ThreadGoalDocumentSetResponse;
 use codex_app_server_protocol::ThreadGoalMutationOrigin;
+use codex_app_server_protocol::ThreadGoalRevision;
 use codex_core::context::UserGoalUpdate;
+use codex_goal_extension::GoalDocumentCreateRequest;
 use codex_goal_extension::GoalObjectiveUpdate;
 use codex_goal_extension::GoalService;
 use codex_goal_extension::GoalServiceError;
 use codex_goal_extension::GoalSetRequest;
 use codex_goal_extension::GoalTokenBudgetUpdate;
+use codex_goal_extension::MAX_GOAL_DOCUMENT_BYTES;
+use codex_goal_extension::read_managed_goal_document;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::WriterLockCoordinator;
+use sha2::Digest;
+use sha2::Sha256;
 
 #[path = "thread_goal_user_context.rs"]
 mod user_context;
@@ -74,6 +88,313 @@ impl ThreadGoalRequestProcessor {
         self.thread_goal_get_inner(params)
             .await
             .map(|response| Some(response.into()))
+    }
+
+    pub(crate) async fn thread_goal_document_get(
+        &self,
+        params: ThreadGoalDocumentGetParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        if !self.config.features.enabled(Feature::Goals) {
+            return Err(invalid_request("goals feature is disabled"));
+        }
+        let thread_id = parse_thread_id_for_request(&params.thread_id)?;
+        let state_db = self
+            .state_db_for_materialized_thread(thread_id, GoalAccess::Read)
+            .await?;
+        let store = state_db.thread_goals();
+        let goal = store
+            .get_thread_goal(thread_id)
+            .await
+            .map_err(|err| internal_error(format!("failed to read thread goal: {err}")))?;
+        let metadata = store
+            .get_thread_goal_document(thread_id)
+            .await
+            .map_err(|err| {
+                internal_error(format!("failed to read Goal document metadata: {err}"))
+            })?;
+        let mut response = ThreadGoalDocumentGetResponse {
+            goal: goal.clone().map(api_thread_goal_from_state),
+            document: None,
+            content: None,
+        };
+        if let Some(metadata) = metadata {
+            if !goal
+                .as_ref()
+                .is_some_and(|goal| metadata.mission_revision <= goal.mission_revision)
+            {
+                return Err(internal_error(
+                    "Goal document revision is not bound to the Goal",
+                ));
+            }
+            let content = read_managed_goal_document(state_db.sqlite().home(), &metadata)
+                .await
+                .map_err(internal_error)?;
+            response.document = Some(ThreadGoalDocument {
+                path: metadata.path,
+                sha256: metadata.sha256,
+                byte_length: metadata.byte_length,
+                mission_revision: metadata.mission_revision,
+            });
+            response.content = Some(content);
+        }
+        let reread = store
+            .get_thread_goal(thread_id)
+            .await
+            .map_err(|err| internal_error(format!("failed to reread thread goal: {err}")))?;
+        if goal.as_ref().map(api_thread_goal_revision_from_state)
+            != reread.as_ref().map(api_thread_goal_revision_from_state)
+        {
+            return Err(internal_error("Goal changed during document read"));
+        }
+        Ok(Some(response.into()))
+    }
+
+    pub(crate) async fn thread_goal_document_set(
+        &self,
+        request_id: ConnectionRequestId,
+        params: ThreadGoalDocumentSetParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        if !self.config.features.enabled(Feature::Goals) {
+            return Err(invalid_request("goals feature is disabled"));
+        }
+        let thread_id = parse_thread_id_for_request(&params.thread_id)?;
+        let expected = ThreadGoalRevision {
+            goal_id: params.expected_goal_id,
+            status: params.expected_status,
+            mission_revision: params.expected_mission_revision,
+            lifecycle_revision: params.expected_lifecycle_revision,
+        };
+        validate_goal_predecessor(&expected)?;
+        let objective = params.objective.trim();
+        codex_protocol::protocol::validate_thread_goal_objective(objective)
+            .map_err(invalid_params)?;
+        validate_goal_document_content(&params.document)?;
+
+        let _goal_resume_guard = self.thread_state_manager.lock_goal_resume(thread_id).await;
+        let state_db = self
+            .state_db_for_materialized_thread(thread_id, GoalAccess::Mutate)
+            .await?;
+        self.reconcile_thread_goal_rollout(thread_id, &state_db)
+            .await?;
+        let previous = state_db
+            .thread_goals()
+            .get_thread_goal(thread_id)
+            .await
+            .map_err(|err| internal_error(format!("failed to read thread goal: {err}")))?
+            .filter(|goal| api_thread_goal_revision_from_state(goal) == expected)
+            .ok_or_else(stale_goal_revision)?;
+        let live_thread = self.thread_manager.get_thread(thread_id).await.ok();
+        let status = params.status.map(ThreadGoalStatus::to_core);
+        if status.unwrap_or_else(|| expected.status.to_core())
+            == codex_protocol::protocol::ThreadGoalStatus::Active
+            && let Some(thread) = live_thread.as_ref()
+        {
+            self.config_manager
+                .check_thread_model_provider(thread.config().await.as_ref())
+                .await
+                .map_err(|error| config_load_error(&error))?;
+        }
+        let metadata = stage_managed_goal_document(
+            state_db.sqlite().home(),
+            thread_id,
+            expected.mission_revision + 1,
+            params.document,
+        )
+        .await?;
+        let outcome = self
+            .goal_service
+            .set_thread_goal_document(&state_db, &previous, objective, status, &metadata)
+            .await
+            .map_err(goal_service_error)?
+            .ok_or_else(stale_goal_revision)?;
+        let revision = api_thread_goal_revision_from_state(outcome.persisted_goal());
+        let goal = ThreadGoal::from(outcome.goal.clone());
+        if let Some(thread) = live_thread
+            && let Err(err) = thread
+                .append_rollout_items(&[outcome.thread_goal_updated_item()])
+                .await
+        {
+            warn!("failed to persist managed Goal update for live thread {thread_id}: {err}");
+        }
+        let listener_command_tx = {
+            let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+            thread_state.lock().await.listener_command_tx()
+        };
+        self.outgoing
+            .send_response(
+                request_id,
+                ThreadGoalDocumentSetResponse {
+                    goal: goal.clone(),
+                    document: ThreadGoalDocument {
+                        path: metadata.path,
+                        sha256: metadata.sha256,
+                        byte_length: metadata.byte_length,
+                        mission_revision: metadata.mission_revision,
+                    },
+                    revision,
+                },
+            )
+            .await;
+        self.emit_thread_goal_updated_ordered(thread_id, goal, listener_command_tx)
+            .await;
+        outcome.apply_runtime_effects(&self.goal_service).await;
+        Ok(None)
+    }
+
+    pub(crate) async fn thread_goal_document_create(
+        &self,
+        request_id: ConnectionRequestId,
+        params: ThreadGoalDocumentCreateParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        use codex_state::ThreadGoalDocumentCreateOutcome;
+        if !self.config.features.enabled(Feature::Goals) {
+            return Err(invalid_request("goals feature is disabled"));
+        }
+        let thread_id = parse_thread_id_for_request(&params.thread_id)?;
+        if params.creation_id.trim().is_empty() || params.creation_id.len() > 256 {
+            return Err(invalid_params("invalid managed Goal creationId"));
+        }
+        if params.status != ThreadGoalStatus::Active {
+            return Err(invalid_params(
+                "managed Goal creation requires active status",
+            ));
+        }
+        let previous = match params.precondition {
+            ThreadGoalDocumentCreatePrecondition::Absent { admission_state }
+                if admission_state == "noGoal" =>
+            {
+                None
+            }
+            ThreadGoalDocumentCreatePrecondition::Completed {
+                expected_goal_id,
+                expected_status: ThreadGoalStatus::Complete,
+                expected_mission_revision,
+                expected_lifecycle_revision,
+            } => {
+                let revision = ThreadGoalRevision {
+                    goal_id: expected_goal_id,
+                    status: ThreadGoalStatus::Complete,
+                    mission_revision: expected_mission_revision,
+                    lifecycle_revision: expected_lifecycle_revision,
+                };
+                validate_goal_predecessor(&revision)?;
+                Some(revision)
+            }
+            _ => return Err(invalid_params("invalid managed Goal creation precondition")),
+        };
+        let objective = params.objective.trim();
+        codex_protocol::protocol::validate_thread_goal_objective(objective)
+            .map_err(invalid_params)?;
+        validate_goal_document_content(&params.document)?;
+
+        // Use the retained receipt hash representation so lock-bound retries
+        // cannot turn into a second identity transition across an upgrade.
+        let precondition = match previous.as_ref() {
+            None => serde_json::json!({"kind": "absent", "admission_state": "no_goal"}),
+            Some(revision) => serde_json::json!({
+                "kind": "completed",
+                "expected_goal_id": revision.goal_id,
+                "expected_status": "complete",
+                "expected_mission_revision": revision.mission_revision,
+                "expected_lifecycle_revision": revision.lifecycle_revision,
+            }),
+        };
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "document": params.document,
+            "objective": objective,
+            "status": "active",
+            "token_budget": null,
+            "precondition": precondition,
+        }))
+        .map_err(|err| internal_error(format!("failed to hash Goal creation request: {err}")))?;
+        let request_digest = format!("{:x}", Sha256::digest(payload));
+        let _goal_resume_guard = self.thread_state_manager.lock_goal_resume(thread_id).await;
+        let state_db = self
+            .state_db_for_materialized_thread(thread_id, GoalAccess::Mutate)
+            .await?;
+        self.reconcile_thread_goal_rollout(thread_id, &state_db)
+            .await?;
+        let live_thread = self.thread_manager.get_thread(thread_id).await.ok();
+        let max_goal_token_budget = if let Some(thread) = live_thread.as_ref() {
+            let config = thread.config().await;
+            self.config_manager
+                .check_thread_model_provider(config.as_ref())
+                .await
+                .map_err(|error| config_load_error(&error))?;
+            config.max_goal_token_budget
+        } else {
+            self.config.max_goal_token_budget
+        };
+        let document =
+            stage_managed_goal_document(state_db.sqlite().home(), thread_id, 1, params.document)
+                .await?;
+        let (result, outcome) = self
+            .goal_service
+            .create_thread_goal_document(
+                &state_db,
+                GoalDocumentCreateRequest {
+                    thread_id,
+                    creation_id: &params.creation_id,
+                    request_digest: &request_digest,
+                    objective,
+                    completed_predecessor: previous.as_ref().map(|revision| {
+                        (
+                            revision.goal_id.as_str(),
+                            revision.mission_revision,
+                            revision.lifecycle_revision,
+                        )
+                    }),
+                    max_goal_token_budget,
+                    document: &document,
+                },
+            )
+            .await
+            .map_err(goal_service_error)?;
+        let (receipt, replayed) = match result {
+            ThreadGoalDocumentCreateOutcome::Created(receipt) => (receipt, false),
+            ThreadGoalDocumentCreateOutcome::Replayed(receipt) => (receipt, true),
+            ThreadGoalDocumentCreateOutcome::Conflict(_) => return Err(stale_goal_revision()),
+        };
+        let revision = api_thread_goal_revision_from_state(&receipt.goal);
+        let goal = api_thread_goal_from_state(receipt.goal);
+        if let (Some(thread), Some(outcome)) = (live_thread, outcome.as_ref())
+            && let Err(err) = thread
+                .append_rollout_items(&[outcome.thread_goal_updated_item()])
+                .await
+        {
+            warn!("failed to persist managed Goal creation for live thread {thread_id}: {err}");
+        }
+        let listener_command_tx = {
+            let thread_state = self.thread_state_manager.thread_state(thread_id).await;
+            thread_state.lock().await.listener_command_tx()
+        };
+        self.outgoing
+            .send_response(
+                request_id,
+                ThreadGoalDocumentCreateResponse {
+                    creation_id: receipt.creation_id,
+                    previous_revision: receipt
+                        .previous_goal
+                        .as_ref()
+                        .map(api_thread_goal_revision_from_state),
+                    goal: goal.clone(),
+                    document: ThreadGoalDocument {
+                        path: receipt.document.path,
+                        sha256: receipt.document.sha256,
+                        byte_length: receipt.document.byte_length,
+                        mission_revision: receipt.document.mission_revision,
+                    },
+                    revision,
+                    replayed,
+                },
+            )
+            .await;
+        if let Some(outcome) = outcome {
+            self.emit_thread_goal_updated_ordered(thread_id, goal, listener_command_tx)
+                .await;
+            outcome.apply_runtime_effects(&self.goal_service).await;
+        }
+        Ok(None)
     }
 
     pub(crate) async fn thread_goal_clear(
@@ -263,13 +584,16 @@ impl ThreadGoalRequestProcessor {
         let state_db = self
             .state_db_for_materialized_thread(thread_id, GoalAccess::Read)
             .await?;
-        let goal = self
-            .goal_service
-            .get_thread_goal(&state_db, thread_id)
+        let goal = state_db
+            .thread_goals()
+            .get_thread_goal(thread_id)
             .await
-            .map_err(goal_service_error)?
-            .map(ThreadGoal::from);
-        Ok(ThreadGoalGetResponse { goal })
+            .map_err(|err| internal_error(format!("failed to read thread goal: {err}")))?;
+        let revision = goal.as_ref().map(api_thread_goal_revision_from_state);
+        Ok(ThreadGoalGetResponse {
+            goal: goal.map(api_thread_goal_from_state),
+            revision,
+        })
     }
 
     async fn thread_goal_clear_inner(
@@ -519,6 +843,108 @@ impl ThreadGoalRequestProcessor {
                 },
             ))
             .await;
+    }
+}
+
+const MAX_SAFE_GOAL_REVISION: i64 = 9_007_199_254_740_991;
+
+fn stale_goal_revision() -> JSONRPCErrorError {
+    JSONRPCErrorError {
+        code: -32009,
+        message: "stale Goal revision".to_string(),
+        data: None,
+    }
+}
+
+fn validate_goal_predecessor(revision: &ThreadGoalRevision) -> Result<(), JSONRPCErrorError> {
+    if !uuid::Uuid::parse_str(&revision.goal_id).is_ok_and(|id| id.to_string() == revision.goal_id)
+        || !(0..MAX_SAFE_GOAL_REVISION).contains(&revision.mission_revision)
+        || !(0..MAX_SAFE_GOAL_REVISION).contains(&revision.lifecycle_revision)
+    {
+        return Err(invalid_params("invalid Goal revision precondition"));
+    }
+    Ok(())
+}
+
+fn validate_goal_document_content(content: &str) -> Result<(), JSONRPCErrorError> {
+    if content.trim().is_empty() || content.len() as u64 > MAX_GOAL_DOCUMENT_BYTES {
+        return Err(invalid_params(
+            "Goal document must be nonblank and at most 1 MiB",
+        ));
+    }
+    Ok(())
+}
+
+async fn stage_managed_goal_document(
+    home: &std::path::Path,
+    thread_id: ThreadId,
+    mission_revision: i64,
+    content: String,
+) -> Result<codex_state::ThreadGoalDocument, JSONRPCErrorError> {
+    use std::io::Write;
+
+    let owned_home = home.to_path_buf();
+    let metadata = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+        let home = owned_home.canonicalize()?;
+        let mut directory = home.clone();
+        for component in ["managed-goals".to_string(), thread_id.to_string()] {
+            directory.push(component);
+            match std::fs::create_dir(&directory) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            if !std::fs::symlink_metadata(&directory)?.is_dir()
+                || directory.canonicalize()? != directory
+            {
+                return Err(std::io::Error::other(
+                    "managed Goal directory is redirected",
+                ));
+            }
+        }
+        let filename = format!("mission-{mission_revision}-{sha256}.md");
+        let path = directory.join(&filename);
+        let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
+        temporary.write_all(content.as_bytes())?;
+        temporary.as_file().sync_all()?;
+        // Another request may have staged these exact bytes. Never overwrite
+        // or delete that shared immutable path, including on stale CAS.
+        match temporary.persist_noclobber(path) {
+            Ok(_) => {}
+            Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.error),
+        }
+        #[cfg(unix)]
+        std::fs::File::open(&directory)?.sync_all()?;
+        Ok(codex_state::ThreadGoalDocument {
+            thread_id,
+            mission_revision,
+            path: std::path::PathBuf::from("managed-goals")
+                .join(thread_id.to_string())
+                .join(filename)
+                .to_string_lossy()
+                .into_owned(),
+            sha256,
+            byte_length: content.len() as i64,
+            updated_at: chrono::Utc::now(),
+        })
+    })
+    .await
+    .map_err(|err| internal_error(format!("failed to stage Goal document: {err}")))?
+    .map_err(|err| internal_error(format!("failed to stage Goal document: {err}")))?;
+    read_managed_goal_document(home, &metadata)
+        .await
+        .map_err(internal_error)?;
+    Ok(metadata)
+}
+
+fn api_thread_goal_revision_from_state(goal: &codex_state::ThreadGoal) -> ThreadGoalRevision {
+    ThreadGoalRevision {
+        goal_id: goal.goal_id.clone(),
+        status: api_thread_goal_status_from_state(goal.status),
+        mission_revision: goal.mission_revision,
+        lifecycle_revision: goal.lifecycle_revision,
     }
 }
 

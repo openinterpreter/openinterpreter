@@ -58,6 +58,16 @@ pub struct GoalSetRequest<'a> {
     pub max_goal_token_budget: Option<i64>,
 }
 
+pub struct GoalDocumentCreateRequest<'a> {
+    pub thread_id: ThreadId,
+    pub creation_id: &'a str,
+    pub request_digest: &'a str,
+    pub objective: &'a str,
+    pub completed_predecessor: Option<(&'a str, i64, i64)>,
+    pub max_goal_token_budget: Option<i64>,
+    pub document: &'a codex_state::ThreadGoalDocument,
+}
+
 #[derive(Clone, Debug)]
 pub struct GoalSetOutcome {
     pub goal: ThreadGoal,
@@ -66,6 +76,10 @@ pub struct GoalSetOutcome {
 }
 
 impl GoalSetOutcome {
+    pub fn persisted_goal(&self) -> &codex_state::ThreadGoal {
+        &self.state_goal
+    }
+
     pub fn thread_goal_updated_item(&self) -> RolloutItem {
         RolloutItem::EventMsg(EventMsg::ThreadGoalUpdated(ThreadGoalUpdatedEvent {
             thread_id: self.goal.thread_id,
@@ -322,6 +336,193 @@ impl GoalService {
             state_goal: goal,
             previous_goal,
         })
+    }
+
+    /// Commits an externally staged immutable document and its Goal revision together.
+    /// A stale predecessor does not change runtime state or produce a rollout item.
+    pub async fn set_thread_goal_document(
+        &self,
+        state_db: &codex_state::StateRuntime,
+        expected: &codex_state::ThreadGoal,
+        objective: &str,
+        status: Option<ThreadGoalStatus>,
+        document: &codex_state::ThreadGoalDocument,
+    ) -> Result<Option<GoalSetOutcome>, GoalServiceError> {
+        validate_thread_goal_objective(objective).map_err(GoalServiceError::InvalidRequest)?;
+        let thread_id = expected.thread_id;
+        let runtime = self.runtime_for_thread(thread_id);
+        let _goal_state_permit = match runtime.as_ref() {
+            Some(runtime) => Some(
+                runtime
+                    .goal_state_permit()
+                    .await
+                    .map_err(GoalServiceError::Internal)?,
+            ),
+            None => None,
+        };
+        if let Some(runtime) = runtime.as_ref() {
+            runtime
+                .prepare_external_goal_mutation()
+                .await
+                .map_err(GoalServiceError::Internal)?;
+        }
+        let first_activation = status == Some(ThreadGoalStatus::Active)
+            && runtime
+                .as_ref()
+                .is_some_and(|runtime| runtime.daybreak_awaits_activation(&expected.goal_id));
+        let daybreak = if first_activation
+            && let Some(runtime) = runtime.as_ref()
+            && let Some(thread) = runtime.live_thread().await
+        {
+            thread.capture_saved_goal_daybreak().await
+        } else {
+            None
+        };
+        let Some(goal) = state_db
+            .thread_goals()
+            .update_thread_goal_document_cas(
+                thread_id,
+                objective,
+                status.map(state_status_from_protocol),
+                &expected.goal_id,
+                expected.status,
+                expected.mission_revision,
+                expected.lifecycle_revision,
+                &document.path,
+                &document.sha256,
+                document.byte_length,
+            )
+            .await
+            .map_err(|err| {
+                GoalServiceError::Internal(format!("failed to commit Goal document: {err}"))
+            })?
+        else {
+            return Ok(None);
+        };
+        if let Some(runtime) = runtime.as_ref() {
+            if first_activation {
+                runtime.set_daybreak_snapshot(
+                    &goal.goal_id,
+                    daybreak.map(GoalDaybreakSelection::Saved),
+                );
+            }
+            runtime.clear_pending_turn_start_options().await;
+        }
+        fill_empty_thread_preview_if_possible(state_db, thread_id, &goal).await;
+        Ok(Some(GoalSetOutcome {
+            goal: protocol_goal_from_state(goal.clone()),
+            state_goal: goal,
+            previous_goal: Some(PreviousGoalSnapshot::from(expected)),
+        }))
+    }
+
+    pub async fn create_thread_goal_document(
+        &self,
+        state_db: &codex_state::StateRuntime,
+        request: GoalDocumentCreateRequest<'_>,
+    ) -> Result<
+        (
+            codex_state::ThreadGoalDocumentCreateOutcome,
+            Option<GoalSetOutcome>,
+        ),
+        GoalServiceError,
+    > {
+        use codex_state::ThreadGoalDocumentCreateOutcome;
+        let GoalDocumentCreateRequest {
+            thread_id,
+            creation_id,
+            request_digest,
+            objective,
+            completed_predecessor,
+            max_goal_token_budget,
+            document,
+        } = request;
+        validate_thread_goal_objective(objective).map_err(GoalServiceError::InvalidRequest)?;
+        validate_goal_budget(max_goal_token_budget, max_goal_token_budget)
+            .map_err(GoalServiceError::InvalidRequest)?;
+        let runtime = self.runtime_for_thread(thread_id);
+        let _goal_state_permit = match runtime.as_ref() {
+            Some(runtime) => Some(
+                runtime
+                    .goal_state_permit()
+                    .await
+                    .map_err(GoalServiceError::Internal)?,
+            ),
+            None => None,
+        };
+        if let Some(runtime) = runtime.as_ref() {
+            runtime
+                .prepare_external_goal_mutation()
+                .await
+                .map_err(GoalServiceError::Internal)?;
+        }
+        let daybreak = if let Some(runtime) = runtime.as_ref()
+            && let Some(thread) = runtime.live_thread().await
+        {
+            thread.capture_saved_goal_daybreak().await
+        } else {
+            None
+        };
+        let store = state_db.thread_goals();
+        let active = codex_state::ThreadGoalStatus::Active;
+        let result = if let Some((goal_id, mission, lifecycle)) = completed_predecessor {
+            store
+                .create_thread_goal_document(
+                    thread_id,
+                    creation_id,
+                    request_digest,
+                    goal_id,
+                    codex_state::ThreadGoalStatus::Complete,
+                    mission,
+                    lifecycle,
+                    objective,
+                    active,
+                    max_goal_token_budget,
+                    &document.path,
+                    &document.sha256,
+                    document.byte_length,
+                )
+                .await
+        } else {
+            store
+                .create_initial_thread_goal_document(
+                    thread_id,
+                    creation_id,
+                    request_digest,
+                    objective,
+                    active,
+                    max_goal_token_budget,
+                    &document.path,
+                    &document.sha256,
+                    document.byte_length,
+                )
+                .await
+        }
+        .map_err(|err| {
+            GoalServiceError::Internal(format!("failed to create managed Goal: {err}"))
+        })?;
+        let outcome = match &result {
+            ThreadGoalDocumentCreateOutcome::Created(receipt) => {
+                if let Some(runtime) = runtime.as_ref() {
+                    runtime.set_daybreak_snapshot(
+                        &receipt.goal.goal_id,
+                        daybreak.map(GoalDaybreakSelection::Saved),
+                    );
+                    runtime.clear_pending_turn_start_options().await;
+                }
+                fill_empty_thread_preview_if_possible(state_db, thread_id, &receipt.goal).await;
+                Some(GoalSetOutcome {
+                    goal: protocol_goal_from_state(receipt.goal.clone()),
+                    state_goal: receipt.goal.clone(),
+                    previous_goal: receipt
+                        .previous_goal
+                        .as_ref()
+                        .map(PreviousGoalSnapshot::from),
+                })
+            }
+            _ => None,
+        };
+        Ok((result, outcome))
     }
 
     /// Records a clear instruction even when no goal exists, then deletes goal state under the mutation permit.

@@ -998,6 +998,126 @@ pub struct ThreadGoalGetParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadGoalGetResponse {
     pub goal: Option<ThreadGoal>,
+    #[schemars(schema_with = "nullable_goal_revision_schema")]
+    pub revision: Option<ThreadGoalRevision>,
+}
+
+fn nullable_goal_revision_schema(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    generator.subschema_for::<Option<ThreadGoalRevision>>()
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalRevision {
+    pub goal_id: String,
+    pub status: ThreadGoalStatus,
+    #[ts(type = "number")]
+    pub mission_revision: i64,
+    #[ts(type = "number")]
+    pub lifecycle_revision: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocument {
+    pub path: String,
+    pub sha256: String,
+    #[ts(type = "number")]
+    pub byte_length: i64,
+    #[ts(type = "number")]
+    pub mission_revision: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocumentGetParams {
+    pub thread_id: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocumentGetResponse {
+    pub goal: Option<ThreadGoal>,
+    pub document: Option<ThreadGoalDocument>,
+    pub content: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocumentSetParams {
+    pub thread_id: String,
+    pub objective: String,
+    pub document: String,
+    #[ts(optional = nullable)]
+    pub status: Option<ThreadGoalStatus>,
+    pub expected_goal_id: String,
+    pub expected_status: ThreadGoalStatus,
+    #[ts(type = "number")]
+    pub expected_mission_revision: i64,
+    #[ts(type = "number")]
+    pub expected_lifecycle_revision: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocumentSetResponse {
+    pub goal: ThreadGoal,
+    pub document: ThreadGoalDocument,
+    pub revision: ThreadGoalRevision,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+#[ts(export_to = "v2/")]
+pub enum ThreadGoalDocumentCreatePrecondition {
+    Absent {
+        #[serde(rename = "admissionState")]
+        admission_state: String,
+    },
+    Completed {
+        #[serde(rename = "expectedGoalId")]
+        expected_goal_id: String,
+        #[serde(rename = "expectedStatus")]
+        expected_status: ThreadGoalStatus,
+        #[serde(rename = "expectedMissionRevision")]
+        #[ts(type = "number")]
+        expected_mission_revision: i64,
+        #[serde(rename = "expectedLifecycleRevision")]
+        #[ts(type = "number")]
+        expected_lifecycle_revision: i64,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocumentCreateParams {
+    pub thread_id: String,
+    pub creation_id: String,
+    pub objective: String,
+    pub document: String,
+    pub status: ThreadGoalStatus,
+    pub precondition: ThreadGoalDocumentCreatePrecondition,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadGoalDocumentCreateResponse {
+    pub creation_id: String,
+    pub goal: ThreadGoal,
+    pub document: ThreadGoalDocument,
+    pub previous_revision: Option<ThreadGoalRevision>,
+    pub revision: ThreadGoalRevision,
+    pub replayed: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
