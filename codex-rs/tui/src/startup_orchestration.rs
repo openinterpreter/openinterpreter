@@ -29,6 +29,7 @@ pub(super) async fn run_main_inner(
     arg0_paths: Arg0DispatchPaths,
     loader_overrides: LoaderOverrides,
     mut explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
+    motion_ready: impl std::future::Future<Output = std::io::Result<crate::motion::MotionMode>>,
 ) -> std::io::Result<AppExitInfo> {
     cli.cloud
         .validate(
@@ -373,6 +374,7 @@ pub(super) async fn run_main_inner(
         loader_overrides.clone(),
         cli_kv_overrides.clone(),
         config_cwd,
+        motion_ready,
     )
     .await
     .map_err(|err| {
@@ -962,8 +964,9 @@ pub(super) async fn run_main_inner(
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    // The initial approval preset is validated against the selected thread's config.
-    if cli.initial_approval_preset.is_none()
+    // Resume verifies the actual roots returned by the server, including read-only ones.
+    if !(cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some())
+        && cli.initial_approval_preset.is_none()
         && let Some(warning) = add_dir_warning_message(
             &cli.add_dir,
             &config.permissions.effective_permission_profile(),

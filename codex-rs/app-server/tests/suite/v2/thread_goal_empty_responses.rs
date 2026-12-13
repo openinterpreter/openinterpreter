@@ -30,6 +30,7 @@ use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
+use codex_utils_absolute_path::test_support::PathExt;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::json;
@@ -174,10 +175,15 @@ async fn goal_wire_reads_distinguish_absence_from_a_persisted_revision() -> Resu
     Ok(())
 }
 
-#[test_case::test_case(false; "cold_reopen")]
-#[test_case::test_case(true; "after_compaction")]
+#[test_case::test_case(false, false; "cold_reopen")]
+#[test_case::test_case(true, false; "after_compaction")]
+#[test_case::test_case(false, true; "ordinary_replacement_cold_reopen")]
+#[test_case::test_case(true, true; "ordinary_replacement_after_compaction")]
 #[tokio::test]
-async fn managed_goal_continuation_reads_the_edited_revision(compact: bool) -> Result<()> {
+async fn managed_goal_continuation_reads_the_current_revision(
+    compact: bool,
+    replace: bool,
+) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Fixture response").await;
     let home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri())
@@ -237,31 +243,74 @@ async fn managed_goal_continuation_reads_the_edited_revision(compact: bool) -> R
     expected["replayed"] = json!(true);
     assert_eq!(replay, expected);
     let revision = &created["revision"];
-    let content = format!("{}\nEdited mission tail\n", "naïve 🧪 ".repeat(750));
-    let request = reader
-        .send_raw_request(
-            "thread/goal/document/set",
-            Some(json!({
-                "threadId": thread.id, "objective": objective, "document": content,
-                // A resumed active Goal can launch immediately. Keep the compaction
-                // fixture paused until its compact turn has actually completed.
-                "status": if compact { "paused" } else { "active" },
-                "expectedGoalId": revision["goalId"], "expectedStatus": revision["status"],
-                "expectedMissionRevision": revision["missionRevision"],
-                "expectedLifecycleRevision": revision["lifecycleRevision"],
-            })),
+    let (expected_revision, content) = if replace {
+        let request = reader
+            .send_raw_request(
+                "thread/goal/set",
+                Some(json!({"threadId": thread.id, "status": "complete"})),
+            )
+            .await?;
+        let completed: ThreadGoalSetResponse = reader.read_response(request).await?;
+        assert_eq!(completed.goal.status, ThreadGoalStatus::Complete);
+        assert!(reader.shutdown_gracefully().await?.success());
+        // Use the ordinary create_goal tool's storage operation. The new Goal
+        // starts at the same mission number as the superseded managed one.
+        let state = codex_state::StateRuntime::init(
+            codex_state::SqliteConfig::new_for_testing(home.path().abs()),
+            "mock_provider".to_string(),
         )
         .await?;
-    let edited: serde_json::Value = reader.read_response(request).await?;
-    assert_eq!(edited["revision"]["goalId"], revision["goalId"]);
-    assert_eq!(edited["revision"]["missionRevision"], 2);
-    assert_eq!(
-        edited["revision"]["lifecycleRevision"].as_i64(),
-        revision["lifecycleRevision"]
-            .as_i64()
-            .map(|value| value + 1)
-    );
-    assert!(reader.shutdown_gracefully().await?.success());
+        let ordinary = state
+            .thread_goals()
+            .insert_thread_goal(
+                codex_protocol::ThreadId::from_string(&thread.id)?,
+                "Ordinary replacement mission",
+                if compact {
+                    codex_state::ThreadGoalStatus::Paused
+                } else {
+                    codex_state::ThreadGoalStatus::Active
+                },
+                None,
+            )
+            .await?
+            .expect("replace completed managed Goal");
+        assert_ne!(ordinary.goal_id, revision["goalId"]);
+        assert_eq!(ordinary.mission_revision, 1);
+        (
+            json!({
+                "goalId": ordinary.goal_id, "status": ordinary.status.as_str(),
+                "missionRevision": ordinary.mission_revision, "lifecycleRevision": ordinary.lifecycle_revision,
+            }),
+            ordinary.objective,
+        )
+    } else {
+        let content = format!("{}\nEdited mission tail\n", "naïve 🧪 ".repeat(750));
+        let request = reader
+            .send_raw_request(
+                "thread/goal/document/set",
+                Some(json!({
+                    "threadId": thread.id, "objective": objective, "document": content,
+                    // A resumed active Goal can launch immediately. Keep the compaction
+                    // fixture paused until its compact turn has actually completed.
+                    "status": if compact { "paused" } else { "active" },
+                    "expectedGoalId": revision["goalId"], "expectedStatus": revision["status"],
+                    "expectedMissionRevision": revision["missionRevision"],
+                    "expectedLifecycleRevision": revision["lifecycleRevision"],
+                })),
+            )
+            .await?;
+        let edited: serde_json::Value = reader.read_response(request).await?;
+        assert_eq!(edited["revision"]["goalId"], revision["goalId"]);
+        assert_eq!(edited["revision"]["missionRevision"], 2);
+        assert_eq!(
+            edited["revision"]["lifecycleRevision"].as_i64(),
+            revision["lifecycleRevision"]
+                .as_i64()
+                .map(|value| value + 1)
+        );
+        assert!(reader.shutdown_gracefully().await?.success());
+        (edited["revision"].clone(), content)
+    };
 
     let mut reopened = builder().build_initialized().await?;
     let id = reopened
@@ -276,7 +325,19 @@ async fn managed_goal_continuation_reads_the_edited_revision(compact: bool) -> R
         .send_raw_request("thread/goal/get", Some(json!({"threadId": thread.id})))
         .await?;
     let goal: serde_json::Value = reopened.read_response(id).await?;
-    assert_eq!(goal["revision"], edited["revision"]);
+    assert_eq!(goal["revision"], expected_revision);
+    if replace {
+        let id = reopened
+            .send_raw_request(
+                "thread/goal/document/get",
+                Some(json!({"threadId": thread.id})),
+            )
+            .await?;
+        let doc: serde_json::Value = reopened.read_response(id).await?;
+        assert_eq!(doc["goal"]["objective"], content);
+        assert_eq!(doc.get("document"), Some(&serde_json::Value::Null));
+        assert_eq!(doc.get("content"), Some(&serde_json::Value::Null));
+    }
     let compacted_turn = if compact {
         let id = reopened
             .send_thread_compact_start_request(ThreadCompactStartParams {
@@ -324,7 +385,7 @@ async fn managed_goal_continuation_reads_the_edited_revision(compact: bool) -> R
             .send_raw_request("thread/goal/get", Some(json!({"threadId": thread.id})))
             .await?;
         let active: serde_json::Value = reopened.read_response(request).await?;
-        let mut expected = edited["revision"].clone();
+        let mut expected = expected_revision;
         expected["status"] = json!("active");
         expected["lifecycleRevision"] = json!(
             expected["lifecycleRevision"]

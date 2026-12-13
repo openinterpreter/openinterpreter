@@ -1002,6 +1002,7 @@ pub struct ThreadGoalGetResponse {
     pub revision: Option<ThreadGoalRevision>,
 }
 
+#[cfg(test)]
 fn nullable_goal_revision_schema(
     generator: &mut schemars::r#gen::SchemaGenerator,
 ) -> schemars::schema::Schema {

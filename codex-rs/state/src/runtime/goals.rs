@@ -1407,6 +1407,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replacing_goal_identity_detaches_only_the_live_document() -> anyhow::Result<()> {
+        use crate::ThreadGoalDocumentCreateOutcome;
+        use crate::ThreadGoalStatus;
+
+        let runtime = test_runtime().await;
+        let thread_id = test_thread_id();
+        upsert_test_thread(&runtime, thread_id).await;
+        let store = runtime.thread_goals();
+        let create = || {
+            store.create_initial_thread_goal_document(
+                thread_id,
+                "initial",
+                "digest",
+                "managed",
+                ThreadGoalStatus::Active,
+                None,
+                "mission.md",
+                "sha",
+                10,
+            )
+        };
+        let ThreadGoalDocumentCreateOutcome::Created(receipt) = create().await? else {
+            panic!("expected initial managed Goal");
+        };
+        let replace =
+            || store.insert_thread_goal(thread_id, "ordinary", ThreadGoalStatus::Active, None);
+        assert!(replace().await?.is_none());
+        let mut completed = receipt.goal.clone();
+        completed.status = ThreadGoalStatus::Complete;
+        store.replace_thread_goal_snapshot(&completed).await?;
+        assert_eq!(
+            store.get_thread_goal_document(thread_id).await?.as_ref(),
+            Some(&receipt.document)
+        );
+        let next = replace().await?.expect("completed Goal can be replaced");
+        assert_ne!(next.goal_id, receipt.goal.goal_id);
+        assert_eq!(next.mission_revision, receipt.document.mission_revision);
+        assert_eq!(store.get_thread_goal_document(thread_id).await?, None);
+        let ThreadGoalDocumentCreateOutcome::Replayed(replayed) = create().await? else {
+            panic!("replacement must retain the original creation receipt");
+        };
+        assert_eq!(replayed.goal.goal_id, receipt.goal.goal_id);
+        assert_eq!(replayed.document, receipt.document);
+        assert_eq!(store.get_thread_goal(thread_id).await?, Some(next));
+        assert_eq!(store.get_thread_goal_document(thread_id).await?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replace_update_and_get_thread_goal() {
         let runtime = test_runtime().await;
         let thread_id = test_thread_id();

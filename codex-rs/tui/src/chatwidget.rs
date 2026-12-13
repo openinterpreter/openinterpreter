@@ -742,6 +742,7 @@ pub(crate) struct ChatWidget {
     /// Selected Cloud thread before its first session arrives. Keep the configured ID
     /// empty so startup and queued input continue to wait for server settings.
     pending_cloud_thread: Option<ThreadId>,
+    pub(crate) cloud_task_login: std::sync::Weak<()>,
     thread_name: Option<String>,
     thread_rename_block_message: Option<String>,
     active_side_conversation: bool,
@@ -754,7 +755,7 @@ pub(crate) struct ChatWidget {
     read_only_thread: Option<ReadOnlyThread>,
     pub(crate) read_only_history: bool,
     thread_settings_confirmed: bool,
-    confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
+    pub(crate) confirmed_permissions: Option<Arc<crate::session_state::ConfirmedPermissions>>,
     provider_error: Option<codex_app_server_protocol::ModelProviderError>,
     /// Covers both queued and executing forks so repeated shortcuts cannot queue another one.
     pub(crate) fork_in_progress: bool,
@@ -1773,6 +1774,10 @@ impl ChatWidget {
         self.transcript.active_cell = None;
         self.bump_active_cell_revision();
         self.request_redraw();
+    }
+
+    pub(crate) fn on_mcp_server_names(&mut self, id: uuid::Uuid, names: Option<Vec<String>>) {
+        self.bottom_pane.on_mcp_server_names(id, names);
     }
 
     /// Forward file-search results to the bottom pane.
