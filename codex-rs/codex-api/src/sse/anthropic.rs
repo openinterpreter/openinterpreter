@@ -57,10 +57,19 @@ struct AnthropicStreamState {
     output_tokens: i64,
     pending_blocks: BTreeMap<i64, PendingBlock>,
     completed_blocks: BTreeMap<i64, ResponseItem>,
+    // A block can stop before the first argument when the output limit is hit.
+    // Leave a gap in completed_blocks until the message ends successfully.
+    empty_tools: BTreeMap<i64, EmptyTool>,
     next_completed_block_index: i64,
     /// A tool call whose input never became valid JSON, kept until the stop
     /// reason says whether the output limit cut it off.
     truncated_tool_use: Option<TruncatedToolUse>,
+}
+
+#[derive(Debug)]
+struct EmptyTool {
+    id: String,
+    name: String,
 }
 
 #[derive(Debug)]
@@ -245,6 +254,7 @@ async fn process_anthropic_event(
             if let Some(message) = event.message {
                 state.pending_blocks.clear();
                 state.completed_blocks.clear();
+                state.empty_tools.clear();
                 state.next_completed_block_index = 0;
                 state.truncated_tool_use = None;
                 state.message_id = Some(message.id.clone());
@@ -439,18 +449,16 @@ async fn process_anthropic_event(
                     id,
                     name,
                     input_json,
+                } if input_json.trim().is_empty() => {
+                    state.empty_tools.insert(index, EmptyTool { id, name });
+                    return Ok(false);
+                }
+                PendingBlock::ToolUse {
+                    id,
+                    name,
+                    input_json,
                 } => match normalize_tool_arguments(&input_json) {
-                    Ok(arguments) => ResponseItem::FunctionCall {
-                        encrypted_content: None,
-                        status: None,
-                        id: None,
-                        name,
-                        namespace: None,
-                        arguments,
-                        call_id: id,
-                        encrypted_function_args: None,
-                        internal_chat_message_metadata_passthrough: None,
-                    },
+                    Ok(arguments) => tool_call(id, name, arguments),
                     Err(parse_error) => {
                         // Never emit a call with unparseable input. The stop reason
                         // decides whether this is a truncated turn or a bad stream.
@@ -491,13 +499,26 @@ async fn process_anthropic_event(
             if let Some(truncated) = state.truncated_tool_use.take() {
                 return Err(truncated.parse_error);
             }
+            for (index, tool) in std::mem::take(&mut state.empty_tools) {
+                state
+                    .completed_blocks
+                    .insert(index, tool_call(tool.id, tool.name, "{}".to_string()));
+            }
             if state.message_id.is_none()
                 || !state.pending_blocks.is_empty()
-                || !state.completed_blocks.is_empty()
+                || state
+                    .completed_blocks
+                    .keys()
+                    .copied()
+                    .zip(state.next_completed_block_index..)
+                    .any(|(actual, expected)| actual != expected)
             {
                 return Err(ApiError::Stream(
                     "Messages stream ended with incomplete output".to_string(),
                 ));
+            }
+            if flush_completed_blocks(state, tx_event).await? {
+                return Ok(true);
             }
             let token_usage = build_token_usage(state);
             let response_id = state.message_id.clone().unwrap_or_default();
@@ -561,6 +582,15 @@ fn output_limit_reached(state: &mut AnthropicStreamState) -> ApiError {
         .map(|truncated| truncated.partial_output)
         .into_iter()
         .collect();
+    for tool in std::mem::take(&mut state.empty_tools).into_values() {
+        partial_output.push(serde_json::json!({
+            "type": "tool_use",
+            "status": "incomplete",
+            "id": tool.id,
+            "name": tool.name,
+            "partial_input": "",
+        }));
+    }
     partial_output.extend(
         std::mem::take(&mut state.pending_blocks)
             .into_values()
@@ -638,10 +668,21 @@ fn build_token_usage(state: &AnthropicStreamState) -> Option<TokenUsage> {
     })
 }
 
-fn normalize_tool_arguments(input_json: &str) -> Result<String, ApiError> {
-    if input_json.trim().is_empty() {
-        return Ok("{}".to_string());
+fn tool_call(call_id: String, name: String, arguments: String) -> ResponseItem {
+    ResponseItem::FunctionCall {
+        encrypted_content: None,
+        status: None,
+        id: None,
+        name,
+        namespace: None,
+        arguments,
+        call_id,
+        encrypted_function_args: None,
+        internal_chat_message_metadata_passthrough: None,
     }
+}
+
+fn normalize_tool_arguments(input_json: &str) -> Result<String, ApiError> {
     let parsed: Value = serde_json::from_str(input_json)
         .map_err(|err| ApiError::Stream(format!("parse tool_use input: {err}")))?;
     serde_json::to_string(&parsed)
@@ -996,6 +1037,62 @@ mod tests {
         assert_eq!(partial[0]["id"], "toolu_cut");
         assert_eq!(partial[0]["status"], "incomplete");
         assert_eq!(partial[0]["partial_input"], "{\"input\":\"*** Begin Patch");
+    }
+
+    #[tokio::test]
+    async fn max_tokens_before_first_argument_never_emits_an_empty_call() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_cut\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"missing\",\"name\":\"Read\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"placeholder\",\"name\":\"Read\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":32000}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Ok(ResponseEvent::Created { .. }),
+                Err(ApiError::ResponseIncomplete(_))
+            ]
+        ));
+        let partial = assert_output_limit_reached(events.last(), "msg_cut");
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[0]["id"], "missing");
+        assert_eq!(partial[1]["id"], "placeholder");
+        for item in partial {
+            assert_eq!(item["status"], "incomplete");
+            assert_eq!(item["partial_input"], "");
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_argument_tool_completes_once_before_later_tool() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tools\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"empty\",\"name\":\"Clock\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"full\",\"name\":\"Read\",\"input\":{\"path\":\"a\"}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Ok(ResponseEvent::Created { .. }),
+                Ok(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
+                    call_id: first, arguments: empty, ..
+                })),
+                Ok(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall {
+                    call_id: second, arguments: full, ..
+                })),
+                Ok(ResponseEvent::Completed { .. })
+            ] if first == "empty" && empty == "{}" && second == "full" && full == "{\"path\":\"a\"}"
+        ));
     }
 
     #[tokio::test]
