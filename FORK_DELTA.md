@@ -71,9 +71,9 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/login/Cargo.toml` | Link the additive product compatibility profile. |
 | `codex-rs/login/src/auth/default_client.rs` | Advertise the product compatibility profile in User-Agent headers without altering package versioning. |
 | `codex-rs/login/src/auth/default_client_tests.rs` | Verify that the Codex User-Agent advertises the compatibility profile. |
-| `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue, product compatibility profile and URL parsing for the compatibility endpoint rule. |
-| `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints; validate compatibility endpoints with the plain-HTTP rule and let configured providers replace bundled entries; advertise the product compatibility version header. |
-| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, OpenAI compatibility version headers, LAN HTTP endpoints, bundled-ID overrides, direct Messages origin and unchanged upstream defaults. |
+| `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue and product compatibility profile. |
+| `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints; advertise the product compatibility version header. |
+| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, HTTPS or loopback-only endpoints, bundled provider credentials and local metadata, OpenAI provider compatibility version header, direct Messages origin and unchanged upstream defaults. |
 | `codex-rs/model-provider/src/capabilities.rs` | Do not offer Responses-hosted tools to Chat and Messages providers. |
 | `codex-rs/model-provider/src/capabilities_tests.rs` | Cover hosted-tool capabilities per wire. |
 | `codex-rs/model-provider/src/auth.rs` | Send explicit API keys to the direct Messages API as a sensitive x-api-key header. |

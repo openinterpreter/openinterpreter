@@ -1002,9 +1002,13 @@ pub fn merge_configured_model_providers(
             .get(&key)
             .is_some_and(|bundled| bundled.wire_api != WireApi::Responses)
         {
-            // Bundled third-party entries are defaults, not reserved identities:
-            // an explicitly configured provider with the same ID replaces the
-            // bundled entry exactly like any other custom provider.
+            // Bundled third-party entries are defaults, not reserved identities.
+            // Preserve explicitly configured endpoints and credentials for those IDs.
+            if provider.requires_openai_auth {
+                return Err(format!(
+                    "model_providers.{key} must use its own provider credentials"
+                ));
+            }
             provider
                 .validate()
                 .map_err(|message| format!("model_providers.{key} {message}"))?;
