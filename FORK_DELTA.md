@@ -41,10 +41,31 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
 | `codex-rs/Cargo.toml` | Register the additive provider catalogue, Chat Completions compatibility and build-time brand crates. |
+| `codex-rs/app-server-protocol/schema/json/ClientRequest.json` | Regenerate native Goal request schema definitions. |
+| `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.schemas.json` | Regenerate bundled Goal revision and document schemas. |
+| `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json` | Regenerate bundled v2 Goal revision and document schemas. |
+| `codex-rs/app-server-protocol/schema/json/v2/ThreadGoalGetResponse.json` | Describe the required, nullable persisted Goal revision. |
+| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-experimental.json.zst` | Regenerate experimental protocol exports for native Goal documents. |
+| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-stable.json.zst` | Regenerate stable protocol exports for persisted Goal revisions. |
+| `codex-rs/app-server-protocol/schema/typescript/v2/ThreadGoalGetResponse.ts` | Expose the required, nullable Goal revision in generated types. |
+| `codex-rs/app-server-protocol/schema/typescript/v2/index.ts` | Export regenerated native Goal protocol types. |
+| `codex-rs/app-server-protocol/src/protocol/common.rs` | Register native managed Goal document requests. |
+| `codex-rs/app-server-protocol/src/protocol/v2/thread.rs` | Define persisted Goal revision and document request and receipt types. |
+| `codex-rs/app-server/src/message_processor.rs` | Route native managed Goal document requests. |
+| `codex-rs/app-server/src/request_processors/thread_goal_processor.rs` | Return persisted revisions and enforce document integrity and conditional mutations. |
+| `codex-rs/app-server/tests/suite/v2/thread_goal_empty_responses.rs` | Cover absent, ordinary, and managed Goals with isolated wire fixtures. |
+| `codex-rs/app-server/tests/suite/v2/thread_resume.rs` | Expect explicit absent Goal revisions on the wire. |
 | `codex-rs/cli/Cargo.toml` | Link the build-time brand constants. |
 | `codex-rs/cli/src/main.rs` | Take the command name, `--version` name and product name in top-level help from the brand crate. |
 | `codex-rs/cli/src/snapshots/codex__exec_server_args_tests__exec_server_help_documents_remote_options.snap` | Expect the branded command and product name in exec-server help. |
 | `codex-rs/config/src/thread_config/remote.rs` | Make the Responses-only remote configuration fixture refuse unrepresentable wire protocols. |
+| `codex-rs/ext/goal/src/api.rs` | Coordinate persisted document creation and editing with native Goal mutation and runtime accounting. |
+| `codex-rs/ext/goal/src/lib.rs` | Export the native managed Goal service outcomes. |
+| `codex-rs/ext/goal/Cargo.toml` | Use the workspace-pinned digest and bounded async file reads for managed Goal documents. |
+| `codex-rs/state/src/lib.rs` | Export persisted Goal revision and document contracts. |
+| `codex-rs/state/src/model/mod.rs` | Re-export managed Goal storage types. |
+| `codex-rs/state/src/model/thread_goal.rs` | Model persisted revision tuples, immutable document metadata, and creation receipts. |
+| `codex-rs/state/src/runtime/goals.rs` | Persist Goal revisions and enforce transactional document compare-and-set semantics. |
 | `codex-rs/codex-api/src/common.rs` | Let wire adapters borrow the canonical serialized tool declarations. |
 | `codex-rs/codex-api/src/lib.rs` | Expose the native Messages request and client modules. |
 | `codex-rs/codex-api/src/endpoint/mod.rs` | Register the additive Messages HTTP endpoint. |
@@ -64,7 +85,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/exec/src/cli.rs` | Take the product name in exec help from the brand crate. |
 | `codex-rs/ext/goal/src/accounting.rs` | Track automatic goal turns without verified progress and compute bounded continuation backoff. |
 | `codex-rs/ext/goal/src/extension.rs` | Apply the no-progress circuit breaker when a goal turn completes. |
-| `codex-rs/ext/goal/src/runtime.rs` | Back off continuation and block only the goal matching the circuit breaker. |
+| `codex-rs/ext/goal/src/runtime.rs` | Preserve Goal-specific backoff and bind continuation to the verified persisted mission document. |
 | `codex-rs/ext/goal/templates/goals/continuation.md` | Direct waiting goal turns to use native wakes rather than repeated model polling. |
 | `codex-rs/ext/goal/tests/accounting.rs` | Cover the no-progress threshold, delay, and reset behavior. |
 | `codex-rs/features/src/feature_configs.rs` | Accept the existing max_exec_yield_time_ms host setting. |
@@ -95,3 +116,4 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
 | `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |
 | `scripts/install/test_install_sh.py` | Preserve fixture coverage for the public install entrypoint served from main. |
+| `sdk/python/src/openai_codex/generated/v2_all.py` | Mirror required nullable Goal revisions and managed document types in the generated SDK. |
