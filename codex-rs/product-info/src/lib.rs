@@ -11,6 +11,15 @@ pub fn model_catalog_client_version(package: (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
+/// Parse Cargo package version components and return the compatibility profile.
+pub fn parse_package_compatibility_version(major: &str, minor: &str, patch: &str) -> String {
+    let parts = [major, minor, patch].map(|part| {
+        part.parse::<u64>()
+            .expect("Cargo version component is numeric")
+    });
+    model_catalog_client_version((parts[0], parts[1], parts[2]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31,5 +40,17 @@ mod tests {
         ] {
             assert_eq!(model_catalog_client_version(version), expected);
         }
+    }
+
+    #[test]
+    fn parse_package_compatibility_version_parses_package_components() {
+        assert_eq!(
+            parse_package_compatibility_version("0", "0", "72"),
+            "0.177.1"
+        );
+        assert_eq!(
+            parse_package_compatibility_version("0", "178", "0"),
+            "0.178.0"
+        );
     }
 }

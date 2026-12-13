@@ -1201,3 +1201,58 @@ fn cyber_access_program_capability_uses_provider_identity_and_explicit_overrides
         }
     }
 }
+
+#[test]
+fn openai_provider_version_header_uses_compatibility_profile() {
+    let expected = codex_product_info::parse_package_compatibility_version(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    for (base_url, auth_mode) in [
+        (None, None),
+        (None, Some(AuthMode::Chatgpt)),
+        (Some("https://api.openai.com/v1"), None),
+        (Some("https://chatgpt.com/backend-api/codex"), None),
+    ] {
+        let info = ModelProviderInfo::create_openai_provider(base_url.map(str::to_owned));
+        let mut provider = info.to_api_provider(auth_mode).unwrap();
+        assert!(!provider.headers.contains_key("version"));
+        info.apply_default_openai_compatibility_version(&provider.base_url, &mut provider.headers);
+        assert_eq!(provider.headers["version"], expected.as_str());
+    }
+    let parts: Vec<u64> = expected
+        .split('.')
+        .map(|part| part.parse::<u64>().expect("numeric version component"))
+        .collect();
+    assert!(parts >= vec![0, 177, 1]);
+}
+
+#[test]
+fn openai_provider_version_header_is_not_forwarded_to_custom_base() {
+    for base_url in [
+        "https://inference.example/v1",
+        "https://api.openai.com.example/v1",
+        "https://api.openai.com:8443/v1",
+        "http://api.openai.com/v1",
+        "https://api.openai.com@inference.example/v1",
+        "https://chatgpt.com/unrelated",
+    ] {
+        let info = ModelProviderInfo::create_openai_provider(Some(base_url.to_owned()));
+        let mut provider = info.to_api_provider(Some(AuthMode::Chatgpt)).unwrap();
+        info.apply_default_openai_compatibility_version(&provider.base_url, &mut provider.headers);
+        assert_eq!(provider.base_url, base_url);
+        assert!(!provider.headers.contains_key("version"), "{base_url}");
+    }
+}
+
+#[test]
+fn openai_provider_version_header_preserves_explicit_configuration() {
+    for base_url in ["https://inference.example/v1", "https://api.openai.com/v1"] {
+        let mut info = ModelProviderInfo::create_openai_provider(Some(base_url.to_owned()));
+        info.http_headers = Some([("Version".to_owned(), "explicit".into())].into());
+        let mut provider = info.to_api_provider(None).unwrap();
+        info.apply_default_openai_compatibility_version(&provider.base_url, &mut provider.headers);
+        assert_eq!(provider.headers["version"], "explicit");
+    }
+}

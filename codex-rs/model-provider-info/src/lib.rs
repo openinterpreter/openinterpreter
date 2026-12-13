@@ -52,6 +52,20 @@ pub use oauth_session::OAuthSessionConfig;
 
 pub const RESIDENCY_HEADER_NAME: &str = "x-openai-internal-codex-residency";
 
+/// Whether a destination may receive automatic first-party compatibility headers.
+pub fn is_openai_compatibility_route(endpoint: &str) -> bool {
+    codex_http_client::validate_https_endpoint_url(endpoint, "compatibility endpoint").is_ok_and(
+        |url| {
+            url.port().is_none()
+                && match url.host_str() {
+                    Some("api.openai.com" | "auth.openai.com") => true,
+                    Some("chatgpt.com") => url.path().starts_with("/backend-api/"),
+                    _ => false,
+                }
+        },
+    )
+}
+
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ResidencyRequirement {
@@ -555,7 +569,32 @@ other non-default provider fields are not supported"
         Ok(headers)
     }
 
+    /// Insert the automatic compatibility header only after selecting the final endpoint.
+    /// An explicit static or environment-provided header always takes precedence.
+    pub fn apply_default_openai_compatibility_version(
+        &self,
+        endpoint: &str,
+        headers: &mut HeaderMap,
+    ) {
+        if self.is_openai()
+            && self.requires_openai_auth
+            && is_openai_compatibility_route(endpoint)
+            && !headers.contains_key("version")
+        {
+            let version = codex_product_info::parse_package_compatibility_version(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
+                env!("CARGO_PKG_VERSION_PATCH"),
+            );
+            headers.insert(
+                "version",
+                HeaderValue::from_str(&version).expect("numeric compatibility version"),
+            );
+        }
+    }
+
     /// Builds an API provider with managed residency taking precedence over configured headers.
+    /// Automatic route-specific headers are applied separately after routing.
     pub fn to_api_provider(&self, auth_mode: Option<AuthMode>) -> CodexResult<ApiProvider> {
         let default_base_url = if matches!(
             auth_mode,
@@ -669,11 +708,7 @@ other non-default provider fields are not supported"
             aws: None,
             wire_api: WireApi::Responses,
             query_params: None,
-            http_headers: Some(
-                [("version".to_string(), env!("CARGO_PKG_VERSION").into())]
-                    .into_iter()
-                    .collect(),
-            ),
+            http_headers: None,
             env_http_headers: Some(
                 [
                     (

@@ -169,7 +169,14 @@ pub async fn resolve_request(
                         .await?;
                     (resolved.provider, resolved.redirect_policy)
                 }
-                None => (api_provider, ClientRedirectPolicy::Default),
+                None => {
+                    let mut api_provider = api_provider;
+                    provider.info().apply_default_openai_compatibility_version(
+                        &api_provider.base_url,
+                        &mut api_provider.headers,
+                    );
+                    (api_provider, ClientRedirectPolicy::Default)
+                }
             };
             resolved_auth.validate_headers(&api_provider.headers)?;
             let runtime_state = resolved_auth
