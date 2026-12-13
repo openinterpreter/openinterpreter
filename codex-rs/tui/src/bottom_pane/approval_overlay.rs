@@ -1051,6 +1051,9 @@ fn special_path_label(value: &FileSystemSpecialPath) -> String {
         FileSystemSpecialPath::ProjectRoots { subpath } => path_label(":workspace_roots", subpath),
         FileSystemSpecialPath::Tmpdir => ":tmpdir".to_string(),
         FileSystemSpecialPath::SlashTmp => "/tmp".to_string(),
+        FileSystemSpecialPath::InheritedMetadata { source } => {
+            format!("no writes to {}", source.display())
+        }
         FileSystemSpecialPath::Unknown { path, subpath } => path_label(path, subpath),
     }
 }
@@ -1240,8 +1243,8 @@ mod tests {
             request,
             app_event_tx,
             features,
-            keymap.approval,
-            keymap.list,
+            keymap.approval.clone(),
+            keymap.list.clone(),
         )
     }
 
@@ -1377,7 +1380,7 @@ mod tests {
     fn configured_list_cancel_aborts_exec_approval() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults();
+        let mut keymap = (*crate::keymap::RuntimeKeymap::defaults()).clone();
         keymap.list.cancel = vec![key_hint::plain(KeyCode::Char('q'))];
         let mut view = make_overlay_with_keymap(
             make_exec_request(),
@@ -1408,7 +1411,7 @@ mod tests {
     fn configured_list_cancel_cancels_mcp_elicitation() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults();
+        let mut keymap = (*crate::keymap::RuntimeKeymap::defaults()).clone();
         keymap.list.cancel = vec![key_hint::plain(KeyCode::Char('q'))];
         let mut view = make_overlay_with_keymap(
             make_elicitation_request(),
@@ -1680,7 +1683,7 @@ mod tests {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
         let thread_id = ThreadId::new();
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults();
+        let mut keymap = (*crate::keymap::RuntimeKeymap::defaults()).clone();
         keymap.approval.open_thread = vec![key_hint::plain(KeyCode::Char('x'))];
         let mut view = make_overlay_with_keymap(
             ApprovalRequest::Exec(ExecApprovalRequest {
@@ -2080,7 +2083,7 @@ mod tests {
     fn permissions_deny_shortcut_uses_deny_keymap() {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults();
+        let mut keymap = (*crate::keymap::RuntimeKeymap::defaults()).clone();
         keymap.approval.deny = vec![key_hint::plain(KeyCode::Char('x'))];
         keymap.approval.decline = Vec::new();
         let mut view = make_overlay_with_keymap(
@@ -2289,8 +2292,8 @@ mod tests {
             request,
             tx,
             Features::with_defaults(),
-            keymap.approval,
-            keymap.list,
+            keymap.approval.clone(),
+            keymap.list.clone(),
         );
         let rendered = render_overlay_lines(&view, /*width*/ 120);
         assert!(rendered.contains("Thread: Banach [worker]"));
@@ -2542,7 +2545,7 @@ mod tests {
     fn esc_still_cancels_elicitation_with_custom_overlap() {
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults();
+        let mut keymap = (*crate::keymap::RuntimeKeymap::defaults()).clone();
         keymap.approval.decline = vec![
             key_hint::plain(KeyCode::Esc),
             key_hint::plain(KeyCode::Char('n')),
@@ -2573,7 +2576,7 @@ mod tests {
 
         let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx_raw);
-        let mut keymap = crate::keymap::RuntimeKeymap::defaults();
+        let mut keymap = (*crate::keymap::RuntimeKeymap::defaults()).clone();
         keymap.approval.decline = vec![
             key_hint::plain(KeyCode::Esc),
             key_hint::plain(KeyCode::Char('n')),

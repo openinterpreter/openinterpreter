@@ -64,10 +64,11 @@ async fn experimental_mode_plan_is_ignored_on_startup() {
 
 #[tokio::test]
 async fn plugins_popup_loading_state_snapshot() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_feature_enabled(Feature::Plugins, /*enabled*/ true);
-
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
     chat.add_plugins_output();
+    let request_id =
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CheckPlugins { request_id, .. }) => request_id);
 
     let popup = render_bottom_popup(&chat, /*width*/ 100);
     assert!(
@@ -75,6 +76,36 @@ async fn plugins_popup_loading_state_snapshot() {
         "expected /plugins to open in a loading state before the marketplace arrives, got:\n{popup}"
     );
     assert_chatwidget_snapshot!("plugins_popup_loading_state", popup);
+
+    chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    chat.add_plugins_output();
+    assert!(rx.try_recv().is_err());
+    chat.on_plugins_checked(request_id, Ok(false));
+    assert!(!chat.has_active_view());
+    let cell = assert_matches!(rx.try_recv(), Ok(AppEvent::InsertHistoryCell(cell)) => cell);
+    assert!(
+        lines_to_single_string(&cell.display_lines(/*width*/ 80)).contains("Plugins are disabled.")
+    );
+
+    chat.add_plugins_output();
+    let request_id =
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CheckPlugins { request_id, .. }) => request_id);
+    chat.defer_input_until_settings_applied();
+    chat.on_plugins_checked(request_id, Err("timed out".into()));
+    let cell = assert_matches!(rx.try_recv(), Ok(AppEvent::InsertHistoryCell(cell)) => cell);
+    insta::assert_snapshot!(
+        "plugins_check_failed",
+        lines_to_single_string(&cell.display_lines(/*width*/ 80))
+    );
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
+
+    chat.add_plugins_output();
+    let request_id =
+        assert_matches!(rx.try_recv(), Ok(AppEvent::CheckPlugins { request_id, .. }) => request_id);
+    chat.invalidate_plugin_inventory();
+    chat.on_plugins_checked(request_id, Ok(true));
+    assert!(!chat.has_active_view());
+    assert_matches!(rx.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
 }
 
 #[tokio::test]
@@ -3432,7 +3463,7 @@ async fn experimental_features_popup_snapshot() {
         ThreadId::new(),
         /*catalog_rx*/ None,
         chat.app_event_tx.clone(),
-        crate::keymap::RuntimeKeymap::defaults().list,
+        crate::keymap::RuntimeKeymap::default_list(),
     );
     chat.bottom_pane.show_view(Box::new(view));
 
@@ -3456,7 +3487,7 @@ async fn experimental_features_popup_snapshot() {
         ThreadId::new(),
         /*catalog_rx*/ None,
         chat.app_event_tx.clone(),
-        keymap.list,
+        keymap.list.clone(),
     );
     chat.bottom_pane.show_view(Box::new(view));
     let popup = render_bottom_popup(&chat, /*width*/ 80);
@@ -3467,7 +3498,7 @@ async fn experimental_features_popup_snapshot() {
 async fn experimental_features_cancel_discards_toggle() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    let mut keymap = crate::keymap::RuntimeKeymap::defaults().list;
+    let mut keymap = crate::keymap::RuntimeKeymap::default_list();
     keymap.cancel = vec![crate::key_hint::plain(KeyCode::F(2))];
     let expected_feature = Feature::JsRepl;
     let view = ExperimentalFeaturesView::new(

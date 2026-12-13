@@ -1,13 +1,17 @@
-//! Editable composer draft state kept separate from composer control flow.
+//! Editable composer draft state and restoration of its bound mentions.
 
+use super::ends_plaintext_at_dollar_mention;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::ChatComposer;
 use crate::bottom_pane::MentionBinding;
 use crate::bottom_pane::paste_burst::PasteBurst;
 use crate::bottom_pane::textarea::TextArea;
 use crate::bottom_pane::textarea::TextAreaState;
+use crate::keymap::RuntimeKeymap;
+use crate::mention_codec;
 
 /// How to interpret command prefixes when importing an entire draft.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -73,10 +77,72 @@ pub(super) struct DraftState {
 }
 
 impl DraftState {
-    pub(super) fn new() -> Self {
+    pub(super) fn bind_mentions_from_snapshot(&mut self, mention_bindings: Vec<MentionBinding>) {
+        self.mention_bindings.clear();
+        if mention_bindings.is_empty() {
+            return;
+        }
+
+        let text = self.textarea.text().to_string();
+        let mut scan_from = 0usize;
+        let mut pending = mention_bindings.into_iter();
+        while let Some(binding) = pending.next() {
+            let token = format!("{}{}", binding.sigil, binding.mention);
+            let task_mention = crate::task_mentions::valid_thread_path(&binding.path).is_some();
+            let mut range = None;
+            if task_mention || crate::mention_codec::is_cloud_mention_path(&binding.path) {
+                let mut matching = self
+                    .textarea
+                    .text_element_snapshots()
+                    .into_iter()
+                    .filter(|element| element.range.start >= scan_from && element.text == token);
+                let candidate = matching.next();
+                let later_spans = pending
+                    .as_slice()
+                    .iter()
+                    .filter(|later| {
+                        later.sigil == binding.sigil
+                            && later.mention == binding.mention
+                            && crate::task_mentions::valid_thread_path(&later.path).is_some()
+                    })
+                    .count();
+                range = candidate
+                    .filter(|_| task_mention || matching.count() >= later_spans)
+                    .map(|element| element.range);
+            }
+            let hosted_skill = binding.sigil == '$'
+                && codex_core_plugins::remote::is_cloud_skill_uri(&binding.path);
+            if range.is_none() && !task_mention && !hosted_skill {
+                range = find_next_mention_token_range(text.as_str(), token.as_str(), scan_from);
+            }
+            let Some(range) = range else {
+                continue;
+            };
+
+            let id = if let Some(id) = self.textarea.add_element_range(range.clone()) {
+                Some(id)
+            } else {
+                self.textarea.element_id_for_exact_range(range.clone())
+            };
+
+            if let Some(id) = id {
+                self.mention_bindings.insert(
+                    id,
+                    ComposerMentionBinding {
+                        sigil: binding.sigil,
+                        mention: binding.mention,
+                        path: binding.path,
+                    },
+                );
+                scan_from = range.end;
+            }
+        }
+    }
+
+    pub(super) fn new(keymap: RuntimeKeymap) -> Self {
         Self {
             preview_started: None,
-            textarea: TextArea::new(),
+            textarea: TextArea::with_keymap(keymap),
             textarea_state: RefCell::new(TextAreaState::default()),
             is_bash_mode: false,
             pending_pastes: Vec::new(),
@@ -117,4 +183,57 @@ pub(super) struct ComposerMentionBinding {
     pub(super) sigil: char,
     pub(super) mention: String,
     pub(super) path: String,
+}
+
+pub(crate) fn find_next_mention_token_range(
+    text: &str,
+    token: &str,
+    from: usize,
+) -> Option<Range<usize>> {
+    if token.is_empty() || from >= text.len() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let token_bytes = token.as_bytes();
+    let sigil = *token_bytes.first()?;
+    let mut index = from;
+
+    while index < bytes.len() {
+        if bytes[index] != sigil {
+            index += 1;
+            continue;
+        }
+
+        let end = index.saturating_add(token_bytes.len());
+        if end > bytes.len() {
+            return None;
+        }
+        if &bytes[index..end] != token_bytes {
+            index += 1;
+            continue;
+        }
+
+        // Fix for restored `@` mentions: rebinding must not attach to embedded substrings such
+        // as email addresses, while preserving the existing `$` mention matching behavior.
+        let starts_plaintext_mention = if sigil == b'@' {
+            mention_codec::starts_plaintext_mention(text, index)
+        } else {
+            true
+        };
+        // Fix for restored `@` mentions: mirror history encoding's trailing boundary so path-like
+        // text such as `@sample/pkg` is not rebound as the plain `@sample` mention.
+        let ends_plaintext_mention = if sigil == b'@' {
+            mention_codec::ends_plaintext_mention(bytes, end)
+        } else {
+            ends_plaintext_at_dollar_mention(bytes, end)
+        };
+
+        if starts_plaintext_mention && ends_plaintext_mention {
+            return Some(index..end);
+        }
+
+        index = end;
+    }
+
+    None
 }

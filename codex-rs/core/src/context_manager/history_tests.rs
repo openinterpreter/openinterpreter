@@ -97,11 +97,15 @@ fn standalone_tool_audio_transcripts_preserve_the_tool_namespace() {
             "type": "function_call_output",
             "name": "recording",
             "namespace": namespace,
-            "output": [{"type": "input_audio", "file_id": "recording-file"}],
+            "output": [
+                {"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="},
+                {"type": "input_audio", "file_id": "recording-file"}
+            ],
         }))
         .unwrap(),
         metadata: Some(CodexHarnessMetadata {
             file_audio_transcripts: [("recording-file".to_owned(), Arc::from(transcript))].into(),
+            inline_audio_transcripts: vec![None],
             tool_audio_budget_applied: true,
             ..Default::default()
         }),
@@ -136,9 +140,11 @@ fn tool_audio_evidence_deduplicates_files_and_reports_one_budget_omission() {
         "output": [
             {"type": "input_audio", "file_id": "first"},
             {"type": "input_audio", "file_id": "first"},
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AA=="},
             {"type": "input_audio", "file_id": "omitted"},
             {"type": "input_audio", "file_id": "omitted"},
             {"type": "input_audio", "file_id": "also-omitted"},
+            {"type": "input_audio", "audio_url": "data:audio/wav;base64,AQ=="},
             {"type": "input_audio", "file_id": "silent"},
         ],
     }))
@@ -153,6 +159,7 @@ fn tool_audio_evidence_deduplicates_files_and_reports_one_budget_omission() {
         ]
         .into(),
         omitted_tool_audio_transcripts: ["omitted".to_owned(), "also-omitted".to_owned()].into(),
+        inline_audio_transcripts: vec![Some("Inline speech.".into()), None],
         tool_audio_budget_applied: true,
         ..Default::default()
     };
@@ -178,6 +185,7 @@ fn tool_audio_evidence_deduplicates_files_and_reports_one_budget_omission() {
         tool_audio,
         [
             ("recordings", Some("Speech from the first recording.")),
+            ("recordings", Some("Inline speech.")),
             ("recordings", None),
             ("recordings", Some("")),
         ]
@@ -192,27 +200,33 @@ fn unknown_content_metadata() -> InternalChatMessageMetadataPassthrough {
 }
 
 fn pcm_wav_data_url(sample_count: u32) -> (String, usize) {
-    let padding = sample_count % 2;
+    let bytes = pcm_wav_bytes(sample_count, /*bytes_per_sample*/ 1);
+    let payload = BASE64_STANDARD.encode(bytes);
+    let payload_len = payload.len();
+    (format!("data:audio/wav;base64,{payload}"), payload_len)
+}
+
+fn pcm_wav_bytes(sample_count: u32, bytes_per_sample: u16) -> Vec<u8> {
+    let data_len = sample_count * u32::from(bytes_per_sample);
+    let padding = data_len % 2;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"RIFF");
-    bytes.extend_from_slice(&(36 + sample_count + padding).to_le_bytes());
+    bytes.extend_from_slice(&(36 + data_len + padding).to_le_bytes());
     bytes.extend_from_slice(b"WAVEfmt ");
     bytes.extend_from_slice(&16u32.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes());
     bytes.extend_from_slice(&1u16.to_le_bytes());
     bytes.extend_from_slice(&TEST_WAV_SAMPLE_RATE.to_le_bytes());
-    bytes.extend_from_slice(&TEST_WAV_SAMPLE_RATE.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&8u16.to_le_bytes());
+    bytes.extend_from_slice(&(TEST_WAV_SAMPLE_RATE * u32::from(bytes_per_sample)).to_le_bytes());
+    bytes.extend_from_slice(&bytes_per_sample.to_le_bytes());
+    bytes.extend_from_slice(&(8 * bytes_per_sample).to_le_bytes());
     bytes.extend_from_slice(b"data");
-    bytes.extend_from_slice(&sample_count.to_le_bytes());
+    bytes.extend_from_slice(&data_len.to_le_bytes());
     bytes.resize(
-        bytes.len() + sample_count as usize + padding as usize,
+        bytes.len() + data_len as usize + padding as usize,
         /*value*/ 0,
     );
-    let payload = BASE64_STANDARD.encode(bytes);
-    let payload_len = payload.len();
-    (format!("data:audio/wav;base64,{payload}"), payload_len)
+    bytes
 }
 
 fn assistant_msg(text: &str) -> ResponseItem {
@@ -2126,7 +2140,7 @@ fn remove_first_item_removes_matching_call_for_output() {
 
 #[test]
 fn remove_first_item_handles_local_shell_pair() {
-    let items = vec![
+    let [shell, output] = [
         ResponseItem::LocalShellCall {
             encrypted_content: None,
             id: None,
@@ -2150,9 +2164,29 @@ fn remove_first_item_handles_local_shell_pair() {
             internal_chat_message_metadata_passthrough: None,
         },
     ];
-    let mut h = create_history_with_items(items);
+    let mut h = create_history_with_items(vec![shell.clone(), output.clone()]);
     h.remove_first_item();
     assert_eq!(raw_items(&h), vec![]);
+
+    let mut reversed = create_history_with_items(vec![output.clone(), shell.clone()]);
+    reversed.remove_first_item();
+    assert_eq!(raw_items(&reversed), vec![]);
+
+    // A function call takes precedence even if a local shell call has the same ID.
+    let function = ResponseItem::FunctionCall {
+        id: None,
+        status: None,
+        encrypted_content: None,
+        name: "run".to_string(),
+        namespace: None,
+        arguments: "{}".to_string(),
+        call_id: "call-3".to_string(),
+        encrypted_function_args: None,
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut collision = create_history_with_items(vec![output, shell.clone(), function]);
+    collision.remove_first_item();
+    assert_eq!(raw_items(&collision), vec![shell]);
 }
 
 #[tokio::test]
@@ -3842,10 +3876,10 @@ fn audio_data_url_payload_does_not_dominate_custom_tool_call_output_estimate() {
 }
 
 #[test]
-fn malformed_audio_data_url_falls_back_to_whole_url_size_cost() {
+fn unreadable_inline_audio_cost_is_capped_at_one_full_recording() {
     let payload = "A".repeat(/*n*/ 100_000);
     let audio_url = format!("data:audio/wav;base64,{payload}");
-    let fallback_bytes = approx_bytes_for_tokens(approx_token_count(&audio_url)) as i64;
+    let fallback_bytes = approx_bytes_for_tokens(/*tokens*/ 12_000) as i64;
     let item = ResponseItem::Message {
         status: None,
         encrypted_content: None,
@@ -3861,6 +3895,49 @@ fn malformed_audio_data_url_falls_back_to_whole_url_size_cost() {
     let estimated = estimate_response_item_model_visible_bytes(&item);
 
     assert_eq!(estimated, fallback_bytes);
+}
+
+#[test]
+fn short_riff_audio_counts_by_duration_but_stays_omitted_on_tool_replay() {
+    let mut wav = pcm_wav_bytes(4 * TEST_WAV_SAMPLE_RATE, /*bytes_per_sample*/ 2);
+    // The RIFF size is four bytes short, but the data chunk is complete.
+    let short_size = u32::try_from(wav.len() - 8 - 4).unwrap();
+    wav[4..8].copy_from_slice(&short_size.to_le_bytes());
+    let audio_url = codex_utils_audio::audio_data_url("audio/wav", &wav);
+    let audio = json!({"type": "input_audio", "audio_url": audio_url});
+    let user = from_value(json!({"type": "message", "role": "user", "content": [audio]})).unwrap();
+    assert_eq!(
+        estimate_response_item_model_visible_bytes(&user),
+        approx_bytes_for_tokens(/*tokens*/ 40) as i64
+    );
+
+    // Older dynamic tools persisted the raw output before applying the history budget.
+    let mut original = ResponseItemEnvelope {
+        item: from_value(json!({
+            "type": "function_call_output", "call_id": "clip", "output": [audio]
+        }))
+        .unwrap(),
+        metadata: Some(CodexHarnessMetadata {
+            history_truncation_token_limit: Some(13_000),
+            ..Default::default()
+        }),
+    };
+    let policy = TruncationPolicy::Tokens(13_000);
+    let mut fresh = ContextManager::default();
+    fresh.record_annotated_items(std::slice::from_mut(&mut original), policy);
+    let mut resumed = ContextManager::default();
+    resumed.replay_annotated_item(&original, policy);
+
+    assert_eq!(raw_items(&resumed), raw_items(&fresh));
+    let ResponseItem::FunctionCallOutput { output, .. } = &resumed.annotated_items()[0].item else {
+        panic!("expected function call output");
+    };
+    assert_eq!(
+        output.body,
+        FunctionCallOutputBody::ContentItems(vec![FunctionCallOutputContentItem::InputText {
+            text: "[omitted 1 audio items ...]".to_string(),
+        }])
+    );
 }
 
 #[test]

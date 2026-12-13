@@ -440,10 +440,12 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             submit_pending_steers_after_interrupt: false,
             current_collaboration_mode: chat.current_collaboration_mode.clone(),
             active_collaboration_mask: chat.active_collaboration_mask.clone(),
+            effort_before_persistent: chat.effort_before_persistent.clone(),
             plan_mode_reasoning_effort: chat.config.plan_mode_reasoning_effort.clone(),
             status_surface_overrides: StatusSurfaceOverrides::default(),
             task_running: false,
             agent_turn_running: false,
+            input_turn_id: None,
         }),
         ThreadInputStateRestoreMode {
             preserve_in_flight_turn: true,
@@ -946,6 +948,43 @@ async fn esc_interrupt_sends_all_pending_steers_immediately_and_keeps_existing_d
             .iter()
             .any(|cell| lines_to_single_string(cell).contains("second pending steer"))
     );
+}
+
+#[tokio::test]
+async fn interrupted_steer_precedes_queued_follow_ups_after_parking() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    handle_turn_started(&mut chat, "turn-1");
+    chat.input_queue.pending_steers.push_back(PendingSteer {
+        admitted_turn_id: Some("turn-1".into()),
+        ..pending_steer("retry the steer")
+    });
+    assert!(chat.queue_user_message("queued follow-up".into()));
+    chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    next_interrupt_op(&mut op_rx);
+
+    chat.park_view(crate::backend_id::BackendId::new().thread(thread_id));
+    handle_turn_interrupted(&mut chat, "turn-1");
+    assert_no_submit_op(&mut op_rx);
+    assert_eq!(
+        chat.queued_user_message_texts(),
+        ["retry the steer", "queued follow-up"]
+    );
+
+    chat.view_id().set_parked_key(/*key*/ None);
+    assert!(chat.maybe_send_next_queued_input());
+    let Op::UserTurn { items, .. } = next_submit_op(&mut op_rx) else {
+        unreachable!("expected the resumed editor to submit the steer");
+    };
+    assert_eq!(
+        items,
+        [UserInput::Text {
+            text: "retry the steer".into(),
+            text_elements: Vec::new(),
+        }]
+    );
+    assert_eq!(chat.queued_user_message_texts(), ["queued follow-up"]);
 }
 
 #[tokio::test]

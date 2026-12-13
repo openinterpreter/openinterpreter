@@ -186,7 +186,7 @@ fn paste_burst_expired_before_tab_still_queues() {
 fn paste_burst_modified_queue_binding_still_dispatches() {
     let (mut composer, _rx) = new_test_composer();
     composer.set_task_running(/*running*/ true);
-    composer.queue_keys = vec![key_hint::ctrl(KeyCode::Char('q'))];
+    composer.keymap.composer.queue = vec![key_hint::ctrl(KeyCode::Char('q'))];
     composer.handle_input_basic_with_time(KeyEvent::from(KeyCode::Char('x')), Instant::now());
 
     let (result, _) =
@@ -226,7 +226,7 @@ fn pasting_filepath_attaches_image() {
     assert_eq!(std::fs::read(attachment).unwrap(), expected);
     let next = composer
         .app_event_tx
-        .new_scope(composer.app_event_tx.app_event_tx.clone());
+        .new_scope(composer.app_event_tx.channel());
     drop(composer);
     assert_eq!(std::fs::read(attachment).unwrap(), expected);
     next.pasted_images.clear();

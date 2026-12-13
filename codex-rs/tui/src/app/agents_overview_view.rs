@@ -28,6 +28,7 @@ use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::ShortcutHint;
 use crate::key_hint::is_plain_text_key_event;
 use crate::keymap::AgentsKeymap;
+use crate::keymap::KeymapActionId;
 use crate::keymap::KeymapContext;
 use crate::keymap::KeymapContextSet;
 use crate::keymap::ListAction;
@@ -126,7 +127,10 @@ pub(super) struct AgentsOverviewRow {
 }
 
 pub(super) fn display_title(thread: &Thread) -> &str {
-    let title = thread.name.as_deref().unwrap_or(&thread.preview);
+    task_title(thread.name.as_deref().unwrap_or(&thread.preview))
+}
+
+fn task_title(title: &str) -> &str {
     title.trim().lines().next().unwrap_or("Untitled task")
 }
 
@@ -181,6 +185,7 @@ pub(super) struct AgentsOverviewViewState {
     filter_hits: Vec<(usize, Rect)>,
     workspace_groups: WorkspaceGroups,
     row_hits: Vec<(RowTarget, Rect)>,
+    pub(super) rendered_threads: Vec<crate::backend_id::ThreadKey>,
     // The two layout regions from the last frame. A key can switch views
     // and another can page the destination before the next frame.
     list_area: Rect,
@@ -264,6 +269,12 @@ impl AgentsOverviewViewState {
         self.searching = false;
     }
 
+    fn includes_status(&self, group: AgentsOverviewGroup) -> bool {
+        command_center::TASK_FILTERS[self.status_filter]
+            .1
+            .is_none_or(|filter| filter == group)
+    }
+
     fn includes_row(&self, row: &AgentsOverviewRow) -> bool {
         row.search_id.is_none()
             || row.search_id == self.history.as_ref().map(|search| search.id)
@@ -288,8 +299,18 @@ impl AgentsOverviewViewState {
 }
 const DOT_SLOT_START: usize = usize::MAX - 1;
 
+#[derive(Clone)]
+pub(super) struct StartingTask {
+    pub(super) name: String,
+    pub(super) started_at: Instant,
+    pub(super) cwd: PathBuf,
+}
+
+#[derive(Clone)]
 pub(super) struct AgentsOverviewView {
     pub(super) dock_motion: Option<(crate::motion::MotionMode, crate::tui::FrameRequester)>,
+    /// Only the draft's copy shows a starting task. It has no thread ID or actions yet.
+    pub(super) starting_task: Option<StartingTask>,
     /// Some when shown beside the conversation. The value records keyboard focus.
     pub(super) dock_focused: Option<bool>,
     pub(super) hint_focus: crate::footer_hint::HintFocus,
@@ -370,6 +391,7 @@ impl AgentsOverviewView {
         }
         let mut view = Self {
             dock_motion: None,
+            starting_task: None,
             dock_focused: None,
             hint_focus: crate::footer_hint::HintFocus::Active,
             hosted_in_dock: false,
@@ -387,11 +409,33 @@ impl AgentsOverviewView {
             selected,
             state,
             app_event_tx,
-            keymap: keymap.list,
-            agents_keymap: keymap.agents,
+            keymap: keymap.list.clone(),
+            agents_keymap: keymap.agents.clone(),
             center_shortcut_keys,
             worktrees_enabled,
         };
+        // Add Command Center aliases to this view's list, respecting remaps and chord prefixes.
+        let workspace = KeymapContextSet::default().with_command_center_navigation();
+        let keymap = &view.editor_keymap;
+        for (action, bindings, ch) in [
+            ("jump_top", &mut view.keymap.jump_top, 'g'),
+            ("jump_bottom", &mut view.keymap.jump_bottom, 'G'),
+        ] {
+            let id = KeymapActionId {
+                context: KeymapContext::List,
+                action,
+            };
+            let key = KeyCode::Char(ch).into();
+            if keymap.chords.configured_specs(id).is_none()
+                && !view.center_shortcut_keys.is_pressed(key)
+                && !keymap.has_single_binding(key, workspace)
+                && !keymap.app.select_transcript.is_pressed(key)
+            {
+                let binding = crate::key_hint::KeyBinding::from_event(key);
+                bindings.insert(0, binding);
+                view.center_shortcut_keys.push(binding);
+            }
+        }
         if selected_thread_id.is_none() && view.state().show_more_selected {
             view.selected = usize::MAX;
         }
@@ -604,7 +648,19 @@ impl AgentsOverviewView {
             state.wheel_scrolled = false;
             state.selected_search_thread = None;
             edit(&mut state.search);
+            let starts = state
+                .history
+                .as_mut()
+                .filter(|search| {
+                    !search.failed
+                        && search.archive_changes.is_empty()
+                        && search.changed_receipts.is_empty()
+                })
+                .map(|search| std::mem::take(&mut search.starts));
             state.restart_history_search();
+            if let (Some(search), Some(starts)) = (&mut state.history, starts) {
+                search.starts = starts;
+            }
         }
         drop(state);
         if searching {
@@ -759,6 +815,14 @@ impl AgentsOverviewView {
 }
 
 impl BottomPaneView for AgentsOverviewView {
+    fn cancel_vim_count(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .input
+            .cancel_vim_count();
+    }
+
     fn view_id(&self) -> Option<&'static str> {
         Some(AGENTS_OVERVIEW_VIEW_ID)
     }

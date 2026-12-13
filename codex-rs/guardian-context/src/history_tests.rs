@@ -134,18 +134,198 @@ fn byte_limits_are_independent_and_oversized_items_do_not_clear_history() {
     let oversized = "x".repeat(MAX_BYTES_PER_KIND);
     history.record(&message(&oversized).into());
     history.record(&tool(&oversized).into());
-    history.record(
-        &ResponseItem::Reasoning {
-            id: None,
-            summary: Vec::new(),
-            // Serialization omits this content, but retention must still count it.
-            content: Some(vec![ReasoningItemContent::Text { text: oversized }]),
-            encrypted_content: None,
-            internal_chat_message_metadata_passthrough: None,
-        }
-        .into(),
-    );
+    let mut reasoning = ResponseItemEnvelope::new(ResponseItem::Reasoning {
+        id: None,
+        summary: Vec::new(),
+        // Serialization omits this content, but retention must still count it.
+        content: Some(vec![ReasoningItemContent::Text { text: oversized }]),
+        encrypted_content: Some("opaque".to_owned()),
+        internal_chat_message_metadata_passthrough: None,
+    });
+    history.record(&reasoning);
+    reasoning.item.clear_encrypted_content();
+    history.record(&reasoning);
     assert_eq!(history.items().collect::<Vec<_>>(), vec![&keep, &large]);
+}
+
+#[test]
+fn reasoning_projection_preserves_checkpoint_provenance_and_review_inputs() {
+    let legacy: GuardianHistoryCheckpoint = serde_json::from_value(json!([
+        message("Check the build."),
+        {
+            "type": "reasoning", "id": "rs_item042",
+            "id_allocation": {"prefix": "rs", "salt": "item", "ordinal": 9, "value": 42},
+            "summary": [{"type": "summary_text", "text": "Check the logs."}],
+            "content": [
+                {"type": "reasoning_text", "text": "Read the build log."},
+                {"type": "text", "text": "Look for failures."}
+            ],
+            "encrypted_content": "parent ciphertext",
+            "internal_chat_message_metadata_passthrough": {"turn_id": "turn-1"},
+            "guardian_metadata": {"history_sequence": 7}
+        },
+        {"type": "reasoning", "id": "rs_empty", "summary": [], "encrypted_content": "parent ciphertext"},
+        {
+            "type": "function_call", "name": "check", "arguments": "{}",
+            "call_id": "call", "encrypted_content": "tool ciphertext"
+        }
+    ])).unwrap();
+    let mut history = TranscriptHistory::default();
+    history.reset(&legacy.0);
+    let mut expected = legacy.clone();
+    for entry in &mut expected.0 {
+        if let ResponseItem::Reasoning {
+            encrypted_content, ..
+        } = &mut entry.item
+        {
+            *encrypted_content = None;
+        }
+    }
+    let projected = history.checkpoint();
+    assert_eq!(projected, expected);
+    let wire = serde_json::to_value(projected).unwrap();
+    // ResponseItemId equality only compares wire IDs.
+    assert_eq!(wire[1]["id_allocation"]["ordinal"], 9);
+    let checkpoint: GuardianHistoryCheckpoint = serde_json::from_value(wire).unwrap();
+    assert_eq!(checkpoint, expected);
+    let mut restored = TranscriptHistory::default();
+    restored.reset(&checkpoint.0);
+
+    let original = legacy
+        .0
+        .into_iter()
+        .map(|entry| entry.item)
+        .collect::<Vec<_>>();
+    for mut profile in [
+        crate::ContextProfile::synchronous(),
+        crate::ContextProfile::asynchronous(),
+    ] {
+        for include_reasoning in [false, true] {
+            profile.transcript.options.include_reasoning = include_reasoning;
+            let prepare = |source: &dyn SectionHistory| {
+                let entries = crate::collect_transcript(source, &profile.transcript);
+                profile
+                    .prepare_transcript(&entries, /*entry_number_offset*/ 0)
+                    .items
+            };
+            let before = prepare(&original);
+            assert_eq!(prepare(&history), before);
+            assert_eq!(prepare(&restored), before);
+        }
+    }
+}
+
+#[test]
+fn reasoning_uses_projected_bytes_before_and_after_resume() {
+    let user = ResponseItemEnvelope::new(message("Keep this instruction."));
+    let older = ResponseItemEnvelope::new(tool(&"x".repeat(MAX_BYTES_PER_KIND - 8192)));
+    let reasoning = ResponseItemEnvelope::new(ResponseItem::Reasoning {
+        id: None,
+        summary: Vec::new(),
+        content: Some(vec![ReasoningItemContent::ReasoningText {
+            text: "Check the result.".into(),
+        }]),
+        encrypted_content: Some("x".repeat(MAX_BYTES_PER_KIND)),
+        internal_chat_message_metadata_passthrough: None,
+    });
+    let next = ResponseItemEnvelope::new(tool(&"y".repeat(8192)));
+    for budgeting in [ContextBudgeting::Fixed, ContextBudgeting::Elastic] {
+        let mut live = TranscriptHistory::new(/*generation*/ 0, budgeting);
+        live.record(&user);
+        live.record(&older);
+        live.record(&reasoning);
+        assert_eq!(live.items.len(), 3);
+        let encoded = serde_json::to_vec(&live.checkpoint()).unwrap();
+        let checkpoint: GuardianHistoryCheckpoint = serde_json::from_slice(&encoded).unwrap();
+        let mut resumed = TranscriptHistory::new(/*generation*/ 0, budgeting);
+        resumed.reset(&checkpoint.0);
+        assert_eq!(live.items, resumed.items);
+        live.record(&next);
+        resumed.record(&next);
+        assert_eq!(live.items, resumed.items);
+        assert_eq!(
+            live.reviewable_items().collect::<Vec<_>>(),
+            vec![&user, &checkpoint.0[2], &next]
+        );
+    }
+}
+
+#[test]
+fn oversized_inline_audio_keeps_its_evidence_across_review_checkpoints() {
+    let url = "x".repeat(MAX_BYTES_PER_KIND);
+    let clip = json!({"type":"input_audio", "audio_url":url});
+    let frame = json!({"type":"input_image", "image_url":url});
+    let source = AudioReference::Inline { audio_url: url };
+    let slot = AudioReference::Inline {
+        audio_url: String::new(),
+    };
+    let mut history = TranscriptHistory::default();
+    for item in [
+        json!({"type":"message", "role":"user", "content":[clip]}),
+        json!({"type":"function_call_output", "call_id":"listen", "output":[frame, clip]}),
+    ] {
+        let mut original = ResponseItemEnvelope::new(serde_json::from_value(item).unwrap());
+        original
+            .metadata
+            .get_or_insert_default()
+            .inline_audio_transcripts = vec![Some("A recording".into())];
+        history.record(&original);
+        assert_eq!(original.item.audio_references().next(), Some(&source));
+    }
+
+    let encoded = serde_json::to_vec(&history.checkpoint()).unwrap();
+    assert!(encoded.len() < 1024);
+    let checkpoint: GuardianHistoryCheckpoint = serde_json::from_slice(&encoded).unwrap();
+    let mut restored = TranscriptHistory::default();
+    restored.reset(&checkpoint.0);
+    assert_eq!(restored.reviewable_items().count(), 2);
+    for entry in restored.reviewable_items() {
+        assert_eq!(entry.item.audio_references().next(), Some(&slot));
+        assert_eq!(
+            entry.metadata.as_ref().unwrap().inline_audio_transcripts,
+            vec![Some("A recording".into())]
+        );
+    }
+}
+
+#[test]
+fn review_projection_keeps_small_frames_and_captions_in_place() {
+    let frame = json!({"type":"input_image", "image_url":"data:image/png;base64,AA=="});
+    let caption = json!({"type":"input_text", "text":"Before the recording"});
+    let clip = json!({"type":"input_audio", "audio_url":"data:audio/wav;base64,AA=="});
+    let slot = json!({"type":"input_audio", "audio_url":""});
+    let file = json!({"type":"input_audio", "file_id":"file_speech"});
+    let mut history = TranscriptHistory::default();
+    let mut expected = Vec::new();
+    for (mut value, field) in [
+        (json!({"type":"message", "role":"user"}), "content"),
+        (
+            json!({"type":"function_call_output", "call_id":"listen", "name":"recording"}),
+            "output",
+        ),
+        (
+            json!({"type":"custom_tool_call_output", "call_id":"watch"}),
+            "output",
+        ),
+    ] {
+        value[field] = json!([frame, caption, clip, file, clip]);
+        let mut envelope =
+            ResponseItemEnvelope::new(serde_json::from_value(value.clone()).unwrap());
+        envelope
+            .metadata
+            .get_or_insert_default()
+            .inline_audio_transcripts = vec![Some("First".into()), Some("Second".into())];
+        history.record(&envelope);
+        value[field] = json!([frame, caption, slot, file, slot]);
+        expected.push(ResponseItemEnvelope {
+            item: serde_json::from_value(value).unwrap(),
+            metadata: envelope.metadata,
+        });
+    }
+    assert_eq!(
+        history.reviewable_items().collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
 }
 
 #[test]

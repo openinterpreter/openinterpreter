@@ -169,15 +169,17 @@ impl ChatComposer {
             return (InputResult::None, false);
         }
 
-        if Self::is_history_search_key(&key_event, &self.history_search_previous_keys)
+        if Self::is_history_search_key(&key_event, &self.keymap.composer.history_search_previous)
             || matches!(key_event.code, KeyCode::Up)
         {
             let result = self.history_search_in_direction(HistorySearchDirection::Older);
             return (result, true);
         }
 
-        if Self::is_history_search_forward_key(&key_event, &self.history_search_next_keys)
-            || matches!(key_event.code, KeyCode::Down)
+        if Self::is_history_search_forward_key(
+            &key_event,
+            &self.keymap.composer.history_search_next,
+        ) || matches!(key_event.code, KeyCode::Down)
         {
             let result = self.history_search_in_direction(HistorySearchDirection::Newer);
             return (result, true);
@@ -633,8 +635,10 @@ mod tests {
         assert!(matches!(result, InputResult::Submitted { .. }));
 
         let mut keymap = RuntimeKeymap::defaults();
-        keymap.vim_normal.move_up = vec![key_hint::plain(KeyCode::F(2))];
-        keymap.vim_normal.move_down = vec![key_hint::plain(KeyCode::F(3))];
+        std::sync::Arc::make_mut(&mut keymap.vim_normal).move_up =
+            vec![key_hint::plain(KeyCode::F(2))];
+        std::sync::Arc::make_mut(&mut keymap.vim_normal).move_down =
+            vec![key_hint::plain(KeyCode::F(3))];
         composer.set_keymap_bindings(&keymap);
         composer.set_vim_enabled(/*enabled*/ true);
 
@@ -852,7 +856,9 @@ mod tests {
             .record_local_submission(HistoryEntry::new("git status".to_string()));
         composer.set_vim_enabled(/*enabled*/ true);
         let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-        keymap.vim_normal.redo.clear();
+        std::sync::Arc::make_mut(&mut keymap.vim_normal)
+            .redo
+            .clear();
         composer.set_keymap_bindings(&keymap);
 
         let _ = composer.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));

@@ -275,6 +275,16 @@ impl Hooks {
         .is_some()
     }
 
+    /// Whether any matching PreToolUse handler can block or rewrite a call.
+    pub fn has_blocking_pre_tool_use(&self, names: &[&str]) -> bool {
+        crate::engine::dispatcher::matching_handlers(
+            &self.engine.handlers,
+            HookEventName::PreToolUse,
+            names,
+        )
+        .any(ConfiguredHandler::can_apply_control_effects)
+    }
+
     pub fn preview_post_tool_use(
         &self,
         request: &PostToolUseRequest,
@@ -376,6 +386,11 @@ impl Hooks {
             .filter(|handler| handler.event_name == event)
             .map(ConfiguredHandler::execution_mode)
             .min_by_key(|mode| matches!(mode, HookExecutionMode::Async))
+    }
+
+    /// Includes queued hooks and hooks that have not yet published their results.
+    pub fn has_pending_async_tasks(&self) -> bool {
+        self.engine.command_runtime.has_pending_tasks()
     }
 
     /// Run a hook task independently of the turn, but abort and join it at session shutdown.

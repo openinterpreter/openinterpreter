@@ -447,6 +447,7 @@ async fn finalize_and_complete(
                 codex_rollout_budget_units: None,
             }),
             usage_metadata: None,
+            engine_timing: None,
             reasoning_removals: None,
             end_turn: None,
         }))
@@ -674,6 +675,7 @@ mod tests {
             ResponseEvent::Completed {
                 response_id: _,
                 token_usage: None,
+                engine_timing: None,
                 ..
             }
         ));

@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -13,6 +12,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::SleepFuture;
+use codex_core::SleepRequest;
 use codex_core::TimeProvider;
 use codex_core::TurnInputRequest;
 use codex_core::config::CurrentTimeReminderConfig;
@@ -32,6 +32,7 @@ use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
+use core_test_support::responses::ev_custom_tool_call;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
@@ -45,6 +46,8 @@ use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use test_case::test_case;
+
+use super::code_mode::custom_tool_output_last_non_empty_text;
 
 const FIRST_REMINDER: &str =
     "<current_time_reminder>It is 2026-06-17 17:34:15 UTC.</current_time_reminder>";
@@ -66,6 +69,45 @@ enum ClockSetup {
     ModelTools,
     ExplicitlyDisabled,
     RequiredOff,
+}
+
+/// Each clock read advances one minute, including reads within a turn.
+pub(super) fn test_codex_with_advancing_clock() -> core_test_support::test_codex::TestCodexBuilder {
+    test_codex()
+        .with_config(|config| {
+            enable_current_time_reminder(config, /*interval*/ 0, CurrentTimeSource::External);
+        })
+        .with_external_time_provider(Arc::new(TestTimeProvider::default()))
+}
+
+/// Advance only on sleep, so extra reads cannot move a request across a deadline.
+pub(super) fn with_sleep_clock(
+    builder: core_test_support::test_codex::TestCodexBuilder,
+) -> core_test_support::test_codex::TestCodexBuilder {
+    builder
+        .with_config(|config| {
+            enable_current_time_reminder(config, /*interval*/ 60, CurrentTimeSource::External);
+            config
+                .current_time_reminder
+                .as_mut()
+                .expect("test clock")
+                .sleep_tool = true;
+        })
+        .with_external_time_provider(Arc::new(TestTimeProvider {
+            step_seconds: 0,
+            ..Default::default()
+        }))
+}
+
+pub(super) fn persistent_deadlines(request: &ResponsesRequest) -> Vec<String> {
+    request
+        .message_input_texts("developer")
+        .into_iter()
+        .filter_map(|text| {
+            let (_, deadline) = text.split_once("Finish by ")?;
+            Some(deadline.split_once(" UTC.")?.0.to_owned())
+        })
+        .collect()
 }
 
 /// Keep the environment date stable across turns without enabling time reminders.
@@ -119,9 +161,13 @@ impl TimeProvider for TestTimeProvider {
         Ok(DateTime::<Utc>::from_timestamp(timestamp, 0).expect("test timestamp should be valid"))
     }
 
-    fn sleep(&self, _thread_id: ThreadId, duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, request: SleepRequest) -> SleepFuture<'_> {
         self.sleep_seconds
-            .store(duration.as_secs(), Ordering::Relaxed);
+            .store(request.duration.as_secs(), Ordering::Relaxed);
+        self.current_time.fetch_add(
+            i64::try_from(request.duration.as_secs()).expect("test sleep fits in seconds"),
+            Ordering::Relaxed,
+        );
         Box::pin(async { Ok(()) })
     }
 }
@@ -133,7 +179,7 @@ impl TimeProvider for FailingTimeProvider {
         Err(anyhow!("test clock unavailable"))
     }
 
-    fn sleep(&self, _thread_id: ThreadId, _duration: Duration) -> SleepFuture<'_> {
+    fn sleep(&self, _: SleepRequest) -> SleepFuture<'_> {
         Box::pin(async { Err(anyhow!("test clock unavailable")) })
     }
 }
@@ -909,6 +955,62 @@ async fn current_time_tool_returns_the_latest_time() -> Result<()> {
         Some("It is 2026-06-17 17:35:15 UTC.".to_string())
     );
 
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn current_time_tool_is_discoverable_in_code_mode() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const CALL_ID: &str = "current-time";
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_custom_tool_call(
+                    CALL_ID,
+                    "exec",
+                    r#"
+const clock = ALL_TOOLS.find(({name}) => name === "clock__curr_time");
+text((await tools[clock.name]({})).current_time);
+"#,
+                ),
+                ev_completed("resp-1"),
+            ]),
+            sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+        ],
+    )
+    .await;
+    let test = test_codex_with_fixed_clock()
+        .with_model("gpt-5.4")
+        .with_config(|config| {
+            enable_current_time_reminder(
+                config,
+                /*interval*/ 3_000,
+                CurrentTimeSource::External,
+            );
+            config
+                .features
+                .enable(Feature::CodeModeOnly)
+                .expect("enable Code Mode Only");
+            config
+                .features
+                .enable(Feature::DeferCurrentTimeTool)
+                .expect("defer the current-time tool");
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    test.submit_turn("check the current time").await?;
+
+    let requests = responses.requests();
+    assert!(!requests[0].body_contains_text("clock__curr_time"));
+    assert_eq!(
+        custom_tool_output_last_non_empty_text(&requests[1], CALL_ID).as_deref(),
+        Some("2026-06-17 17:34:15 UTC")
+    );
     Ok(())
 }
 

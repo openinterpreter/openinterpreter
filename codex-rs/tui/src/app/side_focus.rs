@@ -1,5 +1,4 @@
-//! Composer and side-conversation focus shortcuts. Thread selection replaces the widget
-//! immediately, but Park and Finish transfer transcript views through the app event queue.
+//! Composer and side-conversation focus shortcuts.
 
 use super::sidebar::PaneFocus;
 use super::sidebar::SidebarContent;
@@ -59,8 +58,9 @@ impl App {
         if pane.creation.is_none()
             && let Some(parent) = parent
         {
-            if self.primary_thread_id == Some(parent) {
-                pane.sync_agent_rows(&self.threads.agent_navigation);
+            let view = self.thread_views.current();
+            if view.root_thread_id() == Some(parent) {
+                pane.sync_agent_rows(self.threads.agents.get(view.task_root));
                 if pane.agents.rows.iter().any(|agent| !agent.selectable) {
                     self.refresh_agent_picker_threads(server, parent);
                 }
@@ -182,6 +182,7 @@ impl App {
         match tab {
             SidebarTab::Chat(id) => sidebar_close::request(self, tui, server, id, CloseTab).await,
             SidebarTab::Document(_) | SidebarTab::Subagents => {
+                let closing_focus = self.focused_pane();
                 if tab == SidebarTab::Subagents
                     && let Some((parent, agent)) = self.docked_agent()
                     && self.current_displayed_thread_id() == Some(agent)
@@ -190,24 +191,29 @@ impl App {
                     if self.current_displayed_thread_id() != Some(parent) {
                         return Ok(());
                     }
-                    self.focus_returned_parent_composer(parent).await?;
+                    if self.has_sidebar_link_history() {
+                        self.surface_pending_inactive_thread_interactive_requests()
+                            .await?;
+                    } else {
+                        self.focus_returned_parent_composer(parent).await?;
+                    }
                 }
-                if tab == SidebarTab::Subagents
-                    && let Some(agent) = self.sidebar().and_then(|pane| pane.agents.detail)
-                {
-                    self.threads.side_companions.remove(&agent);
-                }
-                let pane = self.sidebar_mut();
                 let active = match tab {
                     SidebarTab::Document(id) => {
+                        let pane = self.sidebar_mut();
                         let active = pane.visible_content() == Some(SidebarContent::Document(id));
                         pane.remove_document(id);
                         active
                     }
-                    SidebarTab::Subagents => pane.close_agents(),
+                    SidebarTab::Subagents => self.close_sidebar_agent(),
                     SidebarTab::Chat(_) => unreachable!(),
                 };
-                if active {
+                if active
+                    && !self
+                        .return_from_sidebar_link(tui, server, closing_focus)
+                        .await?
+                {
+                    let pane = self.sidebar_mut();
                     if let Some(previous) = pane.recent_tab(/*excluding*/ None) {
                         self.zoomed_thread = None;
                         self.sidebar_mut()
@@ -447,16 +453,12 @@ impl App {
         {
             let result = self.select_agent_thread(tui, app_server, child).await;
             if result.is_ok() && self.current_displayed_thread_id() == Some(child) {
-                if let Some(parent) = previous_thread
-                    && let Some(view) = self.thread_views.get_including_voice_mut(
-                        self.thread_view_key(parent),
-                        &mut self.background_voice,
-                    )
-                {
-                    view.cancel_browsing(/*overlay*/ None);
-                    clear_transcript_interaction(&mut view.transcript_view, &view.transcript_cells);
+                if let Some(pane) = self.threads.sidebars.get_mut(&previous_thread) {
+                    pane.agents.pending_link = None;
                 }
-                self.cancel_pending_key_chord();
+                if let Some(parent) = previous_thread {
+                    self.focus_parent_after_switch(parent);
+                }
             }
             result
         } else if sidebar && child.is_none() {
@@ -513,21 +515,26 @@ impl App {
             pane.agents.pending_link = None;
         }
         self.cancel_transcript_browsing(tui);
-        let thread_view = self.thread_views.current_mut();
-        clear_transcript_interaction(
-            &mut thread_view.transcript_view,
-            &thread_view.transcript_cells,
-        );
+        let current = self.thread_views.current_mut();
+        clear_transcript_interaction(&mut current.transcript_view, &current.transcript_cells);
+        self.cancel_pending_key_chord();
+    }
+
+    fn focus_parent_after_switch(&mut self, parent: ThreadId) {
+        if let Some(thread) = self.view_for_thread_mut(parent) {
+            thread.cancel_browsing(/*overlay*/ None);
+            let view = thread
+                .before_replay
+                .as_mut()
+                .unwrap_or(&mut thread.transcript_view);
+            view.set_highlight(/*index*/ None);
+            clear_transcript_interaction(view, &thread.transcript_cells);
+        }
         self.cancel_pending_key_chord();
     }
 
     pub(super) async fn focus_returned_parent_composer(&mut self, parent: ThreadId) -> Result<()> {
-        // Finish will restore this view. The live transcript still belongs to the child.
-        if let Some(companion) = self.threads.side_companions.get_mut(&parent) {
-            companion.view.set_highlight(/*index*/ None);
-            clear_transcript_interaction(&mut companion.view, &companion.cells);
-        }
-        self.cancel_pending_key_chord();
+        self.focus_parent_after_switch(parent);
         self.surface_pending_inactive_thread_interactive_requests()
             .await
     }

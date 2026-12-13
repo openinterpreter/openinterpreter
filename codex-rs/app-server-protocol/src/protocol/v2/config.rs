@@ -541,6 +541,8 @@ pub struct OtelToolResultLogConfig {
 #[ts(export_to = "v2/", rename_all = "kebab-case")]
 pub enum OtelExporter {
     None,
+    /// Binary OTLP/HTTP to the managed inference gateway using its saved OAuth login.
+    Gateway,
     Statsig,
     OtlpHttp {
         endpoint: String,
@@ -774,6 +776,14 @@ pub enum ConfiguredHookHandler {
         #[serde(rename = "onFailure")]
         #[ts(rename = "onFailure")]
         on_failure: Option<ConfiguredHookFailurePolicy>,
+        /// Request authoritative workspace roots in supported hook events.
+        #[serde(
+            default,
+            rename = "includeWorkspaceRoots",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        #[ts(rename = "includeWorkspaceRoots")]
+        include_workspace_roots: bool,
         /// Approximate token threshold for spilling this hook's `additionalContext` to disk.
         /// `null` uses 2,500 tokens; `0` disables spilling for this hook. The threshold is
         /// evaluated against the original context; a spilled preview also includes recovery
@@ -797,6 +807,14 @@ pub enum ConfiguredHookHandler {
         #[serde(rename = "onFailure")]
         #[ts(rename = "onFailure")]
         on_failure: Option<ConfiguredHookFailurePolicy>,
+        /// Request authoritative workspace roots in supported hook events.
+        #[serde(
+            default,
+            rename = "includeWorkspaceRoots",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        #[ts(rename = "includeWorkspaceRoots")]
+        include_workspace_roots: bool,
         /// Approximate token threshold for spilling plaintext `additionalContext` to disk.
         /// Defaults to 2,500. For MCP hooks, `0` and values above 10,000
         /// trigger a warning and use 10,000. Command hooks can disable spilling

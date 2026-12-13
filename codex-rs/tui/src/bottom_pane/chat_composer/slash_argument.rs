@@ -41,7 +41,7 @@ pub(super) fn choices(command: SlashCommand) -> &'static [&'static str] {
         SlashCommand::Usage => &["daily", "weekly", "cumulative"],
         SlashCommand::Voice => &["settings", "mute", "stop"],
         SlashCommand::Keymap => &["debug"],
-        SlashCommand::Goal => &["clear", "edit", "pause", "resume"],
+        SlashCommand::Goal => crate::bottom_pane::slash_commands::GOAL_CONTROLS,
         SlashCommand::Mcp => &["verbose", "login"],
         SlashCommand::Pets => &["off"],
         _ => &[],
@@ -134,6 +134,9 @@ impl ChatComposer {
         let SlashCommandItem::Builtin(command) = self.slash_input().command(name)? else {
             return None;
         };
+        if command == SlashCommand::Goal && !self.goal_command_enabled {
+            return None;
+        }
         if !builtins_for_input(self.builtin_command_flags())
             .iter()
             .any(|(_, visible)| *visible == command)
@@ -162,7 +165,11 @@ impl ChatComposer {
             return None;
         }
         match self.popups.restricted_input_mode {
-            Some(RestrictedInputMode::Disconnected | RestrictedInputMode::DraftHandoff) => {
+            Some(
+                RestrictedInputMode::Disconnected
+                | RestrictedInputMode::DraftHandoff
+                | RestrictedInputMode::CloudHandoff,
+            ) => {
                 return None;
             }
             Some(RestrictedInputMode::UnavailableThread)
@@ -231,7 +238,7 @@ impl ChatComposer {
     }
 
     pub(super) fn handle_slash_argument_key(&mut self, key: KeyEvent) -> (InputResult, bool) {
-        if self.submit_keys.is_pressed(key) {
+        if self.keymap.composer.submit.is_pressed(key) {
             return self.handle_key_event_without_popup(key);
         }
         let ActivePopup::Argument(popup) = &mut self.popups.active else {

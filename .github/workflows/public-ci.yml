@@ -25,8 +25,12 @@ jobs:
           persist-credentials: false
       - name: Check declared upstream changes
         env:
-          FORK_DELTA_BASE: 224bfd2556b0baeed9f9a739ae8ec001951a2075
+          FORK_DELTA_BASE: 640a5d9e2442628656617620ff45059c2c2aacc2
         run: python3 .github/scripts/check-fork-delta.py
+      - name: Report user-visible upstream product name
+        run: |
+          python3 -m unittest discover -s .github/scripts -p 'test_check_user_visible_brand.py'
+          python3 .github/scripts/check-user-visible-brand.py
       - name: Validate workflow YAML
         run: |
           ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |path| YAML.safe_load_file(path, aliases: true) }'

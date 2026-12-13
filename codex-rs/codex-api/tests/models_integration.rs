@@ -140,6 +140,7 @@ async fn models_client_hits_models_endpoint() {
             available_access_programs: None,
             upgrade: None,
             model_messages: None,
+            skill_catalog_layout: None,
             include_skills_usage_instructions: false,
             include_plugin_usage_instructions: false,
             include_apps_usage_instructions: false,
@@ -175,6 +176,7 @@ async fn models_client_hits_models_endpoint() {
             multi_agent_tools_in_code_mode: None,
             code_mode_all_tools_schema: None,
             compress_skill_paths: None,
+            pathless_host_skills: Some(true),
         }],
     };
 
@@ -210,6 +212,7 @@ async fn models_client_hits_models_endpoint() {
     assert_eq!(models[0].slug, "gpt-test");
     assert!(models[0].node_repl_auto_review_required);
     assert!(models[0].node_repl_disabled);
+    assert_eq!(models[0].pathless_host_skills, Some(true));
 
     let received = server
         .received_requests()

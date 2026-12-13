@@ -4,6 +4,7 @@
 //! between user and agent.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::Mul;
@@ -1310,6 +1311,10 @@ pub struct WritableRoot {
     /// By construction, these subpaths are all under `root`.
     pub read_only_subpaths: Vec<AbsolutePathBuf>,
 
+    /// Entries protected from replacement in their physical and root-local spellings.
+    #[schemars(skip)]
+    pub protected_entries: BTreeSet<AbsolutePathBuf>,
+
     /// Workspace metadata path names that must not be created or replaced under
     /// `root` unless the policy grants an explicit write rule for that metadata
     /// path.
@@ -1330,7 +1335,11 @@ impl WritableRoot {
             }
         }
 
-        !self.path_contains_protected_metadata_name(path)
+        !self
+            .protected_entries
+            .iter()
+            .any(|entry| entry.as_path() == path)
+            && !self.path_contains_protected_metadata_name(path)
     }
 
     fn path_contains_protected_metadata_name(&self, path: &Path) -> bool {
@@ -1501,6 +1510,7 @@ impl SandboxPolicy {
                                 protect_missing_dot_codex,
                             ),
                             protected_metadata_names: Vec::new(),
+                            protected_entries: BTreeSet::new(),
                             root: writable_root,
                         }
                     })
@@ -2086,6 +2096,7 @@ pub enum CodexErrorInfo {
     ApiKeySpendLimitExceeded,
     ProjectSpendLimitExceeded,
     OrganizationSpendLimitExceeded,
+    GatewaySpendLimitExceeded,
     RateLimitExceeded,
     FlexUnavailable,
     ServerOverloaded,
@@ -2136,6 +2147,7 @@ impl CodexErrorInfo {
                 | Self::ApiKeySpendLimitExceeded
                 | Self::ProjectSpendLimitExceeded
                 | Self::OrganizationSpendLimitExceeded
+                | Self::GatewaySpendLimitExceeded
         )
     }
 
@@ -2149,6 +2161,7 @@ impl CodexErrorInfo {
             | Self::ApiKeySpendLimitExceeded
             | Self::ProjectSpendLimitExceeded
             | Self::OrganizationSpendLimitExceeded
+            | Self::GatewaySpendLimitExceeded
             | Self::RateLimitExceeded
             | Self::FlexUnavailable
             | Self::ServerOverloaded
@@ -2200,6 +2213,29 @@ pub struct GuardianResponseAttribution {
     /// Whether Core received an incomplete-response error with usage.
     #[serde(default)]
     pub incomplete_error: bool,
+}
+
+/// Response-scoped duration aggregates computed by Rust Responses on local clocks.
+/// This boundary is upstream of ChatGPT delivery and is not an exact harness residual.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineTiming {
+    pub version: u32,
+    pub complete: bool,
+    pub boundary: InferenceTimingBoundary,
+    #[serde(alias = "num_engine_calls")]
+    pub num_engine_calls: u32,
+    #[serde(alias = "engine_service_ttft_ms")]
+    pub engine_service_ttft_ms: Option<f64>,
+    #[serde(alias = "engine_service_sampling_ms")]
+    pub engine_service_sampling_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceTimingBoundary {
+    FirstOutputTextOrRefusal,
+    ResponseEnd,
 }
 
 /// Exact usage and metadata reported by one upstream Responses API completion.

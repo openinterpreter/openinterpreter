@@ -22,7 +22,6 @@ use crate::context::ModelSwitchInstructions;
 use crate::context::is_guardian_context_message;
 use crate::context::world_state::PersistentModeState;
 use crate::context::world_state::WorldState;
-use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context::world_state::WorldStateUpdate;
 use crate::context_manager::normalize;
@@ -72,9 +71,11 @@ use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::WorldStateItem;
 use codex_thread_context_ids::ThreadContextIds;
+use codex_utils_audio::estimate_inline_audio_context_tokens;
 use codex_utils_audio::estimate_tool_audio_tokens;
 use codex_utils_cache::BlockingLruCache;
 use codex_utils_cache::sha1_digest;
+use codex_utils_image::parse_base64_image_data_url;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::approx_bytes_for_tokens;
 use codex_utils_output_truncation::approx_token_count;
@@ -304,6 +305,7 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
     ) -> Box<dyn Iterator<Item = AudioTranscript<'a>> + Send + 'a> {
         let Some(metadata) = metadata.filter(|meta| {
             !meta.file_audio_transcripts.is_empty()
+                || !meta.inline_audio_transcripts.is_empty()
                 || !meta.omitted_tool_audio_transcripts.is_empty()
         }) else {
             return Box::new(std::iter::empty());
@@ -313,27 +315,48 @@ impl ConversationHistorySnapshot for SharedConversationHistory {
             ResponseItem::FunctionCallOutput { .. } | ResponseItem::CustomToolCallOutput { .. }
         );
         let mut seen_tool_files = BTreeSet::new();
-        let mut reported_tool_omission = false;
-        Box::new(item.file_audio_ids().filter_map(move |file_id| {
-            if self.rejected_audio_file_ids.contains(file_id)
-                || (is_tool_output && !seen_tool_files.insert(file_id))
-            {
-                return None;
-            }
-            let text =
-                if is_tool_output && metadata.omitted_tool_audio_transcripts.contains(file_id) {
-                    if std::mem::replace(&mut reported_tool_omission, true) {
+        let mut reported_omission = false;
+        let mut inline = metadata.inline_audio_transcripts.iter();
+        Box::new(item.audio_references().filter_map(move |audio| {
+            let text = match audio {
+                AudioReference::Inline { .. } => {
+                    let text = inline.next()?.as_deref();
+                    // Standalone outputs can retain a recording without a cache hit.
+                    // Consume its positional slot without reporting a budget omission.
+                    if text.is_none()
+                        && matches!(item, ResponseItem::FunctionCallOutput { call_id: None, .. })
+                    {
                         return None;
                     }
-                    None
-                } else {
-                    Some(metadata.file_audio_transcripts.get(file_id)?.as_ref())
-                };
+                    text
+                }
+                AudioReference::File { file_id } => {
+                    if self.rejected_audio_file_ids.contains(file_id)
+                        || (is_tool_output && !seen_tool_files.insert(file_id))
+                    {
+                        return None;
+                    }
+                    if !is_tool_output {
+                        metadata
+                            .file_audio_transcripts
+                            .get(file_id)
+                            .map(AsRef::as_ref)
+                    } else if metadata.omitted_tool_audio_transcripts.contains(file_id) {
+                        None
+                    } else {
+                        Some(metadata.file_audio_transcripts.get(file_id)?.as_ref())
+                    }
+                }
+            };
+            if text.is_none() && std::mem::replace(&mut reported_omission, true) {
+                return None;
+            }
             match item {
                 ResponseItem::Message { role, .. } if role == "user" => {
-                    Some(AudioTranscript::UserInput {
-                        turn_id: item.turn_id()?,
-                        text: text?,
+                    let turn_id = item.turn_id()?;
+                    Some(match text {
+                        Some(text) => AudioTranscript::UserInput { turn_id, text },
+                        None => AudioTranscript::UnavailableUserInput { turn_id },
                     })
                 }
                 ResponseItem::FunctionCallOutput {
@@ -701,17 +724,14 @@ impl ContextManager {
 
     pub(crate) fn render_input_world_state(
         &self,
-        section: impl WorldStateSection,
+        state: &WorldState,
     ) -> (
         WorldStateSnapshot,
         Vec<WorldStateUpdate>,
         Option<WorldStateItem>,
     ) {
-        let (snapshot, updates) = WorldState::render_section(
-            section,
-            self.world_state_baseline.as_ref(),
-            self.raw_items(),
-        );
+        let (snapshot, updates) =
+            state.render_input(self.world_state_baseline.as_ref(), self.raw_items());
         let rollout_item = self.world_state_item(&snapshot);
         (snapshot, updates, rollout_item)
     }
@@ -1409,11 +1429,7 @@ impl ContextManager {
         // Paired outputs must have a corresponding call; named external outputs stand alone.
         normalize::remove_orphan_outputs(items);
 
-        // strip images when model does not support them
-        normalize::strip_images_when_unsupported(input_modalities, items);
-
-        // strip audio when model does not support it
-        normalize::strip_audio_when_unsupported(input_modalities, items);
+        normalize::strip_unsupported_media(input_modalities, items);
 
         self.last_model_output_item_count = items
             .iter()
@@ -1700,36 +1716,6 @@ fn json_content_bytes(value: &(impl serde::Serialize + ?Sized)) -> i64 {
         .unwrap_or_default()
 }
 
-/// Extracts inline image bytes for the original-detail dimension estimate.
-fn parse_base64_image_data_url(url: &str) -> Option<&str> {
-    if !url
-        .get(.."data:".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
-    {
-        return None;
-    }
-    let comma_index = url.find(',')?;
-    let metadata = &url[..comma_index];
-    let payload = &url[comma_index + 1..];
-    // Parse the media type and parameters without decoding. This keeps the
-    // estimator cheap while ensuring we only apply modality heuristics to
-    // appropriately typed base64 data URLs.
-    let metadata_without_scheme = &metadata["data:".len()..];
-    let mut metadata_parts = metadata_without_scheme.split(';');
-    let mime_type = metadata_parts.next().unwrap_or_default();
-    let has_base64_marker = metadata_parts.any(|part| part.eq_ignore_ascii_case("base64"));
-    if !mime_type
-        .get(.."image/".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-    {
-        return None;
-    }
-    if !has_base64_marker {
-        return None;
-    }
-    Some(payload)
-}
-
 fn estimate_original_image_bytes(image_url: &str) -> Option<i64> {
     let key = sha1_digest(image_url.as_bytes());
     ORIGINAL_IMAGE_ESTIMATE_CACHE.get_or_init(key, || {
@@ -1799,7 +1785,7 @@ fn estimate_audio_reference_bytes(
     audio_durations: &FileAudioDurations,
 ) -> i64 {
     let tokens = match audio {
-        AudioReference::Inline { .. } => estimate_tool_audio_tokens(audio),
+        AudioReference::Inline { audio_url } => estimate_inline_audio_context_tokens(audio_url),
         AudioReference::File { file_id } => audio_durations.tokens(file_id),
     };
     i64::try_from(approx_bytes_for_tokens(tokens)).unwrap_or(i64::MAX)

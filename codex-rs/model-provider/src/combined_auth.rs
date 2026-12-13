@@ -10,13 +10,14 @@ use codex_api::AuthHeadersFuture;
 use codex_api::AuthProvider;
 use codex_api::AuthProviderFuture;
 use codex_api::SharedAuthProvider;
-use codex_model_provider_info::GatewayOAuthDelivery;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::OpenAiDelivery;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use http::HeaderMap;
 use http::HeaderName;
 use http::HeaderValue;
+use http::header::AUTHORIZATION;
 
 pub(crate) async fn compose_auth(
     provider: &ModelProviderInfo,
@@ -34,46 +35,61 @@ pub(crate) async fn compose_auth(
         .as_ref()
         .map_err(|error| CodexErr::InvalidRequest(error.clone()))?;
     let token = manager.resolve_access_token().await?;
-    let (name, value) = gateway_header(config.delivery(), &token)?;
+    let (name, value) = config
+        .delivery()
+        .header(&token)
+        .map_err(CodexErr::InvalidRequest)?;
     resolved.auth = Arc::new(CombinedAuth {
         primary: resolved.auth,
+        openai_header: config
+            .openai_delivery()
+            .map(OpenAiDelivery::header_name)
+            .transpose()
+            .map_err(|reason| {
+                CodexErr::InvalidRequest(format!("gateway_oauth.openai_delivery {reason}"))
+            })?,
         name,
         value,
     });
     Ok(resolved)
 }
 
-fn gateway_header(
-    delivery: &GatewayOAuthDelivery,
-    token: &str,
-) -> Result<(HeaderName, HeaderValue)> {
-    if token.is_empty() {
-        return Err(CodexErr::InvalidRequest(
-            "gateway access token is empty".into(),
-        ));
-    }
-    let (name, value) = match delivery {
-        GatewayOAuthDelivery::Header { name, scheme } => (
-            HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| CodexErr::InvalidRequest("invalid gateway header".into()))?,
-            format!("{scheme} {token}"),
-        ),
-        GatewayOAuthDelivery::Cookie { name } => (http::header::COOKIE, format!("{name}={token}")),
-    };
-    let mut value = HeaderValue::from_str(&value)
-        .map_err(|_| CodexErr::InvalidRequest("invalid gateway OAuth token header".into()))?;
-    value.set_sensitive(true);
-    Ok((name, value))
-}
-
 struct CombinedAuth {
     primary: SharedAuthProvider,
+    openai_header: Option<HeaderName>,
     name: HeaderName,
     value: HeaderValue,
 }
 
 impl CombinedAuth {
+    fn check_openai_headers(&self, headers: &HeaderMap) -> std::result::Result<(), AuthError> {
+        if let Some(name) = &self.openai_header
+            && (headers.contains_key(name) || headers.contains_key(AUTHORIZATION))
+        {
+            // The forwarding step reads Authorization. Reject caller-supplied values
+            // so only the OpenAI auth provider can supply the credential.
+            return Err(AuthError::Build(format!(
+                "The request already sets Authorization or {name}, which gateway_oauth.openai_delivery needs."
+            )));
+        }
+        Ok(())
+    }
+
     fn insert_gateway_header(&self, headers: &mut HeaderMap) -> std::result::Result<(), AuthError> {
+        if let Some(name) = &self.openai_header {
+            if headers.contains_key(name) {
+                return Err(AuthError::Build(format!(
+                    "Primary auth already sets the {name} header."
+                )));
+            }
+            let mut credential = headers.remove(AUTHORIZATION).ok_or_else(|| {
+                AuthError::Build(
+                    "No OpenAI credential is available for gateway_oauth.openai_delivery.".into(),
+                )
+            })?;
+            credential.set_sensitive(true);
+            headers.insert(name.clone(), credential);
+        }
         if headers.contains_key(&self.name) {
             return Err(AuthError::Build(format!(
                 "The request already sets the {} header. Choose a different header or cookie in gateway_oauth.delivery for the gateway token.",
@@ -91,12 +107,14 @@ impl AuthProvider for CombinedAuth {
     }
 
     fn add_auth_headers(&self, headers: &mut HeaderMap) -> std::result::Result<(), AuthError> {
+        self.check_openai_headers(headers)?;
         self.primary.add_auth_headers(headers)?;
         self.insert_gateway_header(headers)
     }
 
     fn apply_auth_headers(&self, headers: HeaderMap) -> AuthHeadersFuture<'_> {
         Box::pin(async move {
+            self.check_openai_headers(&headers)?;
             let mut headers = self.primary.apply_auth_headers(headers).await?;
             self.insert_gateway_header(&mut headers)?;
             Ok(headers)
@@ -105,6 +123,7 @@ impl AuthProvider for CombinedAuth {
 
     fn apply_auth(&self, request: codex_http_client::Request) -> AuthProviderFuture<'_> {
         Box::pin(async move {
+            self.check_openai_headers(&request.headers)?;
             let mut request = self.primary.apply_auth(request).await?;
             self.insert_gateway_header(&mut request.headers)?;
             Ok(request)

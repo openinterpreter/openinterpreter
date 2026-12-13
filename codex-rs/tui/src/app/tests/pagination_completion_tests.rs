@@ -138,28 +138,34 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
         )
         .await?;
-    app.enqueue_primary_thread_session(started.session, started.turns)
-        .await?;
     let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    app.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
+    app.app_event_tx = crate::app_event_sender::AppEventSender::for_app(event_tx);
+    app.bind_test_backend(app_server.backend_id());
     let mut tui = crate::tui::test_support::make_test_tui()?;
     enable_side_retention(&mut app)?;
     tui.set_owned_screen(/*owned*/ true)?;
+    app.replace_chat_widget_with_app_server_thread(
+        &mut tui,
+        started,
+        session_lifecycle::ThreadAttachPresentation::SessionLineage,
+        /*initial_user_message*/ None,
+    )
+    .await?;
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut events).await?;
 
-    app.scrollback_has_older_history = app_server.has_older_history(thread_id);
-    app.transcript_cells = vec![plain_line_cell("Newest answer")];
-    app.transcript_view.history = TranscriptHistoryState::Partial;
-    let child = ThreadId::new();
+    let started = app_server.start_thread(&app.config).await?;
+    let child = started.session.thread_id;
+    app.ensure_thread_channel(child)
+        .store
+        .lock()
+        .await
+        .set_session(started.session, started.turns);
     app.threads
         .side_threads
         .insert(child, SideThreadState::new(thread_id));
-    let pane = SideCompanion::capture(app.thread_views.current_mut());
-    app.threads.side_companions.insert(thread_id, pane);
-    app.thread_views
-        .current_mut()
-        .chat_widget
-        .handle_side_thread_session(test_thread_session(child, app.config.cwd.to_path_buf()));
-    app.bind_thread_view(Some(child));
+    app.select_agent_thread(&mut tui, &mut app_server, child)
+        .await?;
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut events).await?;
     app.sidebar_mut().show(
         sidebar::SidebarContent::Chat(child),
         sidebar::PaneFocus::Sidebar,
@@ -173,24 +179,39 @@ async fn older_page_updates_the_parked_parent_without_moving_focus() -> Result<(
     side_frame(&mut app, &mut tui, size)?;
     let wheel = mouse(MouseEventKind::ScrollUp, /*column*/ 4, /*row*/ 3);
     assert!(app.handle_owned_transcript_event(&mut tui, &mut app_server, &wheel)?);
-    let page = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
-        .await?
-        .expect("wheel on the parent requests its older page");
-    // The request can finish while the focused thread is replaying its own history.
-    app.pending_thread_switch_resets += 1;
-    boxed_future!(app.handle_event(&mut tui, &mut app_server, page)).await?;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
+            .await?
+            .expect("wheel on the parent requests its older page");
+        let loaded = matches!(event, AppEvent::OlderThreadHistoryLoaded { .. });
+        if loaded {
+            // The request can finish while the focused thread is replaying its own history.
+            app.pending_thread_switch_resets += 1;
+        }
+        boxed_future!(app.handle_event(&mut tui, &mut app_server, event)).await?;
+        if loaded {
+            break;
+        }
+    }
 
     assert_eq!(app.chat_widget.thread_id(), Some(child));
-    let pane = &app.threads.side_companions[&thread_id];
-    let text = pane
-        .cells
+    let parent = app
+        .thread_views
+        .get(app.thread_view_key(thread_id))
+        .expect("retained parent");
+    let text = parent
+        .transcript_cells
         .iter()
         .flat_map(|cell| cell.display_lines(/*width*/ 100))
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n");
     assert!(text.contains("Oldest answer"), "{text}");
-    assert_eq!(pane.view.history, TranscriptHistoryState::Complete);
+    assert_eq!(
+        parent.transcript_view.history,
+        TranscriptHistoryState::Complete
+    );
+    assert!(!parent.scrollback_has_older_history);
     app_server.shutdown().await?;
     Ok(())
 }
@@ -224,6 +245,7 @@ async fn older_pagination_completion_footers_follow_answers_without_overlap_dupl
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
         )
         .await?;
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     // Snapshot only the prepended pages; the newest turn is already hydrated in the store.
@@ -298,6 +320,7 @@ async fn beginning_navigation_holds_the_view_until_the_last_page_arrives() -> Re
             crate::thread_transcript::RawReasoningVisibility::Hidden,
             Some(&app.config),
         );
+        app.bind_test_backend(app_server.backend_id());
         app.enqueue_primary_thread_session(started.session, started.turns)
             .await?;
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -416,6 +439,7 @@ async fn returning_to_latest_retains_pending_pages_without_continuing_to_the_beg
         crate::thread_transcript::RawReasoningVisibility::Hidden,
         Some(&app.config),
     );
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
@@ -492,6 +516,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
         )
         .await?;
+    app.bind_test_backend(app_server.backend_id());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
@@ -528,7 +553,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
         );
     }
     let failure = AppEvent::OlderThreadHistoryLoaded {
-        thread_id,
+        key: app_server.backend_id().thread(thread_id),
         cursor: cursor.clone(),
         result: Err("current request failed".to_string()),
     };
@@ -626,7 +651,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
 
 #[cfg(not(windows))]
 #[tokio::test]
-async fn closing_the_first_preview_populates_the_files_chooser() -> Result<()> {
+async fn closing_the_first_preview_restores_the_draft_and_keeps_the_file_available() -> Result<()> {
     let (mut app, _codex_home, thread_id) =
         completed_history_app(&["[Guide](./guide.md)", "[Notes](./notes.md)"]).await?;
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
@@ -645,6 +670,8 @@ async fn closing_the_first_preview_populates_the_files_chooser() -> Result<()> {
     tui.set_owned_screen(/*owned*/ true)?;
 
     let original_path = codex_app_server_client::AppServerPath::from_app_server("notes.md");
+    app.chat_widget.apply_external_edit("ab".into());
+    app.chat_widget.set_composer_cursor(/*cursor*/ 1);
     let path = server
         .file_system()
         .resolve_thread_file(thread_id, &original_path)
@@ -662,6 +689,19 @@ async fn closing_the_first_preview_populates_the_files_chooser() -> Result<()> {
     assert!(app.sidebar().and_then(|pane| pane.files.as_ref()).is_none());
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
         .await?;
+    assert_eq!(app.panel_focus(), None);
+    assert!(!app.sidebar_is_hidden());
+    Box::pin(app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Char('X').into()),
+    ))
+    .await?;
+    app.chat_widget.flush_pending_composer_input();
+    let restored = side_frame(&mut app, &mut tui, Size::new(/*width*/ 110, /*height*/ 10))?;
+    let draft = restored.lines().find(|line| line.starts_with('›')).unwrap();
+    insta::assert_snapshot!(draft, @"› aXb");
+    app.open_sidebar_tabs(&mut tui, &mut server).await?;
     assert_eq!(app.chooser_focus(), Some(sidebar::PaneFocus::Sidebar));
     let files = app
         .sidebar()
@@ -727,7 +767,7 @@ async fn sidebar_files_load_older_items_without_advancing_transcript_history() -
     Box::pin(app.handle_event(
         &mut tui,
         &mut server,
-        AppEvent::SideReplayFinished(thread_id),
+        AppEvent::ThreadReplayFinished(thread_id),
     ))
     .await?;
     let has_earlier_file = |app: &App| {
@@ -764,6 +804,23 @@ async fn sidebar_files_load_older_items_without_advancing_transcript_history() -
     let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
         .await?
         .expect("older files completion after reopening");
+    // Following a transcript link cancels the scan. Closing the preview must resume it.
+    app.focus_workspace_composer(&mut tui);
+    app.open_preview(&mut tui, &mut server, "latest.md").await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+    assert!(!has_earlier_file(&app));
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into())))
+        .await?;
+    assert_eq!(app.chooser_focus(), Some(sidebar::PaneFocus::Main));
+    let event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("resumed file scan");
+            if matches!(event, AppEvent::SidebarFilesLoaded { .. }) {
+                break event;
+            }
+        }
+    })
+    .await?;
     // Model an exhausted inventory before reconnect. The old completion must
     // be discarded, then the fresh resume cursor must discover the missing file.
     let files = app.sidebar_mut().files.as_mut().expect("file inventory");

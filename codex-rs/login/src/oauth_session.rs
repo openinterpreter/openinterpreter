@@ -3,8 +3,10 @@
 //! Rotated credentials survive caller cancellation and remain pending until persistence succeeds.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +27,7 @@ use codex_http_client::HttpClient;
 use codex_http_client::HttpClientBuilder;
 use codex_http_client::HttpClientFactory;
 use codex_keyring_store::KeyringStore;
+use codex_otel::GatewayTokenProvider;
 use http::StatusCode;
 use sha2::Digest;
 use sha2::Sha256;
@@ -67,6 +70,13 @@ pub enum OAuthSessionError {
     LoginRequired,
     #[error("Another sign-in for this credential is in progress. Finish or cancel it, then retry.")]
     LoginInProgress,
+}
+
+fn login_required(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<OAuthSessionError>())
+        == Some(&OAuthSessionError::LoginRequired)
 }
 
 /// Resolves and persists an OAuth access token without knowing how a consumer uses it.
@@ -279,13 +289,7 @@ impl OAuthSessionManager {
         })
         .await
         .map_err(|_| io::Error::other("provider OAuth refresh task failed"))?;
-        if result.as_ref().is_err_and(|error| {
-            error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<OAuthSessionError>())
-                == Some(&OAuthSessionError::LoginRequired)
-        }) && self.interactive_login_allowed()
-        {
+        if result.as_ref().is_err_and(login_required) && self.interactive_login_allowed() {
             let _attempt = self.try_start_login()?;
             return self.authorize_with_browser(&mut cached, open_browser).await;
         }
@@ -318,6 +322,22 @@ impl OAuthSessionManager {
         Ok(token)
     }
 
+    async fn reconcile_stored_token(
+        &self,
+        cached: &mut OAuthSessionCache,
+        credential_lock: &Arc<std::fs::File>,
+    ) -> io::Result<()> {
+        let stored = self.load_token_async().await?;
+        if stored != cached.token {
+            cached.token = stored;
+            cached.pending = None;
+        }
+        if cached.pending.is_some() {
+            self.persist_pending(cached, credential_lock).await?;
+        }
+        Ok(())
+    }
+
     async fn refresh(
         &self,
         cached: &mut OAuthSessionCache,
@@ -327,14 +347,8 @@ impl OAuthSessionManager {
         // Recovery always rereads under the cross-process lock before choosing a token.
         // Even a replacement from storage must differ from the token rejected by this request.
         for _ in 0..2 {
-            let stored = self.load_token_async().await?;
-            if stored != cached.token {
-                cached.token = stored;
-                cached.pending = None;
-            }
-            if cached.pending.is_some() {
-                self.persist_pending(cached, &credential_lock).await?;
-            }
+            self.reconcile_stored_token(cached, &credential_lock)
+                .await?;
             if let Some(token) = cached.token.as_ref()
                 && policy.can_reuse(token)
             {
@@ -508,6 +522,21 @@ impl OAuthSessionManager {
                 error_body_limit: ErrorBodyLimit::Bytes(8 * 1024),
             },
         )
+    }
+}
+
+impl GatewayTokenProvider for OAuthSessionManager {
+    fn access_token<'a>(
+        &'a self,
+        rejected: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<String>> + Send + 'a>> {
+        Box::pin(async move {
+            let session = self.clone().without_interactive_login();
+            match rejected {
+                Some(token) => session.refresh_access_token(token).await,
+                None => session.resolve_access_token().await,
+            }
+        })
     }
 }
 

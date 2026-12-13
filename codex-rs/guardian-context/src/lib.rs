@@ -88,6 +88,7 @@ pub(crate) use enforcement::Retention;
 mod budget;
 mod composition;
 mod cursor;
+mod developer;
 pub use budget::DEFAULT_MAX_INPUT_TOKENS;
 pub use budget::ElasticBudgetConfig;
 pub use budget::ElasticSection;
@@ -205,7 +206,7 @@ pub struct SectionInput<'a> {
     pub history: &'a dyn SectionHistory,
     /// Evidence sources and request-time entry limits.
     pub transcript: &'a ConversationTranscriptConfig,
-    /// Supplied by the sync host when selected exec results have a configured budget.
+    /// Supplied by the host when selected exec results have a configured budget.
     pub is_selected_exec_output: Option<&'a SelectedExecOutputPredicate<'a>>,
     /// Bounded root evidence resolved by the host; empty when not applicable.
     pub root_conversation: &'a [GuardianRootMessage],

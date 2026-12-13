@@ -9,8 +9,10 @@ use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ToolResultLogConfig;
 use codex_protocol::config_types::WebSearchMode;
+use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::permissions::grants_root_write;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
@@ -168,6 +170,8 @@ impl<T> std::ops::DerefMut for ConstrainedWithSource<T> {
 /// normalization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigRequirements {
+    /// Only [gateway] enrollment can supply the managed Gateway URL and OAuth grant.
+    pub gateway_enrolled: bool,
     pub allowed_login_methods: Option<Sourced<Vec<ForcedLoginMethod>>>,
     pub allowed_chatgpt_workspaces: Option<Sourced<Vec<String>>>,
     pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>>,
@@ -218,6 +222,7 @@ pub struct ConfigRequirements {
 impl Default for ConfigRequirements {
     fn default() -> Self {
         Self {
+            gateway_enrolled: false,
             allowed_login_methods: None,
             allowed_chatgpt_workspaces: None,
             cli_auth_credentials_store: None,
@@ -1455,6 +1460,7 @@ impl<T> std::ops::Deref for Sourced<T> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsWithSources {
+    pub gateway_enrolled: bool,
     pub config_server: Option<Sourced<crate::ConfigServer>>,
     pub allowed_login_methods: Option<Sourced<Vec<ForcedLoginMethod>>>,
     pub allowed_chatgpt_workspaces: Option<Sourced<Vec<String>>>,
@@ -1717,6 +1723,7 @@ impl ConfigRequirementsWithSources {
     /// network field when selecting an executor policy, including on resume.
     pub fn into_toml(self) -> ConfigRequirementsToml {
         let ConfigRequirementsWithSources {
+            gateway_enrolled: _,
             config_server,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
@@ -1862,6 +1869,20 @@ pub enum SandboxModeRequirement {
 
     #[serde(rename = "external-sandbox")]
     ExternalSandbox,
+}
+
+impl SandboxModeRequirement {
+    pub fn for_allowlist(profile: &PermissionProfile) -> Self {
+        if let PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions::Restricted { entries, .. },
+            ..
+        } = profile
+            && grants_root_write(entries)
+        {
+            return Self::DangerFullAccess;
+        }
+        sandbox_mode_requirement_for_permission_profile(profile)
+    }
 }
 
 impl From<SandboxMode> for SandboxModeRequirement {
@@ -2357,6 +2378,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         // defaults also remain there because they are initialization values;
         // model-specific auto-review requirements are runtime constraints.
         let ConfigRequirementsWithSources {
+            gateway_enrolled,
             config_server: _,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
@@ -2531,7 +2553,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
 
                 let requirement_source_for_error = requirement_source.clone();
                 let constrained = Constrained::new(default_permission_profile, move |candidate| {
-                    let mode = sandbox_mode_requirement_for_permission_profile(candidate);
+                    let mode = SandboxModeRequirement::for_allowlist(candidate);
                     if modes.contains(&mode) {
                         Ok(())
                     } else {
@@ -2757,6 +2779,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         let guardian_policy_config_source = guardian_policy_config.map(|sourced| sourced.source);
         let guardian_extra_policy_source = guardian_extra_policy.map(|sourced| sourced.source);
         Ok(ConfigRequirements {
+            gateway_enrolled,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
             cli_auth_credentials_store,

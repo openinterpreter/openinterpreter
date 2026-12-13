@@ -22,6 +22,7 @@ use crate::goal_files::GoalDraft;
 enum SlashCommandDispatchSource {
     Live,
     Queued,
+    QueuedPersistent,
 }
 
 struct PreparedSlashCommandArgs {
@@ -83,7 +84,7 @@ impl ChatWidget {
     /// rule as normal text.
     pub(super) fn handle_slash_command_dispatch(&mut self, cmd: SlashCommand) {
         self.dispatch_command(cmd);
-        if cmd == SlashCommand::Goal {
+        if cmd == SlashCommand::Goal && !self.persistent_mode_available() {
             self.bottom_pane.drain_pending_submission_state();
         }
         self.bottom_pane.record_pending_slash_command_history();
@@ -458,6 +459,13 @@ impl ChatWidget {
             SlashCommand::Plan => {
                 self.apply_plan_slash_command();
             }
+            SlashCommand::Persistent => self.handle_persistent_command(cmd),
+            SlashCommand::Goal
+                if source != SlashCommandDispatchSource::Queued
+                    && self.persistent_mode_available() =>
+            {
+                self.handle_persistent_command(cmd);
+            }
             SlashCommand::Goal => {
                 if !self.config.features.enabled(Feature::Goals) {
                     return;
@@ -602,7 +610,7 @@ impl ChatWidget {
             )),
             SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
             SlashCommand::Status => {
-                let quota_request = self.should_prefetch_rate_limits().then(uuid::Uuid::new_v4);
+                let quota_request = self.rate_limit_source().map(|_| uuid::Uuid::new_v4());
                 self.show_status(quota_request);
                 if let Some(request_id) = quota_request {
                     self.app_event_tx.send(AppEvent::RefreshRateLimits {
@@ -670,7 +678,15 @@ impl ChatWidget {
                 self.add_connectors_output();
             }
             SlashCommand::Plugins => {
-                self.add_plugins_output();
+                if self.thread_params_mode == crate::ThreadParamsMode::Cloud
+                    && self.config.features.enabled(Feature::Plugins)
+                {
+                    self.open_cloud_plugins_popup();
+                    self.defer_input_until_settings_applied();
+                    self.app_event_tx.send(AppEvent::RefreshPluginMentions);
+                } else {
+                    self.add_plugins_output();
+                }
             }
             SlashCommand::Rollout => {
                 if let Some(path) = self.rollout_path() {
@@ -1236,6 +1252,15 @@ impl ChatWidget {
         &mut self,
         queued_message: QueuedUserMessage,
     ) -> QueueDrain {
+        let source = if queued_message.action == QueuedInputAction::PersistentCommand {
+            if !self.persistent_mode_available() {
+                self.add_error_message("Persistent mode is no longer available.".into());
+                return QueueDrain::Continue;
+            }
+            SlashCommandDispatchSource::QueuedPersistent
+        } else {
+            SlashCommandDispatchSource::Queued
+        };
         let QueuedUserMessage {
             user_message,
             pending_pastes,
@@ -1271,9 +1296,12 @@ impl ChatWidget {
         }
 
         let service_tier_commands = self.current_model_service_tier_commands();
-        let Some(command) =
-            find_slash_command(name, self.builtin_command_flags(), &service_tier_commands)
-        else {
+        let mut flags = self.builtin_command_flags();
+        if source == SlashCommandDispatchSource::Queued {
+            // A catalog refresh must not turn a legacy command into a persistent alias.
+            flags.persistent_command_description = None;
+        }
+        let Some(command) = find_slash_command(name, flags, &service_tier_commands) else {
             self.add_info_message(
                 format!(
                     r#"Unrecognized command '/{name}'. Type "/" for a list of supported commands."#
@@ -1286,7 +1314,7 @@ impl ChatWidget {
         if rest.is_empty() {
             return match command {
                 SlashCommandItem::Builtin(cmd) => {
-                    self.dispatch_command_from_source(cmd, SlashCommandDispatchSource::Queued);
+                    self.dispatch_command_from_source(cmd, source);
                     self.queued_command_drain_result(cmd)
                 }
                 SlashCommandItem::ServiceTier(command) => {
@@ -1296,6 +1324,8 @@ impl ChatWidget {
             };
         }
 
+        // Literal prompts were separated at enqueue time. Keep queued goal
+        // objectives as commands even if the model catalog has since changed.
         if !command.supports_inline_args() {
             self.submit_user_message(UserMessage {
                 text,
@@ -1357,6 +1387,7 @@ impl ChatWidget {
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
             token_activity_command_enabled: self.has_codex_backend_auth,
             goal_command_enabled: self.config.features.enabled(Feature::Goals),
+            persistent_command_description: self.persistent_command_description(),
             pets_command_enabled: self.pets_enabled(),
             dots_enabled: self.config.features.enabled(Feature::TuiDots),
             service_tier_commands_enabled: !self.current_model_service_tier_commands().is_empty(),
@@ -1420,6 +1451,10 @@ impl ChatWidget {
                     QueueDrain::Continue
                 }
             }
+            // Rejected mode commands won't open settings to restart the queue.
+            SlashCommand::Goal | SlashCommand::Persistent if self.active_side_conversation => {
+                QueueDrain::Continue
+            }
             SlashCommand::Feedback
             | SlashCommand::Warnings
             | SlashCommand::Export
@@ -1436,6 +1471,7 @@ impl ChatWidget {
             | SlashCommand::Presets
             | SlashCommand::Plan
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Side
             | SlashCommand::Btw
             | SlashCommand::Keymap
@@ -1471,7 +1507,9 @@ impl ChatWidget {
             "'/{}' is unavailable in side conversations. {SIDE_SLASH_COMMAND_UNAVAILABLE_HINT}",
             cmd.command()
         ));
-        if !cmd.requires_dispatch_validation() {
+        if !cmd.requires_dispatch_validation()
+            && !matches!(cmd, SlashCommand::Persistent | SlashCommand::Goal)
+        {
             self.bottom_pane.drain_pending_submission_state();
         }
         false

@@ -8,6 +8,7 @@ use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_core::config::Config;
 use codex_exec_server::ExecServerRuntimeOptions;
+use codex_exec_server::RequestDispatchMode;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_utils_cli::CliConfigOverrides;
@@ -27,12 +28,12 @@ pub struct ExecServerCommand {
     #[command(subcommand)]
     command: Option<ExecServerSubcommand>,
 
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
     #[arg(
         id = "exec_server_strict_config",
         long = "strict-config",
         default_value_t = false,
-        global = true
+        global = true,
+        help = format!("Error out when config.toml contains fields that are not recognized by this version of {}", codex_brand::SHORT_NAME)
     )]
     pub strict_config: bool,
 
@@ -59,13 +60,13 @@ pub struct ExecServerCommand {
     )]
     proxy_private_ips_via_upstream: bool,
 
-    /// Maximum number of requests to process concurrently on each connection.
+    /// Concurrent requests per connection. Use 1 for sequential processing.
     #[arg(
         long = "concurrent-requests",
         value_name = "COUNT",
-        default_value = "1"
+        default_value = RequestDispatchMode::DEFAULT_CONCURRENT_REQUESTS
     )]
-    request_dispatch_mode: codex_exec_server::RequestDispatchMode,
+    request_dispatch_mode: RequestDispatchMode,
 
     /// Transport endpoint URL. Supported values: `ws://IP:PORT` (default), `stdio`, `stdio://`, `stdio-mux`.
     #[arg(long = "listen", value_name = "URL")]

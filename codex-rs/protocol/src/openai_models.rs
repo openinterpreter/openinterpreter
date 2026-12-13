@@ -420,6 +420,22 @@ const fn is_true(value: &bool) -> bool {
     *value
 }
 
+/// How skills are presented in the model-visible catalog.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillCatalogLayout {
+    #[default]
+    Legacy,
+    Descriptions,
+    DescriptionsAndNames,
+}
+
+impl SkillCatalogLayout {
+    pub fn is_grouped(self) -> bool {
+        self != Self::Legacy
+    }
+}
+
 /// Model metadata returned by the Codex backend `/models` endpoint.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelInfo {
@@ -450,6 +466,9 @@ pub struct ModelInfo {
     pub upgrade: Option<ModelInfoUpgrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_messages: Option<ModelMessages>,
+    /// Default layout when the client has not explicitly selected one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_catalog_layout: Option<SkillCatalogLayout>,
     #[serde(default)]
     pub include_skills_usage_instructions: bool,
     #[serde(default)]
@@ -537,6 +556,9 @@ pub struct ModelInfo {
     /// Abbreviate host skill paths when enabled. If absent, use the runtime feature setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compress_skill_paths: Option<bool>,
+    /// Omit host skill paths when skills.read is available. If absent, use the runtime feature setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pathless_host_skills: Option<bool>,
 }
 
 /// Where model metadata was obtained during local catalog resolution.
@@ -604,6 +626,9 @@ impl ModelInfo {
 /// retained for model catalog compatibility.
 #[derive(Debug, Default, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct ModelMessages {
+    /// Optional time budget for each root Persistent turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_turn_budget: Option<PersistentTurnBudget>,
     /// Model-owned Apps usage guidance, subject to existing Apps availability and authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apps: Option<AppsMessages>,
@@ -633,6 +658,26 @@ pub struct ModelMessages {
     /// Replacement confirmation-policy documents forwarded in actor MCP request metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_policies: Option<ConfirmationPolicies>,
+}
+
+/// Instructions and duration for one root Persistent turn.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
+pub struct PersistentTurnBudget {
+    /// Body enclosed in `<developer_instructions>` for this turn.
+    pub instructions: CodexCachedStr,
+    /// Text following the tagged instructions. `{{ deadline }}` expands to a UTC timestamp.
+    pub deadline_template: CodexCachedStr,
+    pub budget_seconds: u32,
+    /// Renew the deadline on the first model request at least this many seconds after
+    /// the turn started or last renewed. Missing, null, or zero keeps the deadline fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_interval_seconds: Option<u32>,
+}
+
+impl PersistentTurnBudget {
+    pub fn effective_refresh_interval_seconds(&self) -> Option<u32> {
+        self.refresh_interval_seconds.filter(|seconds| *seconds > 0)
+    }
 }
 
 /// Literal model-owned Apps guidance inside the existing developer fragment markers.
@@ -1249,6 +1294,7 @@ mod tests {
             availability_nux: None,
             upgrade: None,
             model_messages: spec,
+            skill_catalog_layout: None,
             include_skills_usage_instructions: false,
             include_plugin_usage_instructions: false,
             include_apps_usage_instructions: false,
@@ -1283,6 +1329,7 @@ mod tests {
             multi_agent_tools_in_code_mode: None,
             code_mode_all_tools_schema: None,
             compress_skill_paths: None,
+            pathless_host_skills: None,
         }
     }
     #[test]
@@ -1842,6 +1889,34 @@ mod tests {
     }
 
     #[test]
+    fn persistent_deadline_renewal_requires_a_positive_catalog_interval() {
+        for (duration, interval, expected) in [
+            (86_400, None, None),
+            (86_400, Some(0), None),
+            (3600, Some(900), Some(900)),
+        ] {
+            let mut value = serde_json::json!({
+                "instructions": "Check the report.",
+                "deadline_template": "Finish by {{ deadline }}.",
+                "budget_seconds": duration,
+            });
+            if let Some(seconds) = interval {
+                value["refresh_interval_seconds"] = seconds.into();
+            }
+            let budget: PersistentTurnBudget = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(budget.effective_refresh_interval_seconds(), expected);
+            assert_eq!(serde_json::to_value(&budget).unwrap(), value);
+            if interval.is_none() {
+                value["refresh_interval_seconds"] = serde_json::Value::Null;
+                assert_eq!(
+                    serde_json::from_value::<PersistentTurnBudget>(value).unwrap(),
+                    budget
+                );
+            }
+        }
+    }
+
+    #[test]
     fn models_response_prefers_template_and_preserves_message_siblings() {
         let messages = ModelMessages {
             apps: Some(AppsMessages {
@@ -1850,6 +1925,12 @@ mod tests {
             plugins: None,
             content_filter_guidance: Some("Offer a permitted alternative.".into()),
             persistent_instructions: Some("Persistent catalog instructions".into()),
+            persistent_turn_budget: Some(PersistentTurnBudget {
+                instructions: "Check the report.".into(),
+                deadline_template: "Finish by {{ deadline }}.".into(),
+                budget_seconds: 3600,
+                refresh_interval_seconds: Some(1800),
+            }),
             tools: Some(ToolMessages {
                 send_user_message_async: Some(ToolMessage {
                     description: Some("Catalog description".into()),
@@ -1993,6 +2074,7 @@ mod tests {
             model.input_modalities,
             vec![InputModality::Text, InputModality::Image]
         );
+        assert_eq!(model.skill_catalog_layout, None);
         assert!(!model.include_skills_usage_instructions);
         assert!(!model.include_plugin_usage_instructions);
         assert!(model.include_apps_usage_instructions);
@@ -2009,6 +2091,28 @@ mod tests {
         assert_eq!(model.auto_review_model_override, None);
         assert_eq!(model.tool_mode, None);
         assert_eq!(model.multi_agent_reasoning_effort, None);
+    }
+
+    #[test]
+    fn model_info_round_trips_skill_catalog_layout() {
+        let mut json = serde_json::to_value(test_model(/*spec*/ None)).unwrap();
+        assert!(json.get("skill_catalog_layout").is_none());
+        for (value, layout) in [
+            ("legacy", SkillCatalogLayout::Legacy),
+            ("descriptions", SkillCatalogLayout::Descriptions),
+            (
+                "descriptions_and_names",
+                SkillCatalogLayout::DescriptionsAndNames,
+            ),
+        ] {
+            json["skill_catalog_layout"] = serde_json::json!(value);
+            let model: ModelInfo = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(model.skill_catalog_layout, Some(layout));
+            assert_eq!(
+                serde_json::to_value(model).unwrap()["skill_catalog_layout"],
+                value
+            );
+        }
     }
 
     #[test]
@@ -2040,6 +2144,23 @@ mod tests {
             let mut expected = base.clone();
             expected.code_mode_all_tools_schema = value;
             assert_eq!(serde_json::from_value::<ModelInfo>(json).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn model_info_preserves_pathless_host_skills_override() {
+        let mut model = test_model(/*spec*/ None);
+        for value in [None, Some(false), Some(true)] {
+            model.pathless_host_skills = value;
+            let json = serde_json::to_value(&model).expect("serialize model");
+            assert_eq!(
+                json.get("pathless_host_skills"),
+                value.map(serde_json::Value::Bool).as_ref()
+            );
+            assert_eq!(
+                serde_json::from_value::<ModelInfo>(json).expect("deserialize model"),
+                model
+            );
         }
     }
 

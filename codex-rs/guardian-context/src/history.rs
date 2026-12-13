@@ -8,14 +8,19 @@
 //! Fixed storage bounds entry counts; elastic storage uses byte limits only.
 //! Non-user overflow evicts whole entries in chunks to leave room for appends.
 //! User messages retain as much history as their separate limits allow.
+//! Reasoning retains only reviewable fields and provenance, never the parent's ciphertext.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::sync::Arc;
 
 use codex_context_fragments::COMPACTION_SUMMARY_KIND;
+use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::InternalChatMessageMetadataPassthrough;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::executed_tool_call_metadata_bytes;
@@ -28,7 +33,7 @@ use codex_history::RetainedInputSource;
 
 const MAX_ITEMS_PER_KIND: usize = 128;
 const NON_USER_RETENTION_DIVISOR: usize = 2;
-// Encoded payloads (including omitted reasoning) plus the fixed ResponseItem size.
+// Encoded projections (including plaintext omitted by serde) plus the fixed envelope size.
 // Each kind gets half the storage budget; tool traffic cannot evict user messages.
 const MAX_BYTES_PER_KIND: usize = 4 * 1024 * 1024;
 const NON_USER_LOW_WATERMARK_BYTES: usize = MAX_BYTES_PER_KIND / NON_USER_RETENTION_DIVISOR;
@@ -97,16 +102,55 @@ impl TranscriptHistory {
             bytes: std::mem::size_of::<ResponseItemEnvelope>(),
             max_bytes: MAX_BYTES_PER_KIND.saturating_add(metadata_bytes),
         };
-        let measured = serde_json::to_writer(&mut size, item).and_then(|()| {
-            serde_json::to_writer(&mut size, &envelope.metadata)?;
-            // ResponseItem serialization can omit reasoning content that cloning retains.
-            // Charge it separately, conservatively counting serialized reasoning twice.
-            if let ResponseItem::Reasoning { content, .. } = item {
-                serde_json::to_writer(&mut size, content)?;
+        let envelope = if envelope
+            .metadata
+            .as_ref()
+            .is_some_and(|meta| !meta.inline_audio_transcripts.is_empty())
+        {
+            // Measure borrowed content before copying. The parent retains the
+            // recording and the review checkpoint retains its position.
+            let Some(projection) = audio_projection(envelope, &mut size) else {
+                return;
+            };
+            Cow::Owned(projection)
+        } else if let ResponseItem::Reasoning {
+            id,
+            summary,
+            content,
+            encrypted_content: Some(_),
+            internal_chat_message_metadata_passthrough,
+        } = item
+        {
+            // Check the borrowed fields before cloning. Measure the projected
+            // envelope below just like a checkpoint that already lacks ciphertext.
+            let fields = (
+                id.as_deref(),
+                summary,
+                content,
+                internal_chat_message_metadata_passthrough,
+                &envelope.metadata,
+            );
+            if serde_json::to_writer(BoundedSize { ..size }, &fields).is_err() {
+                return;
             }
-            Ok(())
-        });
-        if measured.is_err() {
+            let projection = ResponseItemEnvelope {
+                item: ResponseItem::Reasoning {
+                    id: id.clone(),
+                    summary: summary.clone(),
+                    content: content.clone(),
+                    encrypted_content: None,
+                    internal_chat_message_metadata_passthrough:
+                        internal_chat_message_metadata_passthrough.clone(),
+                },
+                metadata: envelope.metadata.clone(),
+            };
+            if size.measure_envelope(&projection).is_err() {
+                return;
+            }
+            Cow::Owned(projection)
+        } else if size.measure_envelope(envelope).is_ok() {
+            Cow::Borrowed(envelope)
+        } else {
             if let ResponseItem::Message {
                 id,
                 role,
@@ -159,10 +203,10 @@ impl TranscriptHistory {
                 }
             }
             return;
-        }
+        };
         // Analytics must not change which evidence fits Guardian's retention budget.
         size.bytes = size.bytes.saturating_sub(metadata_bytes);
-        let is_user = item.is_user_message();
+        let is_user = envelope.item.is_user_message();
         let (mut count, mut bytes) = self
             .items
             .iter()
@@ -197,7 +241,7 @@ impl TranscriptHistory {
             self.generation = self.generation.saturating_add(1);
         }
         self.items
-            .push_back((Arc::new(envelope.clone()), size.bytes));
+            .push_back((Arc::new(envelope.into_owned()), size.bytes));
     }
 
     /// Replaces evidence after a host history reset; compaction must not call this.
@@ -273,10 +317,156 @@ impl SectionHistory for TranscriptHistory {
     }
 }
 
+/// Build the small outer item separately. Never clone inline audio or an image
+/// that will be discarded. A second pass without frames lets speech and nearby
+/// text survive large video tool results.
+fn audio_projection(
+    source: &ResponseItemEnvelope,
+    size: &mut BoundedSize,
+) -> Option<ResponseItemEnvelope> {
+    serde_json::to_writer(&mut *size, &source.metadata).ok()?;
+    // Outer fields (including passthrough metadata) may themselves be large.
+    // Check them before cloning, then charge the exact wire shape below.
+    let mut header = BoundedSize { ..*size };
+    let mut item = match &source.item {
+        ResponseItem::Message {
+            encrypted_content,
+            status,
+            id,
+            role,
+            phase,
+            internal_chat_message_metadata_passthrough,
+            ..
+        } => ResponseItem::Message {
+            encrypted_content: header.copy_field(encrypted_content)?,
+            status: header.copy_field(status)?,
+            id: header.copy_field(id)?,
+            role: header.copy_field(role)?,
+            phase: header.copy_field(phase)?,
+            internal_chat_message_metadata_passthrough: header
+                .copy_field(internal_chat_message_metadata_passthrough)?,
+            content: Vec::new(),
+        },
+        ResponseItem::FunctionCallOutput {
+            id,
+            call_id,
+            name,
+            namespace,
+            internal_chat_message_metadata_passthrough,
+            ..
+        } => ResponseItem::FunctionCallOutput {
+            id: header.copy_field(id)?,
+            call_id: header.copy_field(call_id)?,
+            name: header.copy_field(name)?,
+            namespace: header.copy_field(namespace)?,
+            internal_chat_message_metadata_passthrough: header
+                .copy_field(internal_chat_message_metadata_passthrough)?,
+            output: FunctionCallOutputPayload::from_content_items(Vec::new()),
+        },
+        ResponseItem::CustomToolCallOutput {
+            id,
+            call_id,
+            name,
+            internal_chat_message_metadata_passthrough,
+            ..
+        } => ResponseItem::CustomToolCallOutput {
+            id: header.copy_field(id)?,
+            call_id: header.copy_field(call_id)?,
+            name: header.copy_field(name)?,
+            internal_chat_message_metadata_passthrough: header
+                .copy_field(internal_chat_message_metadata_passthrough)?,
+            output: FunctionCallOutputPayload::from_content_items(Vec::new()),
+        },
+        _ => return None,
+    };
+    serde_json::to_writer(&mut *size, &item).ok()?;
+    let slot = AudioReference::Inline {
+        audio_url: String::new(),
+    };
+    match (&source.item, &mut item) {
+        (ResponseItem::Message { content, .. }, ResponseItem::Message { content: dest, .. }) => {
+            let empty = ContentItem::InputAudio { audio: slot };
+            *dest = size.copy_fitting_parts(content, |part, images| match part {
+                ContentItem::InputAudio {
+                    audio: AudioReference::Inline { .. },
+                } => Some(&empty),
+                ContentItem::InputImage { .. } if !images => None,
+                _ => Some(part),
+            })?;
+        }
+        (
+            ResponseItem::FunctionCallOutput { output, .. },
+            ResponseItem::FunctionCallOutput { output: dest, .. },
+        )
+        | (
+            ResponseItem::CustomToolCallOutput { output, .. },
+            ResponseItem::CustomToolCallOutput { output: dest, .. },
+        ) => {
+            let empty = FunctionCallOutputContentItem::InputAudio { audio: slot };
+            dest.success = output.success;
+            *dest.content_items_mut()? =
+                size.copy_fitting_parts(output.content_items()?, |part, images| match part {
+                    FunctionCallOutputContentItem::InputAudio {
+                        audio: AudioReference::Inline { .. },
+                    } => Some(&empty),
+                    FunctionCallOutputContentItem::InputImage { .. } if !images => None,
+                    _ => Some(part),
+                })?;
+        }
+        _ => return None,
+    }
+    Some(ResponseItemEnvelope {
+        item,
+        metadata: source.metadata.clone(),
+    })
+}
+
 // Count without allocating a serialized copy, and stop before cloning an oversized item.
 struct BoundedSize {
     bytes: usize,
     max_bytes: usize,
+}
+
+impl BoundedSize {
+    fn copy_field<T: Clone + serde::Serialize>(&mut self, field: &T) -> Option<T> {
+        serde_json::to_writer(&mut *self, field).ok()?;
+        Some(field.clone())
+    }
+
+    fn measure_envelope(&mut self, envelope: &ResponseItemEnvelope) -> serde_json::Result<()> {
+        serde_json::to_writer(&mut *self, &envelope.item)?;
+        serde_json::to_writer(&mut *self, &envelope.metadata)?;
+        // ResponseItem serialization can omit reasoning content that cloning retains.
+        // Charge it separately, conservatively counting serialized reasoning twice.
+        if let ResponseItem::Reasoning { content, .. } = &envelope.item {
+            serde_json::to_writer(&mut *self, content)?;
+        }
+        Ok(())
+    }
+
+    /// The empty array's brackets were charged with the outer item. Charge
+    /// only the projected elements and the commas between them.
+    fn copy_fitting_parts<'a, T: Clone + serde::Serialize>(
+        &mut self,
+        parts: &'a [T],
+        project: impl Fn(&'a T, bool) -> Option<&'a T>,
+    ) -> Option<Vec<T>> {
+        let header = self.bytes;
+        for images in [true, false] {
+            self.bytes = header;
+            let projected = parts.iter().filter_map(|part| project(part, images));
+            let measured = projected.clone().enumerate().try_for_each(|(index, part)| {
+                if index > 0 {
+                    self.write_all(b",").ok()?;
+                }
+                serde_json::to_writer(&mut *self, part).ok()
+            });
+            if measured.is_some() {
+                return Some(projected.cloned().collect());
+            }
+        }
+        None
+    }
 }
 
 impl Write for BoundedSize {

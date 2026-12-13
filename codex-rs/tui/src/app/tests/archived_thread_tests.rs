@@ -20,6 +20,7 @@ async fn archived_thread_notice_blocks_input_and_unarchives_with_draft() -> Resu
             create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "Background message")?;
         let mut app_server =
             Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+        app.bind_test_backend(app_server.backend_id());
         let started = Box::pin(app_server.resume_thread(
             &app.local_settings,
             app.config.clone(),
@@ -218,6 +219,7 @@ async fn unarchived_child_writer_conflict_preserves_retry_notice_and_draft() -> 
         "Saved child message",
     )?;
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.bind_test_backend(app_server.backend_id());
     let started = Box::pin(app_server.resume_thread(
         &app.local_settings,
         app.config.clone(),
@@ -228,7 +230,7 @@ async fn unarchived_child_writer_conflict_preserves_retry_notice_and_draft() -> 
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     // Exercise child recovery while its owning root remains the primary session.
-    app.primary_thread_id = Some(ThreadId::new());
+    app.bind_task_root(ThreadId::new());
     app.upsert_agent_picker_thread(
         child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );

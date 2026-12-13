@@ -145,6 +145,7 @@ mod image_decode;
 mod markdown_copy;
 mod permission_discovery;
 mod pets;
+mod reactive;
 mod realtime_call;
 mod security_setup;
 mod worktree_browser;
@@ -420,6 +421,21 @@ impl AppServerTarget {
         auth_config
     }
 
+    async fn connect_session(&self, config: &Config) -> color_eyre::Result<AppServerClient> {
+        let mut client = app_server_connection::connect(self).await?;
+        if matches!(self, Self::LocalDaemon { .. })
+            && config.features.enabled(Feature::PreferSearchMcp)
+            && let AppServerClient::Remote(daemon) = &mut client
+            && update_versions::daemon_supports_search_mcp(
+                env!("CARGO_PKG_VERSION"),
+                daemon.server_version(),
+            )
+        {
+            daemon.prefer_search_mcp();
+        }
+        Ok(client)
+    }
+
     fn thread_params_mode(&self) -> ThreadParamsMode {
         match self {
             Self::Embedded | Self::LocalDaemon { .. } => ThreadParamsMode::Embedded,
@@ -534,7 +550,7 @@ async fn start_app_server(
     let connection = if matches!(target, AppServerTarget::Embedded) {
         None
     } else {
-        Some(app_server_connection::connect(target).await)
+        Some(target.connect_session(&config).await)
     };
     if let Some(connection) = connection {
         match connection {
@@ -1233,6 +1249,7 @@ async fn run_ratatui_app(
     overrides: ConfigOverrides,
     cli_kv_overrides: Vec<(String, toml::Value)>,
     mut cloud_config_bundle: CloudConfigBundleLoader,
+    policy_base_url: Option<String>,
     feedback: codex_feedback::CodexFeedback,
     log_db: Option<log_db::LogDbLayer>,
     mut state_db: Option<StateDbHandle>,
@@ -1556,7 +1573,10 @@ async fn run_ratatui_app(
                 // policy due to login status detection edge cases.
                 if show_login_screen && !uses_remote_workspace && !workload_identity_selected {
                     cloud_config_bundle = managed_config_bundle_loader_for_storage(
-                        embedded_network_policy.bind_bootstrap_auth(initial_config.auth_config()),
+                        embedded_network_policy.bind_bootstrap_auth(AuthConfig {
+                            chatgpt_base_url: policy_base_url,
+                            ..initial_config.auth_config()
+                        }),
                         initial_config.config_layer_stack.requirements_toml(),
                         /*enable_codex_api_key_env*/ false,
                         // The server may have started requiring OAuth during onboarding.
@@ -2394,8 +2414,7 @@ async fn run_ratatui_app(
         Ok(StartupHooksReviewOutcome::OpenHooksBrowser(data)) => Some(data),
     };
 
-    let mut initial_backends = app::backend_sessions::InitialBackendSessions::singleton(app_server);
-    if cfg!(any(target_os = "macos", target_os = "linux"))
+    let cloud_connection = if cfg!(any(target_os = "macos", target_os = "linux", windows))
         && config.features.enabled(Feature::TuiMultiBackend)
         && cloud_preview_available
         && !workload_identity_selected
@@ -2414,7 +2433,22 @@ async fn run_ratatui_app(
             strict_config,
             codex_cloud_config::managed_config_bundle_loader_for_auth,
         );
-        match Box::pin(connection).await {
+        let result = startup_draft
+            .run_until(&mut tui, Box::pin(connection))
+            .await;
+        match result {
+            Ok(connection) => Some((cloud_config, connection)),
+            Err(err) => {
+                shutdown_startup_session(Some(app_server), &mut terminal_restore_guard).await;
+                return Err(err.into());
+            }
+        }
+    } else {
+        None
+    };
+    let mut initial_backends = app::backend_sessions::InitialBackendSessions::singleton(app_server);
+    if let Some((cloud_config, connection)) = cloud_connection {
+        match connection {
             Ok(client) => initial_backends.register(
                 AppServerSession::new(
                     backend_id::BackendId::new(),
@@ -2522,7 +2556,7 @@ impl Drop for TerminalRestoreGuard {
 /// - Otherwise, respect the `tui.alternate_screen` config setting:
 ///   - `always`: Use alternate screen
 ///   - `never`: Inline mode only, preserves scrollback
-///   - `auto` (default): Use native scrollback for Terminal.app over SSH, otherwise alternate screen
+///   - `auto` (default): Use native scrollback when the SSH terminal probe requests it
 fn determine_alt_screen_mode(
     no_alt_screen: bool,
     tui_alternate_screen: AltScreenMode,
@@ -2626,7 +2660,7 @@ async fn load_config_with_worktree_source_policy(
 ) -> std::io::Result<Config> {
     let config = ConfigBuilder::default()
         .cli_overrides(cli_kv_overrides.clone())
-        .harness_overrides(overrides.clone())
+        .harness_overrides(overrides)
         .loader_overrides(loader_overrides.clone())
         .strict_config(strict_config)
         .cloud_config_bundle(cloud_config_bundle.clone())
@@ -2638,7 +2672,7 @@ async fn load_config_with_worktree_source_policy(
         worktree
             .check_source_policy(
                 &cli_kv_overrides,
-                &overrides,
+                &config.codex_home,
                 &loader_overrides,
                 &cloud_config_bundle,
                 strict_config,

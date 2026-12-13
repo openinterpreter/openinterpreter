@@ -71,7 +71,7 @@ fn builds_permissions_from_profile() {
         NetworkSandboxPolicy::Enabled,
     );
 
-    let instructions = PermissionsInstructions::from_permission_profile(
+    let (instructions, _) = PermissionsInstructions::with_and_without_approved_prefixes(
         &permission_profile,
         AskForApproval::UnlessTrusted,
         user_approval_context(),
@@ -88,6 +88,27 @@ fn builds_permissions_from_profile() {
     assert!(text.contains("Do not request escalation or additional permissions"));
     assert!(text.contains(&format!("path `{}`", denied_root.display())));
     assert!(text.contains(&format!("glob `{denied_glob}`")));
+}
+
+#[test]
+fn full_disk_write_keeps_never_warning_when_network_is_restricted() {
+    let profile = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::unrestricted(),
+        NetworkSandboxPolicy::Restricted,
+    );
+    let (instructions, _) = PermissionsInstructions::with_and_without_approved_prefixes(
+        &profile,
+        AskForApproval::Never,
+        user_approval_context(),
+        &Policy::empty(),
+        &test_path_buf("/workspace"),
+        /*paths*/ None,
+        /*exec_permission_approvals_enabled*/ false,
+        /*request_permissions_tool_enabled*/ false,
+    );
+    let text = instructions.body().expect_text();
+
+    assert!(text.contains("Do not provide the `sandbox_permissions`"));
 }
 
 #[test]
@@ -137,7 +158,7 @@ fn builds_permissions_from_profile_with_executor_denied_reads() {
         NetworkSandboxPolicy::Restricted,
     );
 
-    let instructions = PermissionsInstructions::from_permission_profile(
+    let (instructions, _) = PermissionsInstructions::with_and_without_approved_prefixes(
         &permission_profile,
         AskForApproval::OnRequest,
         ApprovalPromptContext::new(

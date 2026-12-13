@@ -15,6 +15,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::InterAgentCommunication;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::SessionContextWindow;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
@@ -389,6 +390,55 @@ fn completed_user_turn_rollout(
 }
 
 #[tokio::test]
+async fn projected_tool_completions_reconstruct_the_same_context() -> anyhow::Result<()> {
+    let (session, mut turn) = make_session_and_context().await;
+    turn.history_mode = ThreadHistoryMode::Paginated;
+    let completion = |item| {
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id: session.thread_id(),
+            turn_id: turn.sub_id.clone(),
+            item,
+            content_token_count: None,
+            started_at_ms: None,
+            completed_at_ms: 1,
+        }))
+    };
+    let full = completed_user_turn_rollout(
+        turn.to_turn_context_item(),
+        vec![
+            RolloutItem::ResponseItem(user_message("run both tools").into()),
+            completion(object!({
+                "type": "CommandExecution", "id": "cmd", "command": ["ls"],
+                "cwd": "file:///tmp", "parsed_cmd": [], "source": "agent",
+                "status": "completed", "aggregated_output": "stdout", "exit_code": 0
+            })),
+            object!({"type": "response_item", "payload": {
+                "type": "function_call", "call_id": "call", "name": "lookup", "arguments": "{}"
+            }}),
+            completion(object!({
+                "type": "McpToolCall", "id": "call", "server": "codex_apps", "tool": "lookup",
+                "status": "completed", "arguments": {"query": "x"},
+                "result": {"content": [], "structuredContent": {"rows": "x".repeat(8192)}}
+            })),
+            object!({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "call", "output": "model-visible result"
+            }}),
+        ],
+    );
+    let projected = full
+        .iter()
+        .map(|item| codex_rollout::parse_model_context_item(&serde_json::to_string(item)?))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(
+        session
+            .reconstruct_history_from_rollout(&turn, &projected)
+            .await,
+        session.reconstruct_history_from_rollout(&turn, &full).await
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn record_initial_history_reconstructs_typed_inter_agent_message() {
     let (session, _turn_context) = make_session_and_context().await;
     let communication = InterAgentCommunication::new(
@@ -499,7 +549,7 @@ async fn record_initial_history_restores_world_state_baseline(input: BaselineTur
     );
     let step_context = StepContext::for_test(Arc::clone(&turn_context));
     session
-        .record_context_updates_and_set_reference_context_item(&step_context)
+        .record_step_context(&step_context, /*with_input*/ false)
         .await
         .expect("world state should build");
 

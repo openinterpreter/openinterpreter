@@ -7,6 +7,7 @@ use crate::app_server_session::AppServerSessionEvent;
 use codex_app_server_protocol::SkillMetadata;
 use codex_app_server_protocol::SkillScope;
 use codex_app_server_protocol::SkillsListEntry;
+use codex_app_server_protocol::ThreadStatus;
 use codex_config::types::HistoryPersistence;
 use codex_utils_path_uri::PathUri;
 use core_test_support::context_snapshot;
@@ -126,19 +127,49 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
     std::fs::write(
         home.path().join("config.toml"),
         format!(
-            "model_provider = 'amazon-bedrock'\nmodel = 'gpt-5.5'\ncli_auth_credentials_store = 'file'\nchatgpt_base_url = {:?}\nmodel_catalog_json = {catalog_path:?}\nfeatures.apps = true\n\n[model_providers.alt]\nname = 'Alt'\nwire_api = 'responses'\nrequires_openai_auth = true\n\n[model_providers.custom]\nname = 'Custom'\nrequires_openai_auth = false\n",
-            backend.uri(),
+            r#"
+model_provider = 'amazon-bedrock'
+model = 'gpt-5.5'
+cli_auth_credentials_store = 'file'
+chatgpt_base_url = '{url}'
+model_catalog_json = {catalog_path:?}
+features.apps = true
+
+[model_providers.alt]
+name = 'Alt'
+wire_api = 'responses'
+requires_openai_auth = true
+
+[model_providers.custom]
+name = 'Custom'
+requires_openai_auth = false
+
+[model_providers.gateway]
+name = 'Gateway'
+base_url = '{url}/v1'
+usage_url = '{url}/v1/usage/me'
+experimental_bearer_token = 'fake-provider-token'
+"#,
+            url = backend.uri(),
         ),
     )?;
-    let (mut server, _requests, proxy) =
+    let (mut server, requests, proxy) =
         Box::pin(session_lifecycle_requests::start_recording_remote_app_server(&server_config))
             .await?;
+    app.chat_widget.thread_params_mode = server.thread_params_mode();
+    app.bind_test_backend(server.backend_id());
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
     };
     let mut tui = crate::tui::test_support::make_test_tui()?;
     super::backend_banner_recovery_tests::mock_account_usage(/*used*/ 91)
-        .expect(/*r*/ 5)
+        // Six reset reads, one replay-only poll, and one read from the parked alt thread.
+        .expect(/*r*/ 8)
+        .mount(&backend)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::path("/v1/usage/me"))
+        .respond_with(wiremock::ResponseTemplate::new(/*s*/ 404))
+        .expect(/*r*/ 1)
         .mount(&backend)
         .await;
     for (provider, saved_providers) in [
@@ -149,6 +180,8 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
             "openai",
             &[
                 ("custom", false),
+                ("gateway", false),
+                ("alt", true),
                 ("alt", true),
                 ("alt", false),
                 ("openai", true),
@@ -156,6 +189,7 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
         ),
         ("amazon-bedrock", &[]),
         ("custom", &[("openai", true)]),
+        ("gateway", &[("openai", true)]),
     ] {
         if app.chat_widget.config_ref().model_provider_id == "alt" {
             Box::pin(app.archive_current_thread(&mut tui, &mut server)).await?;
@@ -229,12 +263,16 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
             request_id,
             origin: RateLimitRefreshOrigin::Recovery,
             hard_stop_generation,
+            source: RateLimitSource::Account,
             result: Ok(super::rate_limits::account_rate_limits_response(snapshot)),
         };
         Box::pin(app.handle_event(&mut tui, &mut server, late_read)).await?;
         let state = serde_json::to_value(app.chat_widget.statusline_state())?;
         assert_eq!(state["account"]["rate_limits"], serde_json::json!([]));
         let chatgpt = matches!(provider, "openai" | "alt");
+        if provider == "amazon-bedrock" {
+            assert_eq!(app.rate_limit_source(), None);
+        }
         assert_eq!(
             (
                 app.chat_widget.config_ref().model_provider_id.as_str(),
@@ -252,8 +290,14 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
             )
         );
         // Resume saved chats without changing the server default or its login.
+        let mut saved_alt = None;
         for &(provider, shares_quota) in saved_providers {
-            if provider == "alt" && !shares_quota {
+            server_config.model_provider_id = provider.into();
+            let id = if provider == "alt" && !shares_quota {
+                let id = saved_alt.unwrap();
+                let key = server.backend_id().thread(id);
+                let view = app.thread_views.get(key).unwrap();
+                assert!(matches!(view.parked, Some(ParkedView::Root(_))));
                 crate::config_update::write_config_batch(
                     server.request_handle(),
                     vec![crate::config_update::replace_config_value(
@@ -262,32 +306,103 @@ async fn new_and_resumed_sessions_use_quota_for_the_active_provider() -> Result<
                     )],
                 )
                 .await?;
-            }
-            server_config.model_provider_id = provider.into();
-            let id =
-                create_history_rollout(&server_config, ThreadHistoryMode::Legacy, "Saved chat")?;
+                id
+            } else {
+                create_history_rollout(&server_config, ThreadHistoryMode::Legacy, "Saved chat")?
+            };
             let resume = AppEvent::ResumeSessionByIdOrName(id.to_string());
             Box::pin(app.handle_event(&mut tui, &mut server, resume)).await?;
             app.drain_active_thread_events(&mut tui).await?;
+            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+            if provider == "alt" && saved_alt.is_none() {
+                saved_alt = Some(id);
+                let overview = &mut app.threads.overview;
+                overview.dispatched_requests.entry(id).or_default();
+            }
             assert_eq!(app.chat_widget.quota_provider_id(), provider);
             assert_eq!(app.chat_widget.has_chatgpt_account(), chatgpt);
-            assert_eq!(
-                app.chat_widget.rate_limit_refresh_interval().is_some(),
-                chatgpt && shares_quota
-            );
-
-            // An explicit /usage read can complete even when automatic polling is off.
+            let expected_source = if shares_quota {
+                chatgpt.then_some(RateLimitSource::Account)
+            } else {
+                Some(RateLimitSource::Provider {
+                    thread_id: id,
+                    provider_id: provider.into(),
+                })
+            };
+            assert_eq!(app.rate_limit_source(), expected_source);
+            if !chatgpt {
+                assert_eq!(app.rate_limit_poll_deadline(), None);
+                continue;
+            }
+            if !shares_quota {
+                let request_id = uuid::Uuid::new_v4();
+                app.chat_widget.show_status(Some(request_id));
+                app.refresh_rate_limits(
+                    &server,
+                    RateLimitRefreshOrigin::StatusCommand { request_id },
+                );
+                let read =
+                    super::backend_banner_recovery_tests::next_rate_limits_loaded(&mut events)
+                        .await?;
+                assert_matches!(&read, AppEvent::RateLimitsLoaded { result: Err(_), .. });
+                Box::pin(app.handle_event(&mut tui, &mut server, read)).await?;
+                let params = recorded_params(&requests, "account/rateLimits/read");
+                assert_eq!(params.last().unwrap()["threadId"], id.to_string());
+                // Only custom reports usageUnavailable. The gateway returns HTTP 404 and the
+                // parked alt thread retains its old account route. Neither response is spend.
+                assert_eq!(
+                    app.rate_limit_poll_deadline().is_some(),
+                    matches!(provider, "gateway" | "alt"),
+                    "{provider}"
+                );
+                let card = render_bottom_popup(&app.chat_widget, /*width*/ 120);
+                assert!(!card.contains("Monthly spend"), "{card}");
+                assert!(!card.contains("chatgpt.com/settings/usage"), "{card}");
+                app.chat_widget
+                    .handle_key_event(KeyEvent::from(KeyCode::Esc));
+            }
+            // Reset credits belong to the account even when the active provider has its own quota.
             let origin = RateLimitRefreshOrigin::ResetPicker {
                 request_id: app.chat_widget.show_rate_limit_reset_loading_popup(),
             };
             app.refresh_rate_limits(&server, origin);
             let read =
                 super::backend_banner_recovery_tests::next_rate_limits_loaded(&mut events).await?;
+            assert_matches!(
+                &read,
+                AppEvent::RateLimitsLoaded {
+                    source: RateLimitSource::Account,
+                    result: Ok(_),
+                    ..
+                }
+            );
             Box::pin(app.handle_event(&mut tui, &mut server, read)).await?;
+            let params = recorded_params(&requests, "account/rateLimits/read");
+            assert_eq!(
+                params.last().unwrap()["threadId"],
+                serde_json::json!(shares_quota.then_some(id))
+            );
+            let picker = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+            assert!(
+                picker.contains("1 usage limit reset available."),
+                "{picker}"
+            );
             assert_eq!(
                 app.chat_widget.usage_notice(/*width*/ 100).is_some(),
                 shares_quota
             );
+            if provider == "openai" {
+                app.ensure_thread_channel(id).mark_replay_only();
+                app.refresh_rate_limits(&server, RateLimitRefreshOrigin::Periodic);
+                let read =
+                    super::backend_banner_recovery_tests::next_rate_limits_loaded(&mut events)
+                        .await?;
+                assert_matches!(&read, AppEvent::RateLimitsLoaded { result: Ok(_), .. });
+                Box::pin(app.handle_event(&mut tui, &mut server, read)).await?;
+                let params = recorded_params(&requests, "account/rateLimits/read");
+                assert_eq!(params.last().unwrap()["threadId"], serde_json::Value::Null);
+            }
+            app.chat_widget.handle_key_event(KeyCode::Esc.into());
         }
     }
     server.shutdown().await?;
@@ -313,6 +428,12 @@ async fn cloud_fresh_session_refreshes_account_without_project_config() -> Resul
         let mut session = test_thread_session(id, app.config.cwd.to_path_buf());
         session.model_provider_id = provider.into();
         let prepared = PreparedFreshSession {
+            thread: Box::new(crate::app::agents_overview::tests::overview_thread(
+                id,
+                /*parent_thread_id*/ None,
+                "",
+                ThreadStatus::Idle,
+            )),
             started: AppServerStartedThread {
                 session,
                 turns: Vec::new(),
@@ -343,7 +464,7 @@ async fn cloud_fresh_session_refreshes_account_without_project_config() -> Resul
             ));
             loop {
                 tokio::select! {
-                    () = &mut adopt => break,
+                    _ = &mut adopt => break,
                     command = commands.recv() => {
                         let command = command.expect("account request");
                         let CloudOperation::Request(request) = command.operation else {
@@ -502,6 +623,7 @@ async fn new_session_on_same_provider_preserves_quota_and_pending_recovery() -> 
         request_id,
         origin: RateLimitRefreshOrigin::Recovery,
         hard_stop_generation,
+        source: RateLimitSource::Account,
         result: Ok(super::rate_limits::account_rate_limits_response(snapshot)),
     };
     Box::pin(app.handle_event(&mut tui, &mut server, reply)).await?;
@@ -530,7 +652,7 @@ async fn switching_to_a_cached_side_chat_clears_the_previous_providers_quota() -
         .await?;
     app.drain_active_thread_events(&mut tui).await?;
     set_chatgpt_auth(&mut app.chat_widget);
-    assert!(app.chat_widget.rate_limit_refresh_interval().is_some());
+    assert_eq!(app.rate_limit_source(), Some(RateLimitSource::Account));
     let quota = super::rate_limits::rate_limit_snapshot(
         /*used_percent*/ 73, /*rate_limit_reached_type*/ None,
         /*spend_control_reached*/ None,
@@ -569,6 +691,7 @@ async fn switching_to_a_cached_side_chat_clears_the_previous_providers_quota() -
         AppEvent::RateLimitsLoaded {
             request_id,
             hard_stop_generation,
+            source: RateLimitSource::Account,
             origin: RateLimitRefreshOrigin::Periodic,
             result: Ok(super::rate_limits::account_rate_limits_response(quota)),
         },
@@ -577,7 +700,7 @@ async fn switching_to_a_cached_side_chat_clears_the_previous_providers_quota() -
     let state = serde_json::to_value(app.chat_widget.statusline_state())?;
     assert_eq!(state["thread"]["model"]["provider"], "amazon-bedrock");
     assert_eq!(state["account"]["rate_limits"], serde_json::json!([]));
-    assert!(app.chat_widget.rate_limit_refresh_interval().is_none());
+    assert_eq!(app.rate_limit_source(), None);
     server.shutdown().await?;
     Ok(())
 }
@@ -679,7 +802,7 @@ async fn new_sessions_preserve_yolo_launch_and_later_permission_choices() -> Res
             /*new_thread_name*/ None,
         )
         .await;
-        let cached = app.primary_session_configured.as_ref().unwrap().clone();
+        let cached = app.root_session().await.unwrap();
         let mut resumed = cached.clone();
         resumed.approval_policy = AskForApproval::OnRequest;
         resumed.permission_profile = PermissionProfile::read_only();
@@ -1014,10 +1137,7 @@ async fn replacement_uses_server_defaults_and_preserves_explicit_launch_settings
         }
         assert!(starts[0]["approvalsReviewer"].is_null(), "{explicit}");
         if explicit == "other_provider" {
-            let session = app
-                .primary_session_configured
-                .as_ref()
-                .expect("started thread");
+            let session = app.root_session().await.expect("started thread");
             assert_eq!(
                 (
                     session.model_provider_id.as_str(),
@@ -1432,6 +1552,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             let source = crate::start_embedded_app_server_for_picker(&app.config).await?;
             let source_id = source.backend_id();
             let destination = server.backend_id();
+            app.bind_test_backend(source.backend_id());
             let mut backends = BackendSessions::from_initial(source, vec![server]);
             let destination_cwd = tempdir()?;
             std::fs::create_dir(destination_cwd.path().join(".codex"))?;
@@ -1471,7 +1592,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
                 .unwrap_err();
             assert!(error.contains("replacement unavailable"));
             assert_eq!(std::fs::read(&preference_path).ok(), original_preferences);
-            assert_eq!(backends.displayed_owner(), source_id);
+            assert_eq!(app.selected_backend_id(), source_id);
             assert_eq!(app.runtime_approval_policy_override, source_policy);
             assert_eq!(
                 recorded_params(&requests, "thread/start").last().unwrap()["approvalPolicy"],
@@ -1502,7 +1623,7 @@ async fn replacement_failure_keeps_current_task_and_restores_input() -> Result<(
             )
             .await
             .expect("retry switching to the trusted destination");
-            assert_eq!(backends.displayed_owner(), retry_id);
+            assert_eq!(app.selected_backend_id(), retry_id);
             assert_eq!(
                 backends.settings[&source_id].runtime.approval_policy,
                 source_policy
@@ -1545,6 +1666,7 @@ async fn backend_handoff_errors_are_snapshotted() -> Result<()> {
         cwd: None,
         history_mode: None,
     };
+    app.bind_test_backend(source.backend_id());
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
@@ -1591,13 +1713,78 @@ async fn mismatched_thread_server(config: &Config, id: ThreadId) -> Result<Recor
 }
 
 #[tokio::test]
+async fn a_conflicting_fork_or_start_keeps_the_original_editors() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let current = crate::tests::write_session_rollout(
+        app.config.codex_home.as_path(),
+        "2025-01-02T10-00-00",
+        "2025-01-02T10:00:00Z",
+        "saved session",
+        &app.config.model_provider_id,
+        app.config.cwd.as_path(),
+    )?;
+    let foreign = crate::backend_id::BackendId::new().thread(ThreadId::new());
+    let (mut server, requests, proxy) =
+        mismatched_thread_server(&app.config, foreign.thread_id).await?;
+    let selected = server.backend_id().thread(current);
+    app.bind_test_backend(selected.backend_id);
+    let session = test_thread_session(current, app.config.cwd.to_path_buf());
+    app.enqueue_primary_thread_session(session, Vec::new())
+        .await?;
+    app.chat_widget.insert_str("keep this draft");
+    app.claim_thread_owner(foreign)?;
+    let saved = app.chat_widget.capture_thread_input_state().unwrap();
+    app.threads.input_states.insert(foreign, saved.clone());
+    let original = app.chat_widget.view_id().clone();
+
+    let fork = AppEvent::ForkCurrentSession {
+        name: Some("fork".into()),
+    };
+    boxed_future!(app.handle_event(&mut tui, &mut server, fork)).await?;
+    assert_eq!(recorded_params(&requests, "thread/fork").len(), 1);
+    assert!(recorded_params(&requests, "thread/name/set").is_empty());
+    assert_eq!(app.thread_views.current_key(), Some(selected));
+
+    let started = server.start_thread(&app.config).await?;
+    // A startup response can arrive after the user has already opened another task.
+    app.handle_startup_thread_started(&mut server, Ok(started.clone()))
+        .await?;
+    app.pending_startup_thread_start = true;
+    let error = app
+        .handle_startup_thread_started(&mut server, Ok(started))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(crate::backend_id::FOREIGN_SESSION)
+    );
+    assert_eq!(app.thread_views.current_key(), Some(selected));
+    assert_eq!(app.chat_widget.view_id(), &original);
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "keep this draft"
+    );
+    assert_eq!(app.threads.input_states.get(&foreign), Some(&saved));
+    let releases = recorded_params(&requests, "thread/unsubscribe");
+    assert_eq!(
+        releases,
+        vec![serde_json::json!({"threadId": foreign.thread_id}); 3]
+    );
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn start_accepts_a_shared_id_but_resume_requires_the_requested_id() -> Result<()> {
     let (mut app, _events, _) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let source = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let owner = source.backend_id();
     let current = ThreadId::new();
-    app.app_server_backend_id = Some(owner);
+    app.bind_test_backend(owner);
     let cwd = app.config.cwd.to_path_buf();
     let session = test_thread_session(current, cwd.clone());
     app.enqueue_primary_thread_session(session, Vec::new())
@@ -1634,7 +1821,7 @@ async fn start_accepts_a_shared_id_but_resume_requires_the_requested_id() -> Res
     .await?;
     assert_eq!(recorded_params(&requests, "thread/resume").len(), 1);
     assert!(recorded_params(&requests, "turn/start").is_empty());
-    assert_eq!(backends.displayed_owner(), owner);
+    assert_eq!(app.selected_backend_id(), owner);
     assert_eq!(app.active_thread_id(), Some(current));
     assert_eq!(app.runtime_approval_policy_override, Some(policy));
     assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
@@ -1679,12 +1866,26 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
         /*failed_thread_name*/ None,
     )
     .await?;
-    let (mut destination, destination_requests, destination_proxy) = start_recording_app_server(
-        &app.config,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-    )
-    .await?;
+    app.chat_widget.statusline_feature_enabled = true;
+    let policy = tempdir()?;
+    let requirements = policy.path().join("requirements.toml");
+    std::fs::write(
+        &requirements,
+        "features.tui_extensions_statusline = false\n",
+    )?;
+    let (mut destination, destination_requests, destination_proxy) =
+        start_recording_app_server_with_history(
+            &app.config,
+            HistoryCapabilities::Current,
+            /*blocked_thread_list*/ None,
+            /*failed_thread_name*/ None,
+            crate::app_server_session::ThreadParamsMode::Embedded,
+            LoaderOverrides {
+                system_requirements_path: Some(requirements),
+                ..LoaderOverrides::without_managed_config_for_tests()
+            },
+        )
+        .await?;
     let destination_id = destination.backend_id();
     let resumed = destination.start_thread(&app.config).await?;
     let resumed_id = resumed.session.thread_id;
@@ -1715,8 +1916,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
     let task = destination
         .thread_read(resumed_id, /*include_turns*/ false)
         .await?;
-    app.backend_registry
-        .register_started(destination_id, &resumed)?;
+    app.claim_thread_owner(destination_id.thread(resumed_id))?;
     app.threads
         .overview
         .threads
@@ -1776,6 +1976,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
             .dispatched_requests
             .insert(resumed_id, vec![buffered]);
     }
+    app.bind_test_backend(source.backend_id());
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     backends
         .settings
@@ -1786,14 +1987,10 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
             model_provider: "repaired-provider".into(),
         },
     );
-    let destination_slot = backends
-        .slot(destination_id)
-        .expect("registered destination");
-    backends
-        .parked_inputs_mut(destination_slot)
-        .insert(resumed_id, stale_input);
-    let source_id = backends.displayed_owner();
-    app.app_server_backend_id = Some(source_id);
+    app.threads
+        .input_states
+        .insert(destination_id.thread(resumed_id), stale_input);
+    let source_id = app.selected_backend_id();
     let source_cwd = tempdir()?;
     app.runtime_working_directory_override = Some(source_cwd.path().to_path_buf());
     app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
@@ -1806,6 +2003,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
     app.resume_backend_session(&mut tui, &mut backends, target)
         .await?;
 
+    assert!(!app.chat_widget.custom_statusline_enabled());
     let resumes = recorded_params(&destination_requests, "thread/resume");
     assert_eq!(resumes.len(), 1);
     assert_ne!(resumes[0]["cwd"], serde_json::json!(source_cwd.path()));
@@ -1842,7 +2040,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
     }
     assert!(app.agents_overview.workspace.is_open());
     assert!(!app.workspace_center_owns_input());
-    assert_eq!(backends.displayed_owner(), destination_id);
+    assert_eq!(app.selected_backend_id(), destination_id);
     assert_eq!(app.chat_widget.thread_id(), Some(resumed_id));
     assert!(!app.chat_widget.has_provider_error());
     assert_eq!(
@@ -1865,7 +2063,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
         let source_slot = backends.slot(source_id).expect("source backend");
         let collision =
             exec_approval_request(resumed_id, "turn", "collision", /*approval_id*/ None);
-        let (session, parked_inputs) = backends.session_and_parked_inputs(source_slot);
+        let session = backends.session_at(source_slot);
         let buffered = crate::app::app_server_requests::BufferedServerRequest::new(
             collision.clone(),
             &session.request_handle(),
@@ -1879,8 +2077,6 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
         );
         app.handle_polled_backend_event(
             session,
-            destination_id,
-            parked_inputs,
             AppServerSessionEvent {
                 backend_id: source_id,
                 event: codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
@@ -1920,6 +2116,7 @@ async fn check_resumed_backend_handoff(running: bool) -> Result<()> {
             },
         )
         .await?;
+        assert!(app.chat_widget.custom_statusline_enabled());
         assert!(
             app.threads
                 .pending_app_server_requests
@@ -2032,8 +2229,7 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
         boxed_future!(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let blank = server.start_thread(&app.config).await?;
     let thread_id = blank.session.thread_id;
-    app.backend_registry
-        .register_started(server.backend_id(), &blank)?;
+    app.claim_thread_owner(server.backend_id().thread(thread_id))?;
     app.threads.overview.blank_sessions.insert(thread_id, blank);
 
     // Returning to the backend through another task leaves this cached blank untouched.
@@ -2053,7 +2249,9 @@ async fn same_backend_reopen_recovers_history_for_a_stale_blank() -> Result<()> 
     app.chat_widget.set_model("stale-model");
     app.chat_widget.apply_external_edit("saved draft".into());
     let draft = app.chat_widget.capture_thread_input_state().unwrap();
-    app.agents_overview.input_states.insert(thread_id, draft);
+    app.threads
+        .input_states
+        .insert(app.thread_view_key(thread_id), draft);
     expected_mode.mode = ModeKind::Plan;
     expected_mode.settings.developer_instructions = Some("Updated by the other client".into());
     assert!(
@@ -2151,9 +2349,20 @@ async fn check_retained_draft_handoff(
         cwd: Some(app.config.cwd.to_path_buf()),
         history_mode: None,
     };
-    app.backend_registry
-        .register_started(destination_id, &blank)?;
+    app.claim_thread_owner(destination_id.thread(thread_id))?;
     if retained_blank {
+        // A changed configuration can leave only the idle store and the blank-session fallback.
+        let store = crate::app::thread_events::ThreadEventStore::new_with_session(
+            /*capacity*/ 1,
+            blank.session.clone(),
+            Vec::new(),
+        );
+        app.threads.parked_stores.insert(
+            destination_id.thread(thread_id),
+            crate::app::backend_threads::ParkedSubscription::new(Arc::new(
+                tokio::sync::Mutex::new(store),
+            )),
+        );
         app.threads.overview.blank_sessions.insert(thread_id, blank);
     }
     if !saved_history {
@@ -2199,14 +2408,15 @@ async fn check_retained_draft_handoff(
         .restore_user_message_to_composer("draft for the displayed task".into());
     app.backend_registry.connect(&source);
     app.backend_registry.connect(&destination);
+    app.bind_test_backend(source.backend_id());
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     let destination_slot = backends
         .slot(destination_id)
         .expect("registered destination");
-    backends
-        .parked_inputs_mut(destination_slot)
-        .insert(thread_id, retained);
-    let outgoing = backends.displayed_owner();
+    app.threads
+        .input_states
+        .insert(destination_id.thread(thread_id), retained);
+    let outgoing = app.selected_backend_id();
 
     // Both the live blank and the loaded thread can have newer server permissions.
     let check_permissions = history_capabilities == HistoryCapabilities::Current;
@@ -2248,16 +2458,15 @@ async fn check_retained_draft_handoff(
                 backend_id: destination_id,
                 event,
             };
-            let (destination, parked_inputs) = backends.session_and_parked_inputs(destination_slot);
-            app.handle_polled_backend_event(destination, outgoing, parked_inputs, event)
-                .await;
+            let destination = backends.session_at(destination_slot);
+            app.handle_polled_backend_event(destination, event).await;
         } else if saved_history && retained_blank {
             // A formerly blank thread must ignore settings cached before it acquired history.
             let mut stale_update = update;
             stale_update.thread_settings.model = "old-model".into();
-            backends
-                .parked_inputs_mut(destination_slot)
-                .get_mut(&thread_id)
+            app.threads
+                .input_states
+                .get_mut(&destination_id.thread(thread_id))
                 .unwrap()
                 .pending_thread_settings = Some(stale_update);
         }
@@ -2278,7 +2487,6 @@ async fn check_retained_draft_handoff(
     backends.settings.insert(destination_id, settings);
     if history_capabilities == HistoryCapabilities::LegacyOnly {
         app.app_server_target = AppServerTarget::Cloud;
-        app.app_server_backend_id = Some(backends.displayed_owner());
         app.bind_thread_view(/*thread_id*/ None);
         assert!(app.begin_reconnect());
     }
@@ -2292,7 +2500,7 @@ async fn check_retained_draft_handoff(
         .await?;
 
     assert_eq!(
-        backends.displayed_owner(),
+        app.selected_backend_id(),
         destination_id,
         "handoff errors: {:?}; reads: {:?}; pages: {:?}; resumes: {:?}",
         std::iter::from_fn(|| events.try_recv().ok())
@@ -2547,13 +2755,16 @@ async fn returning_to_cloud_replays_a_turn_identified_after_navigation() -> Resu
         AppServerClient::Cloud(client),
         crate::app_server_session::ThreadParamsMode::Remote,
     );
-    app.app_server_backend_id = Some(owner);
+    app.bind_test_backend(owner);
     let id = ThreadId::new();
     let session = test_thread_session(id, app.config.cwd.to_path_buf());
     app.enqueue_primary_thread_session(session.clone(), Vec::new())
         .await?;
     let ((), identified) = tokio::join!(
-        app.detach_idle_threads_for_navigation(&mut server, ThreadId::new()),
+        app.detach_idle_threads_for_navigation(
+            &mut server,
+            crate::backend_id::BackendId::new().thread(id)
+        ),
         async {
             let command = commands.recv().await.unwrap();
             let CloudOperation::UnsubscribeIfIdle { identified, .. } = command.operation else {
@@ -2572,12 +2783,11 @@ async fn returning_to_cloud_replays_a_turn_identified_after_navigation() -> Resu
         turn_started_notification(id, "running"),
         agent_message_delta_notification(id, "running", "answer", "One"),
     ] {
-        app.threads
-            .observe_parked_event(
-                owner,
-                &AppServerEvent::ServerNotification(Box::new(notification)),
-            )
-            .await;
+        app.observe_parked_root_event(
+            owner,
+            &AppServerEvent::ServerNotification(Box::new(notification)),
+        )
+        .await;
     }
     app.enqueue_primary_thread_session(session, Vec::new())
         .await?;
@@ -2619,6 +2829,12 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
     let mut session = test_thread_session(ThreadId::new(), cwd);
     session.model_provider_id = app.chat_widget.quota_provider_id().to_owned();
     let prepared = PreparedFreshSession {
+        thread: Box::new(crate::app::agents_overview::tests::overview_thread(
+            session.thread_id,
+            /*parent_thread_id*/ None,
+            "",
+            ThreadStatus::Idle,
+        )),
         started: AppServerStartedThread {
             session,
             turns: Vec::new(),
@@ -2635,6 +2851,7 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
         AppServerClient::Cloud(client),
         crate::app_server_session::ThreadParamsMode::Remote,
     );
+    app.bind_test_backend(server.backend_id());
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tokio::join!(
         crate::boxed_future!(app.adopt_fresh_session(
@@ -2657,7 +2874,11 @@ async fn fresh_session_saves_input_restored_by_a_queued_interrupt() -> Result<()
                 .unwrap();
         }
     );
-    let input = app.agents_overview.input_states.remove(&source).unwrap();
+    let input = app
+        .threads
+        .input_states
+        .remove(&app.thread_view_key(source))
+        .unwrap();
     app.chat_widget.restore_thread_input_state(
         Some(input),
         crate::chatwidget::ThreadInputStateRestoreMode {
@@ -2710,6 +2931,7 @@ async fn create_statusline_keeps_the_draft_editable() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.pause_events();
     let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.bind_test_backend(server.backend_id());
     app.handle_event(&mut tui, &mut server, create).await?;
     assert_ne!(app.chat_widget.thread_id(), Some(source));
     let draft = app.chat_widget.composer_draft_snapshot();
@@ -2738,7 +2960,11 @@ async fn create_statusline_keeps_the_draft_editable() -> Result<()> {
     assert!(!edited.text.contains("$create-statusline"));
     assert!(edited.mention_bindings.is_empty());
 
-    let input = app.agents_overview.input_states.remove(&source).unwrap();
+    let input = app
+        .threads
+        .input_states
+        .remove(&app.thread_view_key(source))
+        .unwrap();
     app.chat_widget.restore_thread_input_state(
         Some(input),
         crate::chatwidget::ThreadInputStateRestoreMode {
@@ -2840,10 +3066,7 @@ async fn provider_continuation_starts_current_provider_and_drafts_saved_referenc
             assert!(!app.chat_widget.has_provider_error());
             assert_eq!(app.chat_widget.current_model(), "current-model");
             assert_eq!(
-                app.primary_session_configured
-                    .as_ref()
-                    .unwrap()
-                    .model_provider_id,
+                app.root_session().await.unwrap().model_provider_id,
                 "openai"
             );
             let mut submissions = Vec::new();
@@ -2949,6 +3172,7 @@ async fn backend_cycling_waits_for_foreground_and_parked_voice_calls() -> Result
         app.chat_widget
             .restore_user_message_to_composer("keep draft".into());
         assert!(app.backend_draft().is_none());
+        app.bind_test_backend(source.backend_id());
         let mut backends = BackendSessions::from_initial(source, vec![destination]);
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let error = app
@@ -2979,7 +3203,7 @@ async fn backend_cycling_waits_for_foreground_and_parked_voice_calls() -> Result
         insta::allow_duplicates! {
             insta::assert_snapshot!(next_history_message(&mut events), @"■ End the voice call before switching.");
         }
-        assert_eq!(backends.displayed_owner(), source_id);
+        assert_eq!(app.selected_backend_id(), source_id);
         assert_eq!(app.voice_owner_thread_id(), Some(thread_id));
         assert_eq!(app.chat_widget.composer_text_with_pending(), "keep draft");
         backends.shutdown().await?;
@@ -3010,6 +3234,7 @@ async fn cloud_switch_wait_keeps_draft_editable_without_submitting_to_local() ->
     let late_input_at = std::cell::Cell::new(None);
     let input = [
         TuiEvent::Key(KeyCode::Enter.into()),
+        TuiEvent::Key(KeyCode::Esc.into()),
         TuiEvent::Key(KeyCode::Char('q').into()),
         TuiEvent::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT)),
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
@@ -3220,11 +3445,14 @@ async fn cloud_switch_wait_preserves_legacy_vim_escape_and_search_acceptance() -
             TuiEvent::Key(KeyCode::Char('?').into()),
             TuiEvent::Key(KeyCode::Char('l').into()),
             TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Key(KeyCode::Char('d').into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
             TuiEvent::Key(KeyCode::Char('x').into()),
         ]),
         ClipboardHandoff::SettleBeforeNextView,
     )
     .await?;
+    assert!(!app.chat_widget.cloud_submission_pending());
     assert_eq!(app.chat_widget.composer_draft_snapshot().text, "apha beta");
     let draft_mode = crate::bottom_pane::RestrictedInputMode::DraftHandoff;
     for (key, expected) in [
@@ -3255,6 +3483,7 @@ async fn cloud_switch_wait_preserves_legacy_vim_escape_and_search_acceptance() -
 #[tokio::test]
 async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
     use crate::app::cloud_switch_wait::ClipboardHandoff;
+    use crate::app::cloud_switch_wait::finish_failed_cloud_switch;
     use crate::app::cloud_switch_wait::wait_for_cloud_switch;
 
     let (mut app, _app_events, _operations) = make_test_app_with_channels().await;
@@ -3288,5 +3517,30 @@ async fn cloud_switch_wait_displays_pending_submission_hint() -> Result<()> {
             .trim(),
         @"Connecting to Cloud…"
     );
+    app.chat_widget.apply_external_edit("/plxan it".into());
+    app.chat_widget.set_composer_cursor(/*cursor*/ 4);
+    wait_for_cloud_switch(
+        &mut app,
+        &mut tui,
+        std::future::ready(Ok::<_, std::convert::Infallible>(())),
+        tokio_stream::iter([
+            TuiEvent::Key(KeyCode::Backspace.into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Paste("ignored while queued".into()),
+        ]),
+        ClipboardHandoff::ContinueEditing,
+    )
+    .await?;
+    let draft = app.chat_widget.composer_draft_snapshot();
+    assert_eq!(draft.text_elements.len(), 1);
+    let rendered = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    insta::assert_snapshot!(
+        rendered.lines().find(|line| line.contains("Queued for Cloud")).unwrap().trim(),
+        @"Queued for Cloud  · esc edit/cancel"
+    );
+    let _ = finish_failed_cloud_switch(&mut app, &mut tui, tokio_stream::empty()).await;
+    assert!(!app.chat_widget.cloud_submission_pending());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "/plan it");
     Ok(())
 }

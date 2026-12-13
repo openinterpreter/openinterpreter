@@ -82,6 +82,7 @@ async fn account_updated_with_backend_only_auth_enables_thread_usage() -> Result
     assert!(!app.chat_widget.has_chatgpt_account());
     assert!(app.chat_widget.has_codex_backend_auth());
     assert_matches!(app_event_rx.try_recv(), Ok(AppEvent::FetchModels { .. }));
+    assert_matches!(app_event_rx.try_recv(), Ok(AppEvent::RefreshPluginMentions));
     app.chat_widget.show_status(/*quota_request*/ None);
     assert_matches!(
         app_event_rx.try_recv(),
@@ -135,6 +136,7 @@ async fn quota_reply_updates_account_in_open_status_view() -> Result<()> {
             origin,
             request_id,
             hard_stop_generation,
+            source: RateLimitSource::Account,
             result: Ok(super::rate_limits::account_rate_limits_response(quota)),
         },
     )

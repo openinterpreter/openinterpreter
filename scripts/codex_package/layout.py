@@ -50,6 +50,8 @@ def build_package_dir(
         bin_dir / entrypoint_name,
         is_windows=spec.is_windows,
     )
+    if (alias_name := variant.alias_name(spec)) is not None:
+        shutil.copy(bin_dir / entrypoint_name, bin_dir / alias_name)
     copy_executable(
         inputs.code_mode_host_bin,
         bin_dir / f"codex-code-mode-host{spec.exe_suffix}",
@@ -136,6 +138,8 @@ def validate_package_dir(
         Path("bin") / f"codex-exec-server{spec.exe_suffix}",
         Path("codex-path") / spec.rg_name,
     ]
+    if (alias_name := variant.alias_name(spec)) is not None:
+        required_files.append(Path("bin") / alias_name)
     executable_files = list(required_files)
 
     if spec.is_linux:

@@ -227,7 +227,7 @@ impl RequestUserInputOverlay {
             composer_submit_hint: keymap.primary_hint(KeymapContext::Composer, "submit"),
             interrupt_turn_keys: keymap.chat.interrupt_turn.clone(),
             interrupt_turn_hint: keymap.primary_hint(KeymapContext::Chat, "interrupt_turn"),
-            list_keymap: keymap.list,
+            list_keymap: keymap.list.clone(),
         };
         overlay.reset_for_request();
         overlay.ensure_focus_available();
@@ -1146,6 +1146,10 @@ impl RequestUserInputOverlay {
 }
 
 impl BottomPaneView for RequestUserInputOverlay {
+    fn cancel_vim_count(&mut self) {
+        self.composer.cancel_vim_count();
+    }
+
     fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
         if self.confirm_unanswered_active() {
             return crate::keymap::KeymapContextSet::default();
@@ -2302,7 +2306,7 @@ mod tests {
                 pane.handle_paste("Phase ".into());
                 pane.handle_key_event(KeyCode::Home.into());
             } else if vim {
-                keymap.vim_normal.substitute_char = f12;
+                std::sync::Arc::make_mut(&mut keymap.vim_normal).substitute_char = f12;
                 pane.handle_paste("Phase x".into());
                 pane.set_vim_enabled(/*enabled*/ true);
                 pane.handle_key_event(KeyCode::Char('$').into());

@@ -28,6 +28,7 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
 use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::terminal_error_event;
 use crate::session::FileAudioDurations;
 use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
@@ -260,7 +261,7 @@ async fn run_compact_task_inner(
         sess.track_turn_codex_error(turn_context.as_ref(), err);
         // Pre-turn failures are reported after preserving the incoming prompt.
         if !matches!(phase, CompactionPhase::PreTurn) {
-            let event = EventMsg::Error(err.to_error_event(/*message_prefix*/ None));
+            let event = EventMsg::Error(terminal_error_event(err, /*message_prefix*/ None));
             sess.send_event(&turn_context, event).await;
         }
     }
@@ -805,6 +806,7 @@ fn build_compacted_history_with_limit(
             let mut harness_metadata = message.harness_metadata.cloned();
             if let Some(metadata) = &mut harness_metadata {
                 metadata.file_audio_transcripts.clear();
+                metadata.inline_audio_transcripts.clear();
             }
             let preserve_content = tokens <= remaining
                 && content

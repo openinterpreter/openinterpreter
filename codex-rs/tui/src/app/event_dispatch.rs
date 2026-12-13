@@ -3,11 +3,13 @@
 //! This module contains the exhaustive `AppEvent` dispatcher and exit-mode handling. Large domain
 //! actions are delegated to focused app submodules so the central match remains the routing layer.
 
+use super::model_defaults::ModelSelectionScope;
 use super::rate_limit_refresh::RateLimitReadStatus;
 use super::rate_limit_refresh::RateLimitRefreshOutcome;
 use super::session_lifecycle::FreshSessionStart;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
+use crate::app_event::RateLimitReadError;
 use crate::app_event::RecapTrigger;
 use crate::app_event::ThreadTitleDestination;
 use crate::app_server_session::ForkGoalContinuation;
@@ -18,7 +20,6 @@ use crate::config_update::format_config_error;
 use crate::external_agent_config_migration::flow::ExternalAgentConfigMigrationFlowOutcome;
 use crate::pager_overlay::TranscriptHistoryState;
 use crate::session_resume::cwds_differ;
-use crate::status::StatusAccountDisplay;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::ThreadGoalStatus;
 use codex_app_server_protocol::ThreadStatus;
@@ -56,7 +57,7 @@ impl App {
         app_server: &'a mut AppServerSession,
         event: AppEvent,
     ) -> futures::future::LocalBoxFuture<'a, Result<AppRunControl>> {
-        let Some(event) = self.route_thread_view_event(app_server, event) else {
+        let Some(event) = self.route_thread_view_event(tui, app_server, event) else {
             return Box::pin(async { Ok(AppRunControl::Continue) });
         };
         // Opening a Dot constructs a chat widget. Poll it without the larger dispatcher frame.
@@ -115,7 +116,7 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         if self.reconnect.offline
-            && self.app_server_backend_id == Some(app_server.backend_id())
+            && self.selected_backend_id() == app_server.backend_id()
             && matches!(&event, AppEvent::DynamicToolThreadStarted { .. } | AppEvent::TaskToolsAvailable { .. })
         {
             return Ok(AppRunControl::Continue);
@@ -123,7 +124,9 @@ impl App {
         if self.reconnect.offline
             && !matches!(
                 &event,
-                AppEvent::OpenDaemonMenu
+                AppEvent::RetryReconnect
+                    | AppEvent::ExitFromReconnect
+                    | AppEvent::OpenDaemonMenu
                     | AppEvent::OpenWarnings
                     | AppEvent::StatusLineSetup { .. }
                     | AppEvent::OpenStatuslinePicker(_)
@@ -159,11 +162,11 @@ impl App {
                     | AppEvent::ConfirmDaemonUpdate(_)
                     | AppEvent::RunDaemonUpdate(_)
                     | AppEvent::ThreadInterruptFailed(_)
+                    | AppEvent::OlderThreadHistoryLoaded { .. }
                     | AppEvent::InsertHistoryCell(_)
                     | AppEvent::InsertRecoveredHistoryCell { .. }
                     | AppEvent::CompleteBackgroundCommand(_)
                     | AppEvent::CommitRealtimeTranscriptHistory
-                    | AppEvent::ParkSideCompanion { .. }
                     | AppEvent::SideCreated { .. }
                     | AppEvent::SideChatRemovalFinished { .. }
                     | AppEvent::SideChatArchived { .. }
@@ -176,13 +179,14 @@ impl App {
                     | AppEvent::SidebarDocumentLoaded { .. }
                     | AppEvent::SidebarFilesLoaded { .. }
                     | AppEvent::SavedSideChatsLoaded { .. }
-                    | AppEvent::SideReplayFinished(_)
+                    | AppEvent::ThreadReplayFinished(_)
                     | AppEvent::ResetTranscriptForThreadSwitch
                     | AppEvent::ResetTranscriptForThreadSwitchPreservingScreen
                     | AppEvent::FinishPromptRevert { .. }
                     | AppEvent::ManagedWorktreeCreated(_)
                     | AppEvent::AgentsOverviewWorktreeCreated(_)
                     | AppEvent::AgentsOverviewPinToggled { .. }
+                    | AppEvent::ThreadNameSaved { .. }
                     | AppEvent::ArchiveFinished { .. }
                     | AppEvent::OpenAgentsOverview
                     | AppEvent::ShowMoreAgentsOverview
@@ -312,6 +316,16 @@ impl App {
             AppEvent::ThreadInterruptFailed(failure) => {
                 self.report_interrupt_failure(failure);
             }
+            AppEvent::RetryReconnect => {
+                if self.can_retry_reconnect() {
+                    self.retry_reconnect();
+                }
+            }
+            AppEvent::ExitFromReconnect => {
+                if self.can_retry_reconnect() {
+                    self.confirm_reconnect_exit();
+                }
+            }
             AppEvent::OpenDaemonMenu => {
                 let policy_error = if self.daemon_cli_executable.is_some()
                     && !matches!(self.app_server_target, AppServerTarget::Remote { .. } | AppServerTarget::Cloud)
@@ -375,8 +389,10 @@ impl App {
             {
                 self.skill_load_warnings.startup_complete = true;
             }
-            AppEvent::PluginMentionsLoaded { ref cwd, .. }
-                if cwds_differ(cwd, self.config.cwd.as_path()) => {}
+            AppEvent::PluginMentionsLoaded { backend, request_id, ref cwd, .. }
+                if backend != app_server.backend_id()
+                    || self.chat_widget.pending_plugin_mentions_refresh != Some(request_id)
+                    || cwds_differ(cwd, self.config.cwd.as_path()) => {}
             AppEvent::ChooseNewSessionCheckout { name }
                 if self.chat_widget.managed_worktree_available() =>
             {
@@ -499,7 +515,7 @@ impl App {
                 requested_cwd,
             } => {
                 if self.pending_working_directory_change.is_some()
-                    || self.primary_thread_id != Some(thread_id)
+                    || self.root_thread_id() != Some(thread_id)
                     || !self.chat_widget.can_change_working_directory(thread_id)
                 {
                     self.chat_widget.add_error_message(
@@ -542,7 +558,7 @@ impl App {
                 let thread_id = result.as_ref().ok().map(|started| started.session.thread_id);
                 self.handle_startup_thread_started(app_server, result).await?;
                 if let Some(thread_id) = thread_id
-                    && self.current_displayed_thread_id() == Some(thread_id)
+                    && self.thread_views.current_key() == Some(app_server.backend_id().thread(thread_id))
                     && let Some(environment) = cloud_environment
                 {
                     self.threads.overview.draft_cloud_environments.insert(thread_id, (app_server.backend_id(), environment));
@@ -635,15 +651,16 @@ impl App {
                 if self.chat_widget.thread_id() == Some(thread_id)
                     && self.overlay.is_none()
                     && self.scrollback_has_older_history
+                    && !app_server.pages_on_demand(Some(thread_id))
                 {
                     self.request_older_history_page(app_server, thread_id);
                 }
             }
-            AppEvent::OlderThreadHistoryLoaded {
-                thread_id,
-                cursor,
-                result,
-            } => {
+            AppEvent::OlderThreadHistoryLoaded { key, cursor, result } => {
+                if key.backend_id != app_server.backend_id() {
+                    return Ok(AppRunControl::Continue);
+                }
+                let thread_id = key.thread_id;
                 if let Err(err) = self
                     .handle_older_history_page(tui, app_server, thread_id, &cursor, result)
                     .await
@@ -843,9 +860,7 @@ impl App {
                                 if let Some(job) = task.task { job.abort(); }
                             }
                             self.discard_thread_local_state(thread_id).await;
-                            if backend_id == app_server.backend_id() {
-                                self.agents_overview.input_states.remove(&thread_id);
-                            }
+                            self.threads.input_states.remove(&backend_id.thread(thread_id));
                             self.threads.overview.dispatched_requests.remove(&thread_id);
                             self.track_agents_overview_notification(&ServerNotification::ThreadArchived(
                                 codex_app_server_protocol::ThreadArchivedNotification {
@@ -906,7 +921,7 @@ impl App {
                     fork_config.model_reasoning_effort =
                         self.chat_widget.current_reasoning_effort();
                     let selected_profile = self.selected_server_profile(thread_id);
-                    match app_server.fork_thread_at(
+                    let fork = app_server.fork_thread_at(
                         &self.local_settings,
                         fork_config,
                         app_server.uses_remote_workspace().then(|| self.chat_widget.session_workspace_roots()),
@@ -915,7 +930,8 @@ impl App {
                         /*before_turn_id*/ None,
                         ForkGoalContinuation::StartIfIdle,
                         selected_profile.as_ref(),
-                    ).await {
+                    ).await;
+                    match self.accept_primary_session(app_server, fork).await {
                         Ok(mut forked) => {
                             let retained_input = from_locked_thread
                                 .then(|| self.chat_widget.capture_thread_input_state())
@@ -1051,6 +1067,7 @@ impl App {
                         color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
                     }
                     let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
+                        self.chat_widget.mention_projection(),
                         &mut thread.turns,
                         &loaded,
                         nth_user_message,
@@ -1122,15 +1139,15 @@ impl App {
                     .store.lock().await.session.clone()
                     .ok_or_else(|| color_eyre::eyre::eyre!("reverted thread has no session"))?;
                 session.rollout_path = reverted.thread.path.clone();
-                if self.primary_thread_id == Some(thread_id) {
-                    self.primary_session_configured = Some(session.clone());
-                }
                 self.threads.thread_event_channels.remove(&thread_id);
                 self.thread_views.detach();
                 self.recap.reset_for_new_thread(Instant::now());
                 self.recap.seed_from_turns(&retained_turns, Instant::now());
-                self.retain_realtime_replay_state_before_replace();
-                self.forget_realtime_replay_thread(thread_id);
+                self.threads.retain_realtime_replay_state(
+                    &mut self.thread_views.current_mut().chat_widget,
+                    /*preserve_display*/ false,
+                );
+                self.threads.forget_realtime_replay_thread(thread_id);
                 if let Some(pane) = self.threads.sidebars.get_mut(&Some(thread_id)) {
                     pane.clear_files();
                 }
@@ -1172,28 +1189,29 @@ impl App {
                 }
                 self.begin_thread_switch_history_replay_buffer();
             }
-            AppEvent::ParkSideCompanion { pair, owner } => self.finish_side_capture(pair, owner),
             AppEvent::ResetTranscriptForThreadSwitch => {
                 self.reset_for_thread_switch(tui)?;
                 self.pending_thread_switch_resets -= 1;
             }
-            AppEvent::SideReplayFinished(id) => {
+            AppEvent::ThreadReplayFinished(id) => {
                 self.pending_thread_switch_resets -= 1;
                 let finished_current_replay = self.pending_thread_switch_resets == 0
                     && self.current_displayed_thread_id() == Some(id);
+                if finished_current_replay {
+                    self.resume_visible_history(app_server, id);
+                }
                 // Keys typed against the old frame must not answer the newly revealed modal.
                 self.startup_protected_input_boundary |=
                     finished_current_replay && self.chat_widget.has_active_modal();
-                if finished_current_replay && let Some(companion) = self.threads.side_companions.remove(&id)
+                if finished_current_replay && let Some(before_replay) = self.before_replay.take()
                 {
                     let replay_may_have_output = match self.threads.thread_event_channels.get(&id) {
                         Some(channel) => channel.store.lock().await.replay_may_have_output,
                         None => true,
                     };
-                    self.transcript_view = companion.view;
+                    self.transcript_view = before_replay;
                     let thread_view = self.thread_views.current_mut();
                     thread_view.transcript_view.restore_after_replay(
-                        &companion.cells,
                         &thread_view.transcript_cells,
                         replay_may_have_output,
                         thread_view.chat_widget.active_cell_transcript_key(),
@@ -1214,6 +1232,13 @@ impl App {
                 {
                     self.refresh_sidebar_files(app_server, id).await;
                     tui.frame_requester().schedule_frame();
+                }
+            }
+            AppEvent::FocusParentAfterAgentReplay { parent, agent } => {
+                if self.pending_thread_switch_resets == 0 && self.displayed_docked_agent() == Some((parent, agent)) {
+                    // Keep sidebar navigation futures out of the dispatcher's stack frame.
+                    // The same poll frame also drives stack-sensitive /side transitions.
+                    Box::pin(self.select_agent_thread(tui, app_server, parent)).await?;
                 }
             }
             AppEvent::SidePanePressAfterReplay { peer, thread_id, area, mut press, draft_cursor } => {
@@ -1274,6 +1299,11 @@ impl App {
                     self.transcript_view.history = if self.scrollback_has_older_history { TranscriptHistoryState::Partial } else { TranscriptHistoryState::Complete };
                 }
                 self.finish_initial_history_replay_buffer(tui);
+                if self.pending_thread_switch_resets == 0
+                    && let Some(id) = self.current_displayed_thread_id()
+                {
+                    self.resume_visible_history(app_server, id);
+                }
             }
             event @ (AppEvent::ConsolidateAgentMessage { .. }
                 | AppEvent::CorrectFlushedAgentMessage { .. }
@@ -1401,11 +1431,12 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
-            // Starting or resuming a coding thread reloads its skills.
-            // Cloud has no skills catalog.
+            AppEvent::CodexOp(AppCommand::ListSkills { .. }) if self.active_thread_id().is_none() => {}
             AppEvent::CodexOp(AppCommand::ListSkills { .. })
-                if self.active_thread_id().is_none()
-                    || app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud => {}
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud =>
+            {
+                self.refresh_cloud_account_skills(app_server);
+            }
             AppEvent::CodexOp(AppCommand::ListSkills { cwd, force_reload: true })
                 if self.awaiting_side_replay(tui)
                     && let Some(thread_id) = self.active_thread_id()
@@ -1480,7 +1511,36 @@ impl App {
                     self.render_chat_widget_frame(tui, screen_size)?;
                 }
                 self.submission_widget(voice_thread).prepare_local_op_submission(&op);
-                let result = self.submit_active_thread_op(app_server, op).await;
+                let result = if is_user_turn
+                    && let Some(thread_id) = self.active_thread_id()
+                    && let AppServerRequestHandle::Cloud(handle) = app_server.request_handle()
+                {
+                    let keys = self.keymap.chat.interrupt_turn.clone();
+                    let submit_keys = self.keymap.composer.submit.clone();
+                    let queue_keys = self.keymap.composer.queue.clone();
+                    let thread = thread_id.to_string();
+                    let cancel = async {
+                        handle.wait_for_skill_download(&thread).await;
+                        tui.input_stream().wait_for_cancel(
+                            |key| keys.is_pressed(key) && handle.cancel_skill_download(&thread),
+                            |key| submit_keys.is_pressed(key) || queue_keys.is_pressed(key),
+                        ).await;
+                    };
+                    let mut submit = Box::pin(self.submit_active_thread_op(app_server, op));
+                    tokio::select! {
+                        result = &mut submit => result,
+                        () = cancel => {
+                            // Let the normal rejection handler restore the unsent draft first.
+                            let result = submit.await;
+                            if self.active_turn_id_for_thread(thread_id).await.is_some() {
+                                Box::pin(self.submit_active_thread_op(app_server, AppCommand::Interrupt)).await?;
+                            }
+                            result
+                        }
+                    }
+                } else {
+                    Box::pin(self.submit_active_thread_op(app_server, op)).await
+                };
                 if let Err(err) = result {
                     let chat_widget = self.submission_widget(voice_thread);
                     if let Some(delivery_id) = realtime_speech_delivery_id {
@@ -1663,9 +1723,18 @@ impl App {
                     });
             }
             AppEvent::AccountEmailLoaded { request_id, email, workspace, plan_type } => {
-                if self.account_email_request_id == Some(request_id) {
-                    self.account_email_request_id = None;
-                    self.chat_widget.on_account_email_loaded(email, workspace, plan_type);
+                if let Some(request) = self.account_email_request_id.take_if(|r| r.id == request_id)
+                    && request.backend_id == app_server.backend_id()
+                {
+                    let selected = self.thread_views.current_key();
+                    for (key, widget) in self.displayed_backend_editors(request.backend_id) {
+                        if widget.quota_provider_id() == request.provider_id
+                            && widget.config_ref().model_providers.get(&request.provider_id) == request.provider.as_ref()
+                            && (key == selected || (request.uses_openai_auth && widget.requires_openai_auth))
+                        {
+                            widget.on_account_email_loaded(email.clone(), workspace.clone(), plan_type);
+                        }
+                    }
                 }
             }
             AppEvent::SecuritySetupLoaded { request_id, identity, notice } => {
@@ -1736,6 +1805,25 @@ impl App {
             AppEvent::PluginInstallAuthAbandon => {
                 self.chat_widget.abandon_plugin_install_auth_flow();
             }
+            AppEvent::CheckPlugins { thread_id, request_id } => {
+                // A global catalog can have entries even when this project disables plugins.
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                crate::experimental_features::fetch(
+                    app_server.request_handle(), Some(thread_id), format!("tui-plugins-{thread_id}"), tx,
+                );
+                let sender = self.chat_widget.event_sender().clone();
+                tokio::spawn(async move {
+                    let enabled = rx.await
+                        .unwrap_or_else(|_| Err("Plugin check was interrupted".to_string()))
+                        .map(|features| features.iter()
+                            .find(|feature| feature.name == Feature::Plugins.key())
+                            .is_none_or(|feature| feature.enabled));
+                    sender.send(AppEvent::PluginsChecked { request_id, enabled });
+                });
+            }
+            AppEvent::PluginsChecked { request_id, enabled } => {
+                self.chat_widget.on_plugins_checked(request_id, enabled);
+            }
             AppEvent::FetchPluginsList { cwd } => {
                 self.fetch_plugins_list(app_server, cwd);
             }
@@ -1785,7 +1873,11 @@ impl App {
                 self.chat_widget
                     .open_plugin_uninstall_loading_popup(&plugin_display_name);
             }
-            AppEvent::PluginsLoaded { cwd, result } => {
+            AppEvent::PluginsLoaded { generation, .. }
+            | AppEvent::PluginMentionsLoaded { generation, .. }
+            | AppEvent::PluginRemoteSectionsLoaded { generation, .. }
+                if generation != self.chat_widget.plugin_account_generation => {}
+            AppEvent::PluginsLoaded { cwd, result, .. } => {
                 self.chat_widget.on_plugins_loaded(cwd, result);
             }
             AppEvent::OpenPluginsList { cwd, response } => {
@@ -1795,6 +1887,7 @@ impl App {
                 cwd,
                 marketplaces,
                 section_errors,
+                ..
             } => {
                 self.chat_widget.on_plugin_remote_sections_loaded(
                     cwd,
@@ -1815,21 +1908,26 @@ impl App {
                 self.fetch_marketplace_upgrade(app_server, cwd, marketplace_name);
             }
             AppEvent::MarketplaceAddLoaded {
+                owner,
                 cwd,
                 source,
                 result,
             } => {
                 let add_succeeded = result.is_ok();
+                if add_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 self.chat_widget
                     .on_marketplace_add_loaded(cwd.clone(), source, result);
                 if add_succeeded && self.chat_widget.config_ref().cwd.as_path() == cwd.as_path() {
                     self.fetch_plugins_list(app_server, cwd);
                 }
             }
-            AppEvent::MarketplaceUpgradeLoaded { cwd, result } => {
+            AppEvent::MarketplaceUpgradeLoaded { owner, cwd, result } => {
                 let marketplace_contents_changed =
                     matches!(&result, Ok(response) if !response.upgraded_roots.is_empty());
                 if marketplace_contents_changed {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 self.chat_widget
@@ -1851,12 +1949,16 @@ impl App {
                 );
             }
             AppEvent::MarketplaceRemoveLoaded {
+                owner,
                 cwd,
                 marketplace_name,
                 marketplace_display_name,
                 result,
             } => {
                 let remove_succeeded = result.is_ok();
+                if remove_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 self.chat_widget.on_marketplace_remove_loaded(
                     cwd.clone(),
                     marketplace_name,
@@ -1904,6 +2006,7 @@ impl App {
                 self.set_plugin_enabled(app_server, cwd, plugin_id, enabled);
             }
             AppEvent::PluginInstallLoaded {
+                owner,
                 cwd,
                 location,
                 plugin_name,
@@ -1912,6 +2015,7 @@ impl App {
             } => {
                 let install_succeeded = result.is_ok();
                 if install_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 let should_refresh_plugin_detail = self.chat_widget.on_plugin_install_loaded(
@@ -1940,11 +2044,15 @@ impl App {
                 }
             }
             AppEvent::PluginEnabledSet {
+                owner,
                 cwd,
                 plugin_id,
                 enabled,
                 result,
             } => {
+                if result.is_ok() {
+                    self.refresh_parked_plugin_inventory(owner);
+                }
                 let queued_enabled = self
                     .pending_plugin_enabled_writes
                     .get_mut(&plugin_id)
@@ -2068,6 +2176,22 @@ impl App {
                             result.map_err(|err| color_eyre::eyre::eyre!(err)),
                             "failed to refresh skills",
                         );
+                    }
+                }
+            }
+            AppEvent::CloudAccountSkillsLoaded { backend, request_id, result } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && backend == app_server.backend_id()
+                    && self.chat_widget.pending_cloud_skills_refresh == Some(request_id)
+                {
+                    self.chat_widget.pending_cloud_skills_refresh = None;
+                    match result {
+                        Ok(Some(skills)) => self.chat_widget.set_cloud_account_skills(skills),
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.chat_widget.set_cloud_account_skills(Vec::new());
+                            tracing::warn!("{error}");
+                        }
                     }
                 }
             }
@@ -2198,13 +2322,21 @@ impl App {
                 request_id,
                 origin,
                 hard_stop_generation,
+                source,
                 result,
             } => {
-                let accepted = match self.rate_limit_refresh_state.finish(
+                let target_matches = self.rate_limit_source().as_ref() == Some(&source);
+                // An explicit lack of usage support is authoritative, subject to the same
+                // ordering and thread checks as a successful spend read.
+                let authoritative = matches!(
+                    &result,
+                    Ok(_) | Err(RateLimitReadError::UsageUnavailable)
+                );
+                let apply = match self.rate_limit_refresh_state.finish(
                     request_id,
                     hard_stop_generation,
                     self.rate_limit_hard_stop_generation,
-                    if result.is_ok() {
+                    if target_matches && authoritative {
                         RateLimitReadStatus::Succeeded
                     } else {
                         RateLimitReadStatus::Failed
@@ -2218,22 +2350,27 @@ impl App {
                         false
                     }
                 };
+                let accepted = apply && result.is_ok();
                 match result {
                 Ok(response) => {
                     let rate_limit_reset_credits = response.rate_limit_reset_credits.clone();
-                    let snapshots = if accepted && self.chat_widget.uses_account_quota()
-                    {
-                        self.chat_widget.apply_usage_notice_read(request_id);
-                        self.chat_widget.update_backend_banner(&response);
-                        self.apply_backend_banner_fallback(app_server).await;
-                        let snapshots = app_server_rate_limit_snapshots(response);
-                        // The account can outlive the popup or chat that requested this read.
-                        for snapshot in &snapshots {
-                            self.chat_widget.observe_quota_plan(snapshot);
+                    let snapshots = match source {
+                        RateLimitSource::Provider { .. } if accepted => {
+                            self.chat_widget.on_provider_usage_read(&response.rate_limits);
+                            Vec::new()
                         }
-                        snapshots
-                    } else {
-                        Vec::new()
+                        RateLimitSource::Account if accepted => {
+                            self.chat_widget.apply_usage_notice_read(request_id);
+                            self.chat_widget.update_backend_banner(&response);
+                            self.apply_backend_banner_fallback(app_server).await;
+                            let snapshots = app_server_rate_limit_snapshots(response);
+                            // The account can outlive the popup or chat that requested this read.
+                            for snapshot in &snapshots {
+                                self.chat_widget.observe_quota_plan(snapshot);
+                            }
+                            snapshots
+                        }
+                        RateLimitSource::Account | RateLimitSource::Provider { .. } => Vec::new(),
                     };
                     match origin {
                         RateLimitRefreshOrigin::Recovery | RateLimitRefreshOrigin::Periodic => {
@@ -2292,7 +2429,15 @@ impl App {
                         }
                     }
                 }
-                Err(err) => {
+                Err(RateLimitReadError::UsageUnavailable) => {
+                    if apply && let RateLimitSource::Provider { thread_id, .. } = source {
+                        self.chat_widget.provider_usage_unavailable_for = Some(thread_id);
+                    }
+                    if let RateLimitRefreshOrigin::StatusCommand { request_id } = origin {
+                        self.chat_widget.finish_status_rate_limit_refresh(request_id, Vec::new());
+                    }
+                }
+                Err(RateLimitReadError::Failed(err)) => {
                     // A failed read is not authoritative recovery. Keep the last valid banner.
                     tracing::warn!("account/rateLimits/read failed during TUI refresh: {err}");
                     match origin {
@@ -2511,6 +2656,7 @@ impl App {
                         model,
                         effort,
                         /*service_tier*/ None,
+                        ModelSelectionScope::CloudDefault,
                     )
                     .await;
                 } else {
@@ -2614,7 +2760,7 @@ impl App {
                     self.chat_widget
                         .recover_inline_permission_profile_selection();
                 }
-                self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
+                self.chat_widget.event_sender().send(AppEvent::SettingsSelectionSettled);
             }
             AppEvent::SettingsSelectionSettled => {
                 if !self.chat_widget.permission_popup_pending
@@ -2687,12 +2833,14 @@ impl App {
             AppEvent::FetchModels { request_id } => {
                 if self.chat_widget.model_popup_request_is_current(request_id) {
                     self.model_catalog = self.chat_widget.model_catalog();
-                    app_server.fetch_models(request_id, self.model_catalog.provider(), self.chat_widget.event_sender().clone());
+                    // Only a refresh blocking turn submission needs a bounded wait.
+                    let timeout = self.chat_widget.daybreak_refresh_pending.then_some(Duration::from_secs(/*secs*/ 5));
+                    app_server.fetch_models(request_id, self.model_catalog.provider(), timeout, self.chat_widget.event_sender().clone());
                 }
             }
             AppEvent::ModelsLoaded { request_id, result: Ok(models) }
                 if self.chat_widget.model_popup_request_is_current(request_id)
-                    && self.chat_widget.status_account_display() == Some(&StatusAccountDisplay::ApiKey) =>
+                    && self.chat_widget.daybreak_uses_api_key_auth() =>
             {
                 let checked = app_server.constrain_api_key_models(
                     self.chat_widget.config_ref(),
@@ -2714,6 +2862,12 @@ impl App {
                     _ => result,
                 };
                 self.chat_widget.on_models_loaded(request_id, result);
+                if !self.chat_widget.daybreak_refresh_pending
+                    && let Some((fork_id, prompt)) = self.chat_widget.pending_safety_rewrite.take()
+                    && self.active_thread_id() == Some(fork_id)
+                {
+                    super::safety_recourse::submit_rewrite(self, app_server, fork_id, prompt).await;
+                }
                 let catalog = self.chat_widget.model_catalog();
                 if !Arc::ptr_eq(&self.model_catalog, &catalog) {
                     self.model_catalog = catalog;
@@ -2739,6 +2893,7 @@ impl App {
                         model,
                         Some(effort),
                         /*service_tier*/ None,
+                        ModelSelectionScope::CloudDefault,
                     )
                     .await;
                     if let Some(model) = sparkle_model.as_ref() {
@@ -2799,8 +2954,14 @@ impl App {
             }
             AppEvent::OpenPlanReasoningScopePrompt { model, effort } => {
                 if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
-                    self.select_session_model(app_server, model, effort, /*service_tier*/ None)
-                        .await;
+                    self.select_session_model(
+                        app_server,
+                        model,
+                        effort,
+                        /*service_tier*/ None,
+                        ModelSelectionScope::CloudDefault,
+                    )
+                    .await;
                 } else {
                     self.chat_widget
                         .open_plan_reasoning_scope_prompt(model, effort);
@@ -2964,7 +3125,7 @@ impl App {
                                 let inline = self.chat_widget.complete_inline_permission_profile_selection();
                                 self.select_permission_profile(app_server, selection).await;
                                 if inline {
-                                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                                 }
                             } else {
                                 self.chat_widget.event_sender().send(AppEvent::CodexOp(
@@ -2981,10 +3142,10 @@ impl App {
                                         /*collaboration_mode*/ None,
                                     ),
                                 ));
-                                self.app_event_tx.send(AppEvent::UpdateAskForApprovalPolicy(
+                                self.chat_widget.event_sender().send(AppEvent::UpdateAskForApprovalPolicy(
                                     AskForApproval::from(preset.approval),
                                 ));
-                                self.app_event_tx
+                                self.chat_widget.event_sender()
                                     .send(AppEvent::UpdateActivePermissionProfile(
                                         preset.active_permission_profile.clone(),
                                     ));
@@ -3001,7 +3162,7 @@ impl App {
                         .chat_widget
                         .recover_inline_permission_profile_selection()
                     {
-                        self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                        self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     } else {
                         self.chat_widget
                             .retain_input_after_failed_permission_selection();
@@ -3032,7 +3193,14 @@ impl App {
             }
             AppEvent::SelectSessionModel { model, effort, service_tier } => {
                 self.request_follow_transcript();
-                self.select_session_model(app_server, model, effort, service_tier).await;
+                self.select_session_model(
+                    app_server,
+                    model,
+                    effort,
+                    service_tier,
+                    ModelSelectionScope::Session,
+                )
+                .await;
             }
             AppEvent::OpenQuickDialEditor { target, dial } => {
                 self.chat_widget.open_quick_dial_editor(target, dial);
@@ -3056,6 +3224,7 @@ impl App {
                 );
             }
             AppEvent::PluginUninstallLoaded {
+                owner,
                 cwd,
                 plugin_id: _plugin_id,
                 plugin_display_name,
@@ -3063,6 +3232,7 @@ impl App {
             } => {
                 let uninstall_succeeded = result.is_ok();
                 if uninstall_succeeded {
+                    self.refresh_parked_plugin_inventory(owner);
                     self.refresh_plugin_mentions_after_config_write();
                 }
                 self.chat_widget.on_plugin_uninstall_loaded(
@@ -3076,14 +3246,46 @@ impl App {
                     self.fetch_plugins_list(app_server, cwd);
                 }
             }
+            AppEvent::RefreshCloudSkillPicker => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
+                    self.refresh_cloud_account_skills(app_server);
+                }
+            }
+            AppEvent::RefreshCloudPluginPicker => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.config.features.enabled(Feature::Plugins)
+                    && self.chat_widget.pending_plugin_mentions_refresh.is_none()
+                {
+                    self.refresh_plugin_mentions(app_server);
+                }
+            }
             AppEvent::RefreshPluginMentions => {
                 self.refresh_plugin_mentions(app_server);
             }
-            AppEvent::PluginMentionsLoaded { mut plugins, .. } => {
+            AppEvent::PluginMentionsLoaded { mut result, .. } => {
+                self.chat_widget.pending_plugin_mentions_refresh = None;
                 if !self.config.features.enabled(Feature::Plugins) {
-                    plugins = None;
+                    result = Ok(None);
                 }
-                self.chat_widget.on_plugin_mentions_loaded(plugins);
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud {
+                    self.chat_widget.on_cloud_plugin_mentions_loaded(result);
+                } else {
+                    self.chat_widget.on_plugin_mentions_loaded(result);
+                }
+            }
+            AppEvent::OpenCloudPluginDetail { thread_id, plugin_id } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.chat_widget.thread_id() == Some(thread_id)
+                {
+                    self.chat_widget.open_cloud_plugin_detail(&plugin_id);
+                }
+            }
+            AppEvent::OpenCloudPluginsList { thread_id } => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Cloud
+                    && self.chat_widget.thread_id() == Some(thread_id)
+                {
+                    self.chat_widget.show_cached_cloud_plugins();
+                }
             }
             AppEvent::OpenRealtimeSettings => {
                 if crate::boxed_future!(self.ensure_voice_account()).await {
@@ -3277,7 +3479,7 @@ impl App {
                     .complete_inline_permission_profile_selection();
                 self.select_permission_profile(app_server, selection).await;
                 if inline_selection {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                 }
             }
             AppEvent::UpdateApprovalsReviewer(policy) => {
@@ -3407,7 +3609,7 @@ impl App {
             AppEvent::Dot(_) => unreachable!("Dot events have a separate dispatch path"),
             AppEvent::OpenAgentsOverview => self.open_agents_overview(app_server),
             AppEvent::SearchAgentsOverview(id, limit) => {
-                self.search_agents_overview(app_server, id, limit);
+                self.search_agents_overview(tui.frame_requester(), app_server, id, limit);
             }
             AppEvent::AgentsOverviewSearchPage { id, backend_id, rows, cursor, ok } => {
                 self.apply_agents_overview_search_page(id, backend_id, rows, cursor, ok);
@@ -3436,7 +3638,7 @@ impl App {
                 let result = crate::boxed_future!(self.select_agents_overview_thread(tui, app_server, thread_id)).await;
                 match result? {
                     AppRunControl::Continue
-                        if self.primary_thread_id.is_none()
+                        if self.task_root.is_none()
                             && self.overview_selected_index().is_none() => {
                         self.open_agents_overview(app_server);
                     }
@@ -3451,7 +3653,7 @@ impl App {
                 }
             }
             AppEvent::BackfillResumedSubagents { thread_id, backend_id } => {
-                if self.primary_thread_id == Some(thread_id) && app_server.backend_id() == backend_id {
+                if self.task_root == Some(backend_id.thread(thread_id)) && app_server.backend_id() == backend_id {
                     // Earlier replay events have populated the destination's transcript.
                     self.refresh_owned_transcript(tui)?;
                     if !crate::boxed_future!(self.backfill_loaded_subagent_threads(app_server)).await.completed {
@@ -3488,7 +3690,7 @@ impl App {
                     && self.current_displayed_thread_id() == Some(thread_id)
                 {
                     if let Some(input) = self.chat_widget.capture_thread_input_state() {
-                        self.agents_overview.input_states.insert(thread_id, input);
+                        self.threads.input_states.insert(self.thread_view_key(thread_id), input);
                     }
                     self.app_event_tx.send(AppEvent::ForkAgentsOverviewThreadReady { thread_id });
                 } else {
@@ -3516,20 +3718,11 @@ impl App {
                 }
             }
             AppEvent::RenameAgentsOverviewThread { thread_id, name } => {
-                match app_server.thread_set_name(thread_id, name.clone()).await {
-                    Ok(()) => {
-                        self.chat_widget.display_thread_name(thread_id, name);
-                        self.cancel_thread_title_generation(thread_id);
-                    }
-                    Err(error) => {
-                        if let Ok(mut state) = self.agents_overview.view_state.lock() {
-                            state.set_rename_input(&name, &self.keymap);
-                            state.rename_target = Some(thread_id);
-                        }
-                        self.repaint_agents_overview();
-                        self.add_agents_overview_error(format!("Failed to rename task: {error}"));
-                    }
-                }
+                let selection = self.overview_selected_thread_id();
+                self.rename_thread(app_server, thread_id, name, RenameOrigin::Overview { selection });
+            }
+            AppEvent::ThreadNameSaved { key, saved } => {
+                self.finish_thread_rename(app_server, key, saved).await;
             }
             AppEvent::ToggleAgentsOverviewPin { thread_id, pinned } => {
                 self.toggle_agents_overview_pin(app_server, thread_id, pinned);
@@ -3619,26 +3812,33 @@ impl App {
             AppEvent::OpenAgentPicker => {
                 self.open_agent_picker(app_server).await;
             }
+            AppEvent::ReplayAgentApprovals(root) => {
+                if app_server.backend_id() == root.backend_id && self.task_root == Some(root) {
+                    self.replay_agents_overview_requests(app_server, root.thread_id).await;
+                }
+            }
             AppEvent::DiscoverSidebarAgents(root) => {
-                if self.primary_thread_id == Some(root) && !self.reconnect.offline {
-                    self.refresh_agent_picker_threads(app_server, root);
+                if self.task_root == Some(root) && app_server.backend_id() == root.backend_id && !self.reconnect.offline {
+                    self.refresh_agent_picker_threads(app_server, root.thread_id);
                     tui.frame_requester().schedule_frame();
                 }
             }
             AppEvent::AgentPickerThreadsLoaded {
-                primary_thread_id,
+                root,
                 request_id,
                 result,
             } => {
-                if let Some(link) = self.apply_agent_picker_thread_refresh(
-                    app_server,
-                    primary_thread_id,
-                    request_id,
-                    result,
-                )
-                    && self.sidebar_agent_link_root(tui, link.source) == Some(primary_thread_id)
+                if self.task_root == Some(root)
+                    && app_server.backend_id() == root.backend_id
+                    && let Some(link) = self.apply_agent_picker_thread_refresh(
+                        app_server,
+                        root.thread_id,
+                        request_id,
+                        result,
+                    )
+                    && self.sidebar_agent_link_root(tui, link.source) == Some(root.thread_id)
                 {
-                    self.open_sidebar_agent(tui, app_server, link.agent).await?;
+                    Box::pin(self.follow_sidebar_link(tui, app_server, sidebar_visibility::Link::Agent(link.agent))).await?;
                 }
             }
             AppEvent::SelectAgentThread(thread_id) => {
@@ -3650,7 +3850,7 @@ impl App {
                 user_message,
                 mode,
             } => {
-                return Box::pin(self.handle_start_side(tui, app_server, parent_thread_id, user_message, mode)).await;
+                return crate::boxed_future!(self.handle_start_side(tui, app_server, parent_thread_id, user_message, mode)).await;
             }
             AppEvent::SideCreated {
                 backend_id: _,
@@ -3719,8 +3919,8 @@ impl App {
                     && let Some(root) = self.sidebar_agent_link_root(tui, source)
                 {
                     if self.is_confirmed_sidebar_agent(root, agent) {
-                        self.open_sidebar_agent(tui, app_server, agent).await?;
-                    } else if self.threads.agent_navigation.picker_refresh.as_ref().is_some_and(|refresh| refresh.root == root) {
+                        Box::pin(self.follow_sidebar_link(tui, app_server, sidebar_visibility::Link::Agent(agent))).await?;
+                    } else if self.agents().picker_refresh.as_ref().is_some_and(|refresh| refresh.root == root) {
                         // Resume can paint a link before its owning thread list returns.
                         self.sidebar_mut().agents.pending_link = Some(sidebar_subagents::PendingLink { backend, source, agent });
                     }
@@ -3807,12 +4007,12 @@ impl App {
             AppEvent::SavedSideChatsLoaded { backend_id, parent, request, result } => {
                 use crate::app_event::SavedSideChatData;
                 use crate::sidebar_chooser::Discovery;
-                let displayed = self.app_server_backend_id.is_none_or(|id| id == backend_id)
+                let displayed = self.selected_backend_id() == backend_id
                     && self.current_displayed_thread_id() == Some(parent);
                 let can_cycle = displayed && self.can_cycle_scrollback_chats();
                 if let Some(pane) = self.threads.sidebars.get_mut(&Some(parent))
-                    && let Discovery::Loading { request: pending, cycle, .. } = &mut pane.discovery
-                    && *pending == request
+                    && let Discovery::Loading { request: pending, backend_id: owner, cycle, .. } = &mut pane.discovery
+                    && *pending == request && *owner == backend_id
                 {
                     let cycle = std::mem::take(cycle) && can_cycle;
                     match result {
@@ -3827,7 +4027,8 @@ impl App {
                             pane.latest_prompts = prompts;
                             pane.set_discovery(Discovery::Idle);
                         }
-                        Ok(SavedSideChatData::Choices(chats)) => {
+                        Ok(SavedSideChatData::Choices(mut chats)) => {
+                            chats.retain(|chat| self.backend_registry.observe(backend_id, chat.id));
                             pane.update_saved_chats(chats);
                             self.refresh_visible_side_chat_prompts(tui, app_server, parent, request);
                             if self.sidebar_parent() == Some(parent) && self.scrollback_side_chats_enabled() {
@@ -3943,7 +4144,7 @@ impl App {
                 if self.reject_pending_permission_change() {
                     self.chat_widget
                         .retain_input_after_failed_permission_selection();
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 #[cfg(any(target_os = "windows", test))]
@@ -3952,7 +4153,7 @@ impl App {
                     && self.chat_widget.windows_sandbox_config.requirements.is_none()
                     && !self.refresh_windows_sandbox_config(app_server).await
                 {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 self.chat_widget
@@ -3961,7 +4162,7 @@ impl App {
             AppEvent::OpenPermissionsPopup | AppEvent::OpenApprovalsPopup => {
                 self.chat_widget.permission_popup_pending = false;
                 if self.reject_pending_permission_change() {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 #[cfg(any(target_os = "windows", test))]
@@ -3970,7 +4171,7 @@ impl App {
                     && self.chat_widget.windows_sandbox_config.requirements.is_none()
                     && !self.refresh_windows_sandbox_config(app_server).await
                 {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
+                    self.chat_widget.event_sender().send(AppEvent::SettingsSelectionClosed);
                     return Ok(AppRunControl::Continue);
                 }
                 if app_server.uses_remote_workspace() {
@@ -4657,7 +4858,7 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
 
-        self.capture_session_inputs(app_server.backend_id()).await;
+        self.capture_session_inputs().await;
         // Keep the target subscribed and retain its approvals until the archive resolves.
         self.retain_thread_subscriptions();
         self.reset_for_thread_switch(tui)?;
@@ -4731,7 +4932,9 @@ impl App {
                     },
                 ));
                 self.discard_thread_local_state(thread_id).await;
-                self.agents_overview.input_states.remove(&thread_id);
+                self.threads
+                    .input_states
+                    .remove(&self.thread_view_key(thread_id));
                 self.threads.overview.dispatched_requests.remove(&thread_id);
                 self.reset_for_thread_switch(tui)?;
                 self.detach_current_thread_for_navigation(app_server, /*destination*/ None)

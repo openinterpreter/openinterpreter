@@ -9,6 +9,7 @@
 
 use super::MAIN_RESERVED_BINDINGS;
 use super::RuntimeKeymap;
+use super::RuntimeKeymapData;
 use super::TRANSCRIPT_BACKTRACK_RESERVED_BINDINGS;
 use super::bindings::KeymapActionId;
 use super::bindings::KeymapContext;
@@ -202,6 +203,10 @@ impl KeymapContextSet {
         } else {
             Self(self.0 | VOICE_TOGGLE)
         }
+    }
+
+    pub(crate) const fn with_command_center_navigation(self) -> Self {
+        self.with_pane_directions().with_main_composer_focus()
     }
 
     pub(crate) const fn with_pane_directions(self) -> Self {
@@ -730,15 +735,14 @@ impl KeyChordMatcher {
         self.pending.take().is_some()
     }
 
-    pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> bool {
+    pub(crate) fn expire(&mut self, contexts: KeymapContextSet) -> Option<KeymapContextSet> {
         if self.pending.is_some_and(|pending| {
             pending.contexts != contexts
                 || (!pending.persistent && pending.started_at.elapsed() >= KEY_CHORD_TIMEOUT)
         }) {
-            self.pending = None;
-            return true;
+            return self.pending.take().map(|pending| pending.contexts);
         }
-        false
+        None
     }
 
     pub(crate) fn advance(
@@ -751,7 +755,7 @@ impl KeyChordMatcher {
             return KeyChordMatch::Ignored;
         }
 
-        self.expire(contexts);
+        let _ = self.expire(contexts);
 
         if self.pending.is_some() && key_event.kind != KeyEventKind::Press {
             return KeyChordMatch::Ignored;
@@ -807,7 +811,7 @@ impl KeyChordMatcher {
     }
 }
 
-pub(super) fn install_dispatch_bindings(keymap: &mut RuntimeKeymap) -> Result<(), String> {
+pub(super) fn install_dispatch_bindings(keymap: &mut RuntimeKeymapData) -> Result<(), String> {
     let actions = keymap
         .chords
         .bindings
@@ -901,7 +905,7 @@ pub(crate) fn normalize_chord_binding(binding: KeyBinding) -> KeyBinding {
 }
 
 /// Reject chords that would shadow an active single binding or fixed shortcut.
-pub(super) fn validate_chord_conflicts(keymap: &RuntimeKeymap) -> Result<(), String> {
+pub(super) fn validate_chord_conflicts(keymap: &RuntimeKeymapData) -> Result<(), String> {
     for (index, binding) in keymap.chords.bindings.iter().enumerate() {
         validate_binding_shape(binding)?;
         validate_reserved_strokes(binding)?;
@@ -1002,6 +1006,21 @@ alt, super, or a non-character key so ordinary text input is not intercepted.",
 
 fn validate_reserved_strokes(binding: &RuntimeChordBinding) -> Result<(), String> {
     let path = binding.action.config_path();
+    if (matches!(
+        binding.action.context,
+        KeymapContext::VimNormal | KeymapContext::VimOperator | KeymapContext::VimSearch
+    ) || binding.action.context == KeymapContext::VimTextObject
+        && binding.chord.prefix.parts() == (KeyCode::Char('0'), KeyModifiers::NONE))
+        && matches!(
+            binding.chord.prefix.parts(),
+            (KeyCode::Char('0'..='9'), KeyModifiers::NONE)
+        )
+    {
+        return Err(format!(
+            "Invalid `{path}` = `{}`: plain digit prefixes 0-9 are reserved for Vim counts. Choose a different chord prefix.",
+            binding.spec
+        ));
+    }
     let strokes = [
         binding.chord.prefix.parts(),
         binding.chord.completion.parts(),

@@ -24,11 +24,15 @@ codex-utils-pty = { workspace = true }
 codex-windows-sandbox = { workspace = true }
 dunce = { workspace = true }
 libc = { workspace = true }
+lru = { workspace = true }
 serde_json = { workspace = true }
 regex-lite = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true, features = ["log"] }
 which = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+codex-statsig = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 codex-shell-command = { workspace = true }

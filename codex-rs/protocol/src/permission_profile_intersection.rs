@@ -1,12 +1,15 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_preserving_symlinks;
+use codex_utils_path_uri::PathUri;
 use thiserror::Error;
 
 use crate::models::PermissionProfile;
 use crate::permissions::FileSystemAccessMode;
 use crate::permissions::FileSystemPath;
+use crate::permissions::FileSystemPolicyProjection;
 use crate::permissions::FileSystemSandboxEntry;
 use crate::permissions::FileSystemSandboxKind;
 use crate::permissions::FileSystemSandboxPolicy;
@@ -15,7 +18,10 @@ use crate::permissions::NetworkSandboxPolicy;
 use crate::permissions::PROTECTED_METADATA_PATH_NAMES;
 use crate::permissions::ReadDenyMatcher;
 use crate::permissions::default_read_only_subpaths_for_writable_root;
+use crate::permissions::is_protected_metadata_name;
 use crate::permissions::project_roots_glob_pattern;
+
+const METADATA_LINKS: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
 /// A policy cannot be intersected without weakening either input.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -31,8 +37,7 @@ pub enum PermissionIntersectionError {
 /// Intersects already-effective filesystem permissions and network access.
 ///
 /// Both profiles must already be materialized for the same local executor and
-/// cwd. Concrete grant paths are canonicalized before comparison and in the
-/// result, so symlinks cannot acquire authority beyond either input.
+/// cwd. macOS keeps mutable write paths intact for Seatbelt validation.
 /// Unsupported policy shapes fail closed.
 pub fn intersect_effective_permission_profiles(
     authority: &PermissionProfile,
@@ -107,6 +112,24 @@ pub fn intersect_effective_permission_profiles(
         ));
     }
 
+    // Intersect common defaults but keep either side's no-write restrictions.
+    let value = FileSystemSpecialPath::Minimal;
+    let minimal = FileSystemSandboxEntry::new(
+        FileSystemPath::Special { value },
+        FileSystemAccessMode::Read,
+    );
+    let shared_defaults =
+        authority_policy.entries.contains(&minimal) && requested_policy.entries.contains(&minimal);
+    let mut boundaries = BTreeSet::new();
+    for policy in [&mut authority_policy, &mut requested_policy] {
+        policy.entries.retain(|e| {
+            if let Some(source) = e.inherited_metadata_source() {
+                boundaries.insert(source.clone());
+                return false;
+            }
+            !shared_defaults || e != &minimal
+        });
+    }
     normalize_policy(&mut authority_policy)?;
     normalize_policy(&mut requested_policy)?;
     let tmpdir = FileSystemPath::Special {
@@ -147,15 +170,51 @@ pub fn intersect_effective_permission_profiles(
         .map_err(PermissionIntersectionError::UnsupportedPath)?;
     let requested_denies = ReadDenyMatcher::try_new_for_local_paths(&requested_policy, cwd)
         .map_err(PermissionIntersectionError::UnsupportedPath)?;
-    let sources = [
-        (&authority_policy, authority_denies.as_ref()),
-        (&requested_policy, requested_denies.as_ref()),
-    ];
+    let slash_tmp = FileSystemSandboxEntry::new(
+        FileSystemPath::Special {
+            value: FileSystemSpecialPath::SlashTmp,
+        },
+        FileSystemAccessMode::Write,
+    );
+    let shared_tmp = [&authority_policy, &requested_policy].map(|p| p.entries.contains(&slash_tmp));
+    let tmp_root = if cfg!(unix) && shared_tmp.contains(&true) {
+        Some(slash_tmp_root()?)
+    } else {
+        None
+    };
+    let literal_tmp = tmp_root.as_ref().map(|path| {
+        FileSystemSandboxEntry::new(
+            PathUri::from_abs_path(path).into(),
+            FileSystemAccessMode::Write,
+        )
+    });
+    let mut explicit_tmp = false;
+    let unrestricted_reads = authority_policy.has_full_disk_read_access()
+        && requested_policy.has_full_disk_read_access();
     let mut paths = Vec::new();
     let mut denies = Vec::new();
     let mut glob_depth: Option<Option<usize>> = None;
-    for (policy, _) in sources {
-        let writable_roots = policy.get_writable_roots_with_cwd(cwd);
+    let mut legacy_grants = Vec::new();
+    let mut metadata_sources = BTreeSet::new();
+    for policy in [&mut authority_policy, &mut requested_policy] {
+        // Older optional reads can be either grants or exclusions. Only that
+        // compatibility path needs a projected policy before launch on Unix.
+        let is_optional = FileSystemSandboxEntry::skips_missing_path;
+        let legacy = (!METADATA_LINKS || policy.entries.iter().any(is_optional))
+            .then(|| policy.resolve_for_enforcement(cwd, FileSystemPolicyProjection::Native))
+            .transpose()
+            .map_err(|e| PermissionIntersectionError::UnsupportedPath(e.to_string()))?;
+        let writable_roots = legacy
+            .as_ref()
+            .map(|plan| plan.writable_roots.as_slice())
+            .unwrap_or_default();
+        let full_read = policy.has_full_disk_read_access();
+        // Record the physical root before collecting protected names. They also
+        // tell host helper lookup which paths were writable before resume.
+        if let Some(tmp) = &literal_tmp {
+            explicit_tmp |= policy.entries.contains(tmp);
+            bind_slash_tmp(policy, &slash_tmp.path, &tmp.path);
+        }
         for entry in &policy.entries {
             if entry.access == FileSystemAccessMode::Deny && !denies.contains(entry) {
                 denies.push(entry.clone());
@@ -172,7 +231,35 @@ pub fn intersect_effective_permission_profiles(
             let Some(path) = entry_path(entry, cwd)? else {
                 continue;
             };
+            if METADATA_LINKS && entry.access.can_write() && path.parent().is_some() {
+                for name in PROTECTED_METADATA_PATH_NAMES {
+                    let source = path.join(*name);
+                    if !policy.can_write_local_path_with_cwd(&source, cwd) {
+                        metadata_sources.insert(source.clone());
+                        paths.push(source);
+                    }
+                }
+            }
+            // A previous resume can leave a metadata read without its original project.
+            let read = METADATA_LINKS && entry.access == FileSystemAccessMode::Read;
+            let metadata = read && is_metadata_name(&path);
+            let source = metadata
+                && (path.is_symlink()
+                    || entry.skips_missing_path()
+                        && path
+                            .parent()
+                            .is_some_and(|p| policy.can_read_local_path_with_cwd(&p, cwd)));
+            let inherited = source || metadata && full_read || read && unrestricted_reads;
+            if source {
+                metadata_sources.insert(path.clone());
+            }
+            // A normalized Linux target may be the child's only read grant.
             if entry.skips_missing_path()
+                && !inherited
+                && !(cfg!(target_os = "linux")
+                    && read
+                    && path.exists()
+                    && matches!(entry.path, FileSystemPath::Path { .. }))
                 && (entry.access != FileSystemAccessMode::Read
                     || !writable_roots.iter().any(|root| {
                         root.read_only_subpaths.contains(&path)
@@ -180,10 +267,7 @@ pub fn intersect_effective_permission_profiles(
                                 &root.root, /*protect_missing_dot_codex*/ false,
                             )
                             .contains(&path)
-                            || path.parent().as_ref() == Some(&root.root)
-                                && PROTECTED_METADATA_PATH_NAMES.iter().any(|name| {
-                                    path.as_path().file_name() == Some(std::ffi::OsStr::new(name))
-                                })
+                            || path.parent().as_ref() == Some(&root.root) && is_metadata_name(&path)
                     }))
             {
                 return Err(PermissionIntersectionError::UnsupportedPath(
@@ -192,17 +276,24 @@ pub fn intersect_effective_permission_profiles(
             }
             paths.push(path);
         }
-        paths.extend(policy.get_readable_roots_with_cwd(cwd));
-        for root in writable_roots {
-            paths.push(root.root.clone());
-            paths.extend(
-                PROTECTED_METADATA_PATH_NAMES
-                    .iter()
-                    .map(|name| root.root.join(name)),
-            );
-            paths.extend(root.read_only_subpaths);
+        if !METADATA_LINKS && let Some(resolved) = legacy {
+            paths.extend(resolved.readable_roots);
+            for root in &resolved.writable_roots {
+                paths.push(root.root.clone());
+                paths.extend(
+                    PROTECTED_METADATA_PATH_NAMES
+                        .iter()
+                        .map(|name| root.root.join(name)),
+                );
+                paths.extend(root.read_only_subpaths.iter().cloned());
+            }
+            legacy_grants.push(resolved.writable_roots);
         }
     }
+    let sources = [
+        (&authority_policy, authority_denies.as_ref()),
+        (&requested_policy, requested_denies.as_ref()),
+    ];
     paths.sort_by(|left, right| {
         left.as_path()
             .components()
@@ -217,10 +308,24 @@ pub fn intersect_effective_permission_profiles(
     let intersection_denies = ReadDenyMatcher::try_new_for_local_paths(&intersection, cwd)
         .map_err(PermissionIntersectionError::UnsupportedPath)?;
 
+    let mut retained_writes = BTreeSet::new();
     for path in paths {
         let [left, right] =
             sources.map(|(policy, denies)| effective_access(policy, denies, path.as_path(), cwd));
-        let access = intersect_access(left, right);
+        let mut access = intersect_access(left, right);
+        // Dropping a source keeps its target restricted unless independently reopened.
+        let inherited_read = access.can_write()
+            && legacy_grants.iter().any(|roots| {
+                let mut covering = roots
+                    .iter()
+                    .filter(|r| path.starts_with(&r.root))
+                    .peekable();
+                covering.peek().is_some()
+                    && covering.all(|r| r.read_only_subpaths.iter().any(|p| path.starts_with(p)))
+            });
+        if inherited_read {
+            access = FileSystemAccessMode::Read;
+        }
         let current = effective_access(
             &intersection,
             intersection_denies.as_ref(),
@@ -240,8 +345,50 @@ pub fn intersect_effective_permission_profiles(
                     && entry_path(entry, cwd).ok().flatten().as_ref() == Some(&path)
             })
         });
-        if access == current && !optional_metadata && !required_restriction {
+        // The launch host rechecks exclusions without adding read grants.
+        if metadata_sources.contains(&path) {
+            if !path.parent().is_some_and(|p| retained_writes.contains(&p)) {
+                boundaries.insert(path.clone());
+            }
+            if !required_restriction && current.can_read() && access == FileSystemAccessMode::Read {
+                continue;
+            }
+            // Bubblewrap follows the source of an explicit read bind. The link name
+            // alone cannot authorize exposing its target to the resumed child.
+            if cfg!(target_os = "linux")
+                && access == FileSystemAccessMode::Read
+                && !unrestricted_reads
+                && path.is_symlink()
+            {
+                let target = path
+                    .canonicalize()
+                    .map_err(|e| PermissionIntersectionError::UnsupportedPath(e.to_string()))?;
+                if sources.iter().any(|(policy, denies)| {
+                    !effective_access(policy, *denies, &target, cwd).can_read()
+                }) {
+                    return Err(PermissionIntersectionError::UnsupportedPath(format!(
+                        "metadata link escapes readable roots: {}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        // A shared temp root still owns metadata even under a broader write.
+        let keep_tmp =
+            shared_tmp == [true, true] && access.can_write() && tmp_root.as_ref() == Some(&path);
+        if access == current
+            && !keep_tmp
+            && !required_restriction
+            && (!optional_metadata
+                || access == FileSystemAccessMode::Deny
+                || METADATA_LINKS && common_temp.is_none())
+        {
             continue;
+        }
+        // A redundant temp grant cannot protect metadata through the broader
+        // grant. Keep the inherited boundary, including for host helper lookup.
+        if access.can_write() && access != current {
+            retained_writes.insert(path.clone());
         }
         let path = if path.as_path().parent().is_none()
             && cwd.starts_with(path.as_path())
@@ -253,6 +400,7 @@ pub fn intersect_effective_permission_profiles(
         } else {
             path.into()
         };
+        let optional_metadata = optional_metadata || inherited_read;
         let entry =
             if optional_metadata && !required_restriction && access == FileSystemAccessMode::Read {
                 FileSystemSandboxEntry::skip_missing_path(path, access)
@@ -263,13 +411,56 @@ pub fn intersect_effective_permission_profiles(
             intersection.entries.push(entry);
         }
     }
+    // Rebinding an indirect /tmp on a later launch would move the write
+    // without moving its read-only descendants. Keep that grant physical.
+    if shared_tmp == [true, true]
+        && let Some(tmp) = literal_tmp
+        && tmp_root.is_some_and(|root| {
+            root.as_path() == Path::new("/tmp")
+                || cfg!(target_os = "macos") && root.as_path() == Path::new("/private/tmp")
+        })
+        && let Some(index) = intersection.entries.iter().position(|entry| entry == &tmp)
+    {
+        if explicit_tmp {
+            intersection.entries.push(slash_tmp);
+        } else {
+            intersection.entries[index] = slash_tmp;
+        }
+    }
+    if shared_defaults {
+        intersection.entries.push(minimal);
+    }
     if let Some(temp) = common_temp {
         intersection.entries.push(temp);
+    }
+    // The launch host may still grant scratch writes after the last explicit write is gone.
+    for source in boundaries {
+        let value = FileSystemSpecialPath::InheritedMetadata { source };
+        intersection.entries.push(FileSystemSandboxEntry::new(
+            FileSystemPath::Special { value },
+            FileSystemAccessMode::Deny,
+        ));
     }
     Ok(PermissionProfile::from_runtime_permissions(
         &intersection,
         network,
     ))
+}
+
+fn bind_slash_tmp(
+    policy: &mut FileSystemSandboxPolicy,
+    symbolic: &FileSystemPath,
+    literal: &FileSystemPath,
+) {
+    for entry in &mut policy.entries {
+        if &entry.path == symbolic {
+            entry.path = literal.clone();
+        }
+    }
+}
+
+fn is_metadata_name(path: &AbsolutePathBuf) -> bool {
+    path.file_name().is_some_and(is_protected_metadata_name)
 }
 
 fn normalize_policy(
@@ -284,8 +475,34 @@ fn normalize_policy(
                 let path = path.to_abs_path().map_err(|error| {
                     PermissionIntersectionError::UnsupportedPath(error.to_string())
                 })?;
+                // Seatbelt validates mutable write aliases on the execution host.
+                if cfg!(target_os = "macos") && entry.access.can_write() {
+                    entry.path = path
+                        .normalize_system_aliases()
+                        .map_err(|e| PermissionIntersectionError::UnsupportedPath(e.to_string()))?
+                        .into();
+                    continue;
+                }
+                // Keep metadata symlinks literal for launch. Reject mutable aliases in their parent.
+                if entry.access == FileSystemAccessMode::Read
+                    && METADATA_LINKS
+                    && is_metadata_name(&path)
+                    && path.is_symlink()
+                    && let Some(parent) = path.parent()
+                    && let Ok(physical) = parent.canonicalize()
+                    && canonicalize_preserving_symlinks(parent.as_path())
+                        .ok()
+                        .as_deref()
+                        == Some(physical.as_path())
+                    && let Some(name) = path.file_name()
+                {
+                    entry.path = physical.join(name).into();
+                    continue;
+                }
                 let physical = if entry.access.can_write()
-                    || entry.access == FileSystemAccessMode::Read && !entry.skips_missing_path()
+                    || entry.access == FileSystemAccessMode::Read
+                        && !entry.skips_missing_path()
+                        && !matches!(path.try_exists(), Ok(false))
                 {
                     path.canonicalize().map_err(|error| {
                         PermissionIntersectionError::UnsupportedPath(format!(
@@ -303,7 +520,7 @@ fn normalize_policy(
                     Some(
                         AbsolutePathBuf::from_absolute_path_checked(preserved)
                             .ok()?
-                            .join(suffix),
+                            .join_literal(suffix),
                     )
                 });
                 if !entry.access.can_write() && logical.as_ref() != Some(&physical) {
@@ -328,13 +545,8 @@ fn normalize_policy(
             FileSystemPath::Special {
                 value: FileSystemSpecialPath::SlashTmp,
             } => {
-                if cfg!(unix) {
-                    entry.path = physical_path(
-                        &AbsolutePathBuf::from_absolute_path_checked("/tmp").map_err(|error| {
-                            PermissionIntersectionError::UnsupportedPath(error.to_string())
-                        })?,
-                    )?
-                    .into();
+                if cfg!(unix) && !entry.access.can_write() {
+                    entry.path = slash_tmp_root()?.into();
                 }
             }
             FileSystemPath::Special {
@@ -377,12 +589,19 @@ fn entry_path(
     }
 }
 
+// Bind grants and restrictions alike, even when /tmp is absent during resume.
+fn slash_tmp_root() -> Result<AbsolutePathBuf, PermissionIntersectionError> {
+    let tmp = AbsolutePathBuf::from_absolute_path_checked("/tmp")
+        .map_err(|error| PermissionIntersectionError::UnsupportedPath(error.to_string()))?;
+    physical_path(&tmp)
+}
+
 fn physical_path(path: &AbsolutePathBuf) -> Result<AbsolutePathBuf, PermissionIntersectionError> {
     for ancestor in path.ancestors() {
         if let Ok(physical) = ancestor.canonicalize()
             && let Ok(suffix) = path.as_path().strip_prefix(ancestor.as_path())
         {
-            return Ok(physical.join(suffix));
+            return Ok(physical.join_literal(suffix));
         }
     }
     Err(PermissionIntersectionError::UnsupportedPath(

@@ -15,6 +15,7 @@ use crate::agent::host::InheritedSessionId;
 use crate::agents_md_manager::AgentsMdManager;
 use crate::agents_md_manager::SessionInstructions;
 use crate::config::ConstraintError;
+use crate::config::is_builtin_permission_profile_name;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::guardian_review::PreserveReviewWrites;
@@ -360,7 +361,14 @@ impl SessionConfiguration {
                 .original_config_do_not_use
                 .requested_approvals_reviewer,
             permission_profile: self.materialized_permission_profile(environment_selections),
-            active_permission_profile: self.active_permission_profile(),
+            // Resume must re-resolve a named fallback's read restrictions. Built-in
+            // fallbacks have no custom rules and can retain their saved policy.
+            active_permission_profile: self.active_permission_profile().or_else(|| {
+                self.permission_profile_state
+                    .constrained_profile()
+                    .filter(|profile| !is_builtin_permission_profile_name(&profile.id))
+                    .cloned()
+            }),
             cwd: self.legacy_fallback_cwd.clone(),
             runtime_workspace_roots: Some(self.runtime_workspace_roots.clone()),
             reasoning_effort: collaboration_mode.reasoning_effort(),
@@ -1019,6 +1027,11 @@ impl Session {
                 ));
             }
         };
+        if let Some(prediction) =
+            thread_extension_init.get::<super::turn_context::PredictionSource>()
+        {
+            prediction.require_shared_catalog(&models_manager)?;
+        }
         let required_cyber_access_programs =
             thread_extension_init.get::<crate::cyber_access_program::RequiredCyberAccessPrograms>();
         let inherited_session_id = thread_extension_init
@@ -1219,7 +1232,9 @@ impl Session {
         {
             thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
-        let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::default());
+        let guardian_evidence = Arc::new(crate::context::GuardianReviewEvidence::new(
+            config.guardian_async_context_budgeting(),
+        ));
         thread_extension_data.insert_arc(Arc::clone(&guardian_evidence));
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
@@ -1650,10 +1665,10 @@ impl Session {
                 &crate::config::legacy_multi_agent_disabled_sources(&config.config_layer_stack),
             );
 
-            let default_shell = session_configuration
-                .user_shell_override
-                .clone()
-                .unwrap_or_else(shell::default_user_shell);
+            let default_shell = match session_configuration.user_shell_override.clone() {
+                Some(shell) => shell,
+                None => tokio::task::spawn_blocking(shell::default_user_shell).await?,
+            };
             let credential_broker_available = (config.features.enabled(Feature::NetworkProxy)
                 || config.features.enabled(Feature::CredentialMasking))
                 && config
@@ -2054,7 +2069,8 @@ impl Session {
                 config.features.enabled(Feature::ContentItemKinds),
                 reasoning_effort_override_enabled,
                 config.features.enabled(Feature::EnableRequestCompression),
-                config.features.enabled(Feature::RuntimeMetrics),
+                config.features.enabled(Feature::RuntimeMetrics)
+                    || config.features.enabled(Feature::CriticalPathTiming),
                 Self::build_model_client_beta_features_header(config.as_ref()),
                 /*concurrent_reasoning_summaries_enabled*/
                 config
@@ -2184,6 +2200,7 @@ impl Session {
                 time_provider,
                 model_client,
                 executed_tool_calls: executed_tool_calls.clone(),
+                critical_path_blockers: Default::default(),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(
                     thread_id,
                     Arc::clone(&code_mode_session_provider),

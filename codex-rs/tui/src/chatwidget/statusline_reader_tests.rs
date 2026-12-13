@@ -189,7 +189,30 @@ async fn statusline_reader_waits_for_the_displayed_thread_and_keeps_its_result()
     .await;
     let [replacement] = read_events(&mut rx).try_into().unwrap();
     assert_eq!(footer(&chat).as_deref(), Some("Initializing status line…"));
-    let token = replacement.token;
+    chat.handle_statusline_read(
+        finish(
+            replacement.token,
+            Some(UiNode::String("Ready while parked".into())),
+        ),
+        &server,
+        &metrics,
+        &app_config,
+    )
+    .await;
+    let previous = chat.statusline_read.as_ref().unwrap().cancel.clone();
+    chat.park_view(server.backend_id().thread(chat.thread_id.unwrap()));
+    assert!(previous.is_cancelled());
+    let cwd = chat.session_cwd().to_path_buf();
+    chat.status_line_branch_cwd = Some(cwd.clone());
+    chat.set_status_line_branch(cwd, Some("late-branch".into()));
+    assert!(chat.statusline_read.is_none());
+    assert_eq!(footer(&chat).as_deref(), Some("Ready while parked"));
+    assert!(read_events(&mut rx).is_empty());
+    chat.view_id().set_parked_key(/*key*/ None);
+    chat.refresh_status_line();
+    let [returned] = read_events(&mut rx).try_into().unwrap();
+    assert_ne!(returned.token, replacement.token);
+    let token = returned.token;
     chat.thread_id = Some(ThreadId::new());
     chat.refresh_status_line();
     chat.handle_statusline_read(
@@ -223,7 +246,7 @@ impl Reader {
         let owner = AppServerSession::new(
             BackendId::new(),
             AppServerClient::Cloud(client),
-            ThreadParamsMode::Cloud,
+            chat.thread_params_mode,
         );
         chat.thread_id = Some(ThreadId::new());
         chat.statusline_feature_enabled = true;
@@ -634,6 +657,33 @@ async fn statusline_hung_retry_reports_the_remaining_startup_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn statusline_uses_builtin_in_cloud_and_resumes_the_saved_provider_on_return() {
+    let mut reader = Reader::new().await;
+    reader.resolve().await;
+    let pending = reader.read(URI).await;
+    let local_thread = reader.chat.thread_id;
+    let cloud_thread = ThreadId::new();
+    reader.chat.local_settings.tui.status_line = Some(vec!["session-id".into()]);
+
+    reader.chat.thread_params_mode = ThreadParamsMode::Cloud;
+    reader.chat.thread_id = Some(cloud_thread);
+    reader.chat.refresh_status_line();
+    advance(/*millis*/ 5_000).await;
+    assert!(pending.is_closed());
+    reader.assert_idle();
+    assert_eq!(footer(&reader.chat), Some(cloud_thread.to_string()));
+
+    reader.chat.thread_params_mode = ThreadParamsMode::Embedded;
+    reader.chat.thread_id = local_thread;
+    reader.chat.refresh_status_line();
+    reader.dispatch().await;
+    reader.resolve().await;
+    respond(reader.read(URI).await, r#""Local provider""#);
+    reader.dispatch().await;
+    assert_eq!(footer(&reader.chat).as_deref(), Some("Local provider"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn statusline_changing_provider_or_reconnecting_discards_the_previous_read() {
     enum Change {
         Provider,
@@ -667,7 +717,7 @@ async fn statusline_changing_provider_or_reconnecting_discards_the_previous_read
                 reader.owner = AppServerSession::new(
                     reader.owner.backend_id(),
                     AppServerClient::Cloud(client),
-                    ThreadParamsMode::Cloud,
+                    reader.chat.thread_params_mode,
                 );
             }
         }

@@ -11,6 +11,32 @@ impl ChatWidget {
         &self.app_event_tx
     }
 
+    /// Keep painting the live peer after the app mailbox rotates. Its composer
+    /// stays on the old sender, so focusing this thread requires a fresh widget.
+    pub(crate) fn rebind_parked_view(
+        &mut self,
+        app: &AppEventSender,
+        key: crate::backend_id::ThreadKey,
+    ) {
+        self.app_event_tx = app.for_widget(Some(key.backend_id));
+        self.park_view(key);
+    }
+
+    pub(crate) fn park_view(&mut self, key: crate::backend_id::ThreadKey) {
+        self.view_id().set_parked_key(Some(key));
+        if let Some(welcome) = &mut self.model_welcome {
+            welcome.park();
+        }
+        self.statusline_read = None;
+    }
+
+    pub(crate) fn leave_focus(&mut self, key: crate::backend_id::ThreadKey) {
+        self.flush_pending_composer_input();
+        self.park_view(key);
+        self.pending_notification = None;
+        self.run_commit_tick_with_scope(CommitTickScope::Replay);
+    }
+
     pub(crate) fn set_dot_typing(&mut self, label: Option<&crate::dot::typing::Label>) {
         use crate::dot::cell::TypingIndicator;
 
@@ -139,6 +165,7 @@ impl ChatWidget {
         );
         let config_panel_tui = local_settings.tui.clone();
         let mut widget = Self {
+            model_welcome: (!is_first_run).then(crate::app::ModelWelcome::default),
             empty_state_animation: std::cell::RefCell::new(empty_state_animation),
             daybreak_enabled: false,
             app_event_tx: app_event_tx.clone(),
@@ -158,6 +185,7 @@ impl ChatWidget {
             bidi_layout: false,
             transcript: TranscriptState::new(active_cell),
             raw_output_mode: local_settings.tui.raw_output_mode,
+            needs_config_rebuild: false,
             config,
             local_settings,
             config_panel_tui,
@@ -167,11 +195,13 @@ impl ChatWidget {
             skills_initial_state: None,
             current_collaboration_mode,
             active_collaboration_mask,
+            effort_before_persistent: HashMap::new(),
             has_chatgpt_account,
             requires_openai_auth,
             has_codex_backend_auth,
             model_catalog,
             model_popup_request_id: None,
+            daybreak_refresh_pending: false,
             cloud_picker_selection: None,
             pending_cloud_turn_settings: None,
             permission_popup_pending: false,
@@ -188,6 +218,7 @@ impl ChatWidget {
             remote_connection: None,
             app_server_path_convention: None,
             statusline_feature_enabled: false,
+            statusline_blocked_by_policy: false,
             statusline_read: None,
             statusline_disconnected: false,
             snapshot_local_images: false,
@@ -202,6 +233,7 @@ impl ChatWidget {
             token_info: None,
             token_usage_pending: false,
             rate_limit_snapshots_by_limit_id: BTreeMap::new(),
+            provider_usage_unavailable_for: None,
             inherited_quota_provider: None,
             active_status: std::sync::Weak::new(),
             pending_status_quota: HashMap::new(),
@@ -243,13 +275,14 @@ impl ChatWidget {
             suppress_image_paste_until: Instant::now(),
             copy_last_response_binding,
             running_commands: HashMap::new(),
-            collab_agent_metadata: HashMap::new(),
+            collab_agent_metadata: Arc::default(),
             pending_collab_spawn_requests: HashMap::new(),
             suppressed_exec_calls: HashSet::new(),
             last_unified_wait: None,
             unified_exec_wait_streak: None,
             turn_lifecycle: TurnLifecycleState::new(prevent_idle_sleep),
             safety_recourse: None,
+            pending_safety_rewrite: None,
             realtime_conversation: RealtimeConversationUiState::default(),
             realtime_conversation_available_for_thread: false,
             safety_buffering: SafetyBufferingState::default(),
@@ -261,6 +294,9 @@ impl ChatWidget {
             connectors: ConnectorsState::default(),
             ide_context: IdeContextState::default(),
             plugins_cache: PluginsCacheState::default(),
+            plugin_account_generation: ConnectorScopeGeneration::default(),
+            pending_plugin_mentions_refresh: None,
+            pending_cloud_skills_refresh: None,
             plugins_fetch_state: PluginListFetchState::default(),
             plugin_remote_sections_loading: false,
             plugin_remote_sections_loaded: false,
@@ -287,6 +323,7 @@ impl ChatWidget {
             #[cfg(test)]
             pet_image_support_override: None,
             thread_id: None,
+            pending_cloud_thread: None,
             thread_name: None,
             thread_rename_block_message: None,
             active_side_conversation: false,
@@ -386,7 +423,7 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_collaboration_modes_enabled(/*enabled*/ true);
-        widget.sync_service_tier_commands();
+        widget.sync_model_commands();
         widget.sync_worktrees_enabled();
         widget.sync_plugins_command_enabled();
         widget.sync_goal_command_enabled();

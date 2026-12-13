@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::MentionBinding;
+use crate::bottom_pane::QueuedInputAction;
 use crate::mention_codec::decode_history_mentions_with_at_mentions;
 use codex_message_history::HistoryBatchCursor;
 use codex_protocol::ThreadId;
@@ -53,11 +54,28 @@ pub(crate) struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    // History has no command flag. Preserve the leading-space escape for model prompts
+    // even if the next model interprets /goal differently.
+    pub(super) fn for_action(mut self, action: QueuedInputAction) -> Self {
+        if matches!(
+            action,
+            QueuedInputAction::Literal | QueuedInputAction::Plain
+        ) && super::slash_commands::is_goal_prompt(&self.text)
+        {
+            self.text.insert(0, ' ');
+            for element in &mut self.text_elements {
+                element.byte_range.start += 1;
+                element.byte_range.end += 1;
+            }
+        }
+        self
+    }
+
     /// Creates a text-only history entry and decodes persisted mention bindings.
     ///
     /// Persistent history does not store attachments or original element metadata; selected task
-    /// elements are recovered from encoded links. Local in-session submissions should be
-    /// recorded with the full `HistoryEntry` value built by the composer; using `new` for a local
+    /// and account tool elements are recovered from encoded links. Local in-session submissions
+    /// should use the full `HistoryEntry` built by the composer; using `new` for a local
     /// image or paste submission would make recall lose placeholder ownership.
     pub(crate) fn new(text: String) -> Self {
         Self::new_with_at_mentions(text, /*at_mentions_enabled*/ true)
@@ -66,7 +84,7 @@ impl HistoryEntry {
     pub(crate) fn new_with_at_mentions(text: String, at_mentions_enabled: bool) -> Self {
         let decoded = decode_history_mentions_with_at_mentions(&text, at_mentions_enabled);
         let text_elements = decoded
-            .task_mention_ranges
+            .linked_mention_ranges
             .into_iter()
             .map(|range| TextElement::new(range.into(), /*placeholder*/ None))
             .collect();
@@ -322,6 +340,7 @@ impl ChatComposerHistory {
     }
 
     pub fn record_replayed_submission(&mut self, entry: HistoryEntry) {
+        let entry = entry.for_action(QueuedInputAction::Literal);
         if self.record_local_submission_inner(entry.clone()) {
             self.replay_seeded_history.push(entry);
         }
@@ -1070,7 +1089,10 @@ mod tests {
             disabled,
             HistoryEntryResponse::Found(HistoryEntry {
                 text: "$sample and $figma".to_string(),
-                text_elements: Vec::new(),
+                text_elements: vec![
+                    TextElement::new((0..7).into(), /*placeholder*/ None),
+                    TextElement::new((12..18).into(), /*placeholder*/ None)
+                ],
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
                 mention_bindings: vec![
@@ -1101,7 +1123,10 @@ mod tests {
             enabled,
             HistoryEntryResponse::Found(HistoryEntry {
                 text: "@sample and $figma".to_string(),
-                text_elements: Vec::new(),
+                text_elements: vec![
+                    TextElement::new((0..7).into(), /*placeholder*/ None),
+                    TextElement::new((12..18).into(), /*placeholder*/ None)
+                ],
                 local_image_paths: Vec::new(),
                 remote_image_urls: Vec::new(),
                 mention_bindings: vec![

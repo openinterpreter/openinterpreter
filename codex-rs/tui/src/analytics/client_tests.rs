@@ -52,6 +52,11 @@ pub(in crate::analytics) async fn live(
         .await
         .unwrap();
     config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    // Keep a slow loopback plan lookup from being replayed via the system proxy.
+    config
+        .features
+        .disable(Feature::SystemProxyFallback)
+        .unwrap();
     config.cli_auth_credentials_store_mode = codex_login::AuthCredentialsStoreMode::File;
     sign_in(home.path(), "account-a", "user-a", plan);
     Mock::given(method("GET"))
@@ -786,7 +791,7 @@ pub(in crate::analytics) async fn connected_view(
         .await
         .unwrap();
     let mut view =
-        crate::analytics::AnalyticsView::new(crate::keymap::RuntimeKeymap::defaults().list);
+        crate::analytics::AnalyticsView::new(crate::keymap::RuntimeKeymap::default_list());
     view.open(
         app_server.request_handle(),
         crate::tui::FrameRequester::test_dummy(),
@@ -802,7 +807,7 @@ async fn live_account_identity_is_visible_and_closing_aborts_pending_loads() {
     let (_home, live) = live(&server, "plus").await;
     live.session().await.unwrap();
     let mut view =
-        crate::analytics::AnalyticsView::new(crate::keymap::RuntimeKeymap::defaults().list);
+        crate::analytics::AnalyticsView::new(crate::keymap::RuntimeKeymap::default_list());
     view.live = Some(Arc::new(live));
     view.sections[Section::Usage].history =
         super::super::data::Load::Error("Couldn't load usage. Press R to retry.".into());

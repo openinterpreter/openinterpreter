@@ -521,6 +521,7 @@ enum MailDelivery {
     Native,
     Injected,
     HostedInjected,
+    HostedIdle,
     Persisted,
 }
 
@@ -531,10 +532,11 @@ enum MailDelivery {
 #[test_case(false, Some("automation"), Some("original-parent"), true, MailDelivery::Native; "settings_while_asleep")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::Injected; "injected_live_root")]
 #[test_case(false, Some("automation"), None, false, MailDelivery::HostedInjected; "hosted_injected_live_root")]
+#[test_case(false, Some("automation"), None, false, MailDelivery::HostedIdle; "hosted_injected_idle_root")]
 #[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Injected; "injected_reloaded_root")]
 #[test_case(true, Some("automation"), Some("original-parent"), false, MailDelivery::Persisted; "persisted_reloaded_root")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
+async fn queue_only_agent_mail_wakes_root_with_previous_turn_context(
     reload: bool,
     trigger: Option<&str>,
     parent: Option<&str>,
@@ -555,8 +557,14 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
     .await;
     let mut extensions =
         codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
-    extensions.thread_lifecycle_contributor(Arc::new(SleepingRootExtension));
-    let hosted = matches!(delivery, MailDelivery::HostedInjected);
+    let wake_on_mail = matches!(delivery, MailDelivery::HostedIdle);
+    if !wake_on_mail {
+        extensions.thread_lifecycle_contributor(Arc::new(SleepingRootExtension));
+    }
+    let hosted = matches!(
+        delivery,
+        MailDelivery::HostedInjected | MailDelivery::HostedIdle
+    );
     if hosted {
         extensions.thread_lifecycle_contributor(Arc::new(super::agent_control::HostRuntime));
     }
@@ -572,8 +580,8 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
                     .expect("enable multi-agent V2");
                 config
                     .features
-                    .disable(Feature::WakeOnAgentMessages)
-                    .expect("wake only for sleep");
+                    .set_enabled(Feature::WakeOnAgentMessages, wake_on_mail)
+                    .expect("configure root wake");
             }
         })
         .with_extensions(Arc::new(extensions.build()));
@@ -637,7 +645,7 @@ async fn queue_only_agent_mail_wakes_sleeping_root_with_previous_turn_context(
             .to_model_input_item(),
         ];
         match delivery {
-            MailDelivery::Injected | MailDelivery::HostedInjected => {
+            MailDelivery::Injected | MailDelivery::HostedInjected | MailDelivery::HostedIdle => {
                 test.codex.inject_response_items(items).await?
             }
             MailDelivery::Persisted => {
@@ -1744,7 +1752,7 @@ async fn steer_interrupts_and_drains_websocket(
                 .enable(Feature::InstantInterrupt)
                 .expect("enable InstantInterrupt feature");
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     let codex = &test.codex;
 
@@ -1857,7 +1865,7 @@ async fn turn_interrupt_stops_websocket_inference(
                 .enable(Feature::InstantInterrupt)
                 .expect("enable InstantInterrupt feature");
         })
-        .build_with_websocket_server(&server)
+        .build_with_prewarmed_websocket(&server)
         .await?;
     let codex = &test.codex;
     submit_user_input(codex, "first prompt").await;
@@ -2323,8 +2331,6 @@ async fn steer_during_compaction_is_sent_after_compaction() {
             ),
         ],
         response_completed_chunks("resp-follow-up"),
-        response_completed_chunks("resp-extra-compaction"),
-        response_completed_chunks("resp-steered"),
     ])
     .await;
     let test = test_codex()
@@ -2364,19 +2370,15 @@ async fn steer_during_compaction_is_sent_after_compaction() {
     .expect("turn should complete after the steer");
 
     let requests = server.requests().await;
-    let steer_counts = requests
-        .iter()
-        .skip(2)
-        .map(|request| {
-            let body: Value = from_slice(request).expect("parse follow-up request");
-            message_input_texts(&body, "user")
-                .into_iter()
-                .filter(|text| text == "old steer")
-                .count()
-        })
-        .collect::<Vec<_>>();
-    assert!(steer_counts.contains(&1), "steer counts: {steer_counts:?}");
-    assert!(steer_counts.iter().all(|count| *count <= 1));
+    assert_eq!(requests.len(), 3);
+    let body: Value = from_slice(&requests[2]).expect("parse first post-compaction request");
+    assert_eq!(
+        message_input_texts(&body, "user")
+            .into_iter()
+            .filter(|text| text == "old steer")
+            .count(),
+        1
+    );
 
     codex
         .shutdown_and_wait()
@@ -2633,6 +2635,13 @@ async fn interrupt_if_no_pending_input_checks_turn_and_queue(
     let test = test_codex()
         .with_model("gpt-5.4")
         .with_config(move |config| {
+            // Keep the steer queued behind the gated response until the interrupt checks it.
+            if matches!(case, ConditionalInterruptCase::PendingUserInput) {
+                config
+                    .features
+                    .disable(Feature::InstantInterrupt)
+                    .expect("disable instant interruption for queued user input");
+            }
             config.model_provider.base_url = Some(base_url);
             let _ = config.features.disable(Feature::EnableRequestCompression);
         })

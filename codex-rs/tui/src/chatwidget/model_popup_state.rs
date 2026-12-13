@@ -7,7 +7,45 @@ use super::model_popups::MODEL_OPTIONS_VIEW_ID;
 use super::model_popups::MODEL_SELECTION_VIEW_ID;
 use super::*;
 
+const PERSISTENT_MODEL_VIEW_ID: &str = "persistent-models";
+
 impl ChatWidget {
+    pub(super) fn open_persistent_model_picker(&mut self) {
+        let (model_ids, items): (Vec<_>, Vec<_>) = self
+            .persistent_models()
+            .map(|model| {
+                let item = SelectionItem {
+                    name: model.display_name.clone(),
+                    actions: vec![self.select_session_model_action(
+                        model.model.clone(),
+                        Some(ReasoningEffortConfig::Persistent),
+                    )],
+                    dismiss_on_select: true,
+                    ..Default::default()
+                };
+                (model.model.clone(), item)
+            })
+            .unzip();
+        if items.is_empty() || self.restrict_model_picker_to_luna_reserve() {
+            if self
+                .bottom_pane
+                .dismiss_view_by_id(PERSISTENT_MODEL_VIEW_ID)
+            {
+                self.on_modal_or_popup_closed();
+            }
+            return;
+        }
+        self.show_model_selection_view(
+            model_ids,
+            SelectionViewParams {
+                view_id: Some(PERSISTENT_MODEL_VIEW_ID),
+                header: self.model_menu_header("Select a Model for Persistent Mode", ""),
+                items,
+                ..SelectionViewParams::picker()
+            },
+        );
+    }
+
     pub(crate) fn model_picker_unavailable(&self) -> Option<String> {
         match self.model_catalog.provider_write.try_lock() {
             Ok(changed) => changed.then(|| "The model list may be out of date. Restart the app server and TUI to refresh /model.".into()),
@@ -30,9 +68,16 @@ impl ChatWidget {
 
     pub(crate) fn dismiss_stale_model_picker(&mut self) {
         self.model_popup_request_id = None;
+        self.daybreak_refresh_pending = false;
+        if let Some((fork_id, prompt)) = self.pending_safety_rewrite.take()
+            && self.thread_id == Some(fork_id)
+        {
+            self.restore_user_message_to_composer(prompt.into());
+        }
         self.cloud_picker_selection = None;
         let had_popup = !self.no_modal_or_popup_active();
         for id in [
+            PERSISTENT_MODEL_VIEW_ID,
             MODEL_LOADING_VIEW_ID,
             MODEL_OPTIONS_VIEW_ID,
             ALL_MODELS_SELECTION_VIEW_ID,
@@ -56,25 +101,35 @@ impl ChatWidget {
         self.dismiss_stale_model_picker();
         Arc::make_mut(&mut self.model_catalog).select_provider(provider.to_owned());
         // API-key access metadata is scoped to the thread and working directory.
-        if self.model_catalog.models().is_empty()
-            || self.status_account_display == Some(StatusAccountDisplay::ApiKey)
-        {
+        if self.model_catalog.models().is_empty() || self.daybreak_uses_api_key_auth() {
             self.refresh_account_scoped_models();
         } else {
             self.app_event_tx.send(AppEvent::SyncModelCatalog);
         }
     }
 
+    pub(crate) fn refresh_retained_model_catalog(&mut self, catalog: Arc<ModelCatalog>) {
+        if Arc::ptr_eq(&self.model_catalog, &catalog) {
+            return;
+        }
+        self.model_catalog = catalog;
+        self.set_daybreak_enabled(self.daybreak_enabled);
+        self.queue_unavailable_daybreak_disable(self.current_model());
+        self.refresh_effective_service_tier();
+        self.refresh_model_dependent_surfaces();
+    }
+
     pub(crate) fn clear_account_models(&mut self) {
         Arc::make_mut(&mut self.model_catalog).clear_models();
-        self.sync_service_tier_commands();
+        self.sync_model_commands();
     }
 
     pub(super) fn refresh_account_scoped_models(&mut self) {
         if self.model_catalog.provider_may_have_changed() {
             return;
         }
-        if self.status_account_display == Some(StatusAccountDisplay::ApiKey) {
+        if self.daybreak_uses_api_key_auth() {
+            self.daybreak_refresh_pending = self.daybreak_account_eligible();
             for model in Arc::make_mut(&mut self.model_catalog).models_mut() {
                 model.available_access_programs = None;
             }
@@ -85,13 +140,17 @@ impl ChatWidget {
     }
 
     fn model_popup_view_id(&self) -> Option<&'static str> {
-        [MODEL_SELECTION_VIEW_ID, ALL_MODELS_SELECTION_VIEW_ID]
-            .into_iter()
-            .find(|view_id| {
-                self.bottom_pane
-                    .selected_index_for_present_view(view_id)
-                    .is_some()
-            })
+        [
+            MODEL_SELECTION_VIEW_ID,
+            ALL_MODELS_SELECTION_VIEW_ID,
+            PERSISTENT_MODEL_VIEW_ID,
+        ]
+        .into_iter()
+        .find(|view_id| {
+            self.bottom_pane
+                .selected_index_for_present_view(view_id)
+                .is_some()
+        })
     }
 
     pub(crate) fn model_popup_request_is_current(&self, request_id: uuid::Uuid) -> bool {
@@ -103,12 +162,28 @@ impl ChatWidget {
         request_id: uuid::Uuid,
         result: Result<Vec<ModelPreset>, String>,
     ) -> bool {
-        if self.model_catalog.provider_may_have_changed()
-            || !self.model_popup_request_is_current(request_id)
-        {
+        if !self.model_popup_request_is_current(request_id) {
             return false;
         }
         self.model_popup_request_id = None;
+        let updated =
+            !self.model_catalog.provider_may_have_changed() && self.apply_model_list(result);
+        // A failed or empty discovery keeps automatic treatment. Only the current
+        // request can release input, after its forwarding policy has been applied.
+        self.finish_daybreak_refresh();
+        updated
+    }
+
+    pub(crate) fn finish_daybreak_refresh(&mut self) {
+        if std::mem::take(&mut self.daybreak_refresh_pending)
+            && self.pending_safety_rewrite.is_none()
+        {
+            self.submit_initial_user_message_if_pending();
+            self.maybe_send_next_queued_input();
+        }
+    }
+
+    fn apply_model_list(&mut self, result: Result<Vec<ModelPreset>, String>) -> bool {
         let loading = self.bottom_pane.active_view_id() == Some(MODEL_LOADING_VIEW_ID);
         self.bottom_pane.dismiss_view_by_id(MODEL_LOADING_VIEW_ID);
         if loading {
@@ -141,6 +216,7 @@ impl ChatWidget {
             Some(MODEL_SELECTION_VIEW_ID) => self.open_model_popup_with_presets(
                 self.model_catalog.try_list_models().unwrap_or_default(),
             ),
+            Some(PERSISTENT_MODEL_VIEW_ID) => self.open_persistent_model_picker(),
             Some(ALL_MODELS_SELECTION_VIEW_ID) => self.open_all_models_popup(),
             _ => {}
         }

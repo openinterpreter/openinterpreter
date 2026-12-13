@@ -117,7 +117,7 @@ fn local_daemon<'a>(
     backends: &'a BackendSessions,
 ) -> Option<(&'a AppServerSession, std::path::PathBuf)> {
     let (owner, target) = match &app.app_server_target {
-        target @ crate::AppServerTarget::LocalDaemon { .. } => (backends.displayed_owner(), target),
+        target @ crate::AppServerTarget::LocalDaemon { .. } => (app.selected_backend_id(), target),
         crate::AppServerTarget::Cloud => {
             backends.settings.iter().find_map(|(&owner, settings)| {
                 matches!(settings.target, crate::AppServerTarget::LocalDaemon { .. })
@@ -190,7 +190,7 @@ pub(super) fn handle(app: &mut App, backends: &BackendSessions, event: AppEvent)
     }
     app.remote_control_pending = true;
     let backend_id = daemon.backend_id();
-    let tx = app.app_event_tx.app_event_tx.clone();
+    let tx = app.app_event_tx.channel();
     let updates_allowed = app.config.features.enabled(Feature::DaemonUpdates);
     tokio::spawn(async move {
         let operation = async {

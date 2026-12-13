@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 codex-client = { workspace = true }
 codex-http-client = { workspace = true }
+codex-product-info = { workspace = true }
 codex-protocol = { workspace = true }
 codex-provider-catalog = { workspace = true }
 codex-utils-redacted-string = { workspace = true }

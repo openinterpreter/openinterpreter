@@ -204,8 +204,13 @@ Each connection follows this sequence:
 3. Send `initialized`.
 4. Call process or filesystem RPCs.
 
-Requests run sequentially by default. Pass `--concurrent-requests <COUNT>` to
-enable concurrent processing.
+The CLI defaults to `--concurrent-requests 32` per connection. Pass
+`--concurrent-requests 1` for sequential processing.
+
+Filesystem mutations on the same connection run in arrival order, including
+`fs/open` in `replace` mode and individual `fs/writeBlock` requests. Reads and
+`fs/close` can still run concurrently. Wait for a write to finish before reading
+back its contents.
 
 If the server receives any notification other than `initialized`, it replies
 with an error using request id `-1`.
@@ -372,6 +377,7 @@ Response:
 Behavior notes:
 
 - Writes to an unknown `processId` are rejected.
+- On one connection, writes to the same process run in arrival order, even with concurrent dispatch.
 - Writes to a non-PTY process are rejected unless it started with `pipeStdin`.
 
 ### `process/terminate`
@@ -484,6 +490,9 @@ callers must convert them to `file:` URIs before sending requests:
 `fs/open.mode` is `read` (default) or `replace` (create or truncate for writing).
 Writable handles require `fileWriteStreaming`; `fs/writeBlock` writes a nonempty
 base64 `chunk` of up to 1 MiB at an explicit `offset`.
+
+`fs/writeFile` requires a regular file. On Unix, `fs/copy` checks for an
+existing FIFO destination before starting a file copy.
 
 Path-based filesystem requests accept an optional `sandbox` object. When `sandbox`
 contains a `ReadOnly` or `WorkspaceWrite` policy, the operation runs in a

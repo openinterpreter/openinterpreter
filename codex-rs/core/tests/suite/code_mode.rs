@@ -22,6 +22,7 @@ use codex_core::config::Config;
 use codex_core::config::Constrained;
 use codex_core::config::CurrentTimeReminderConfig;
 use codex_core::context::NodeReplReviewEvidence;
+use codex_extension_api::CodeModeCellTiming;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
 use codex_extension_api::ExtensionRegistryBuilder;
@@ -136,6 +137,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use std::time::Instant;
 use test_case::test_case;
 use tokio::sync::oneshot;
 use wiremock::Mock;
@@ -2487,7 +2489,7 @@ async fn websocket_custom_provider_omits_private_exec_and_late_wait_results_on_r
                 .unwrap();
             config.model_provider.stream_max_retries = Some(2);
         });
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
     let rotate = async {
         // Yield can precede admission. Poll while the admitted result is still held.
         admitted.await?;
@@ -6355,16 +6357,47 @@ text("session b done");
     Ok(())
 }
 
+#[derive(Default)]
+struct BackgroundApprovalGate {
+    exec_started: tokio::sync::Notify,
+    release_exec: tokio::sync::Notify,
+    release_command: tokio::sync::Notify,
+}
+
+impl ToolLifecycleContributor for BackgroundApprovalGate {
+    fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
+        Box::pin(async move {
+            if input.call_id == "call-1" {
+                self.exec_started.notify_one();
+                self.release_exec.notified().await;
+            } else if matches!(input.call_id, "check-file" | "wait-cell") {
+                self.release_command.notify_one();
+            } else if input.tool_name.name == "test_sync_tool" {
+                self.release_command.notified().await;
+            }
+        })
+    }
+}
+
 #[cfg_attr(windows, ignore = "no exec_command on Windows")]
+#[test_case(false; "wait_after_approval")]
+#[test_case(true; "wait_during_approval")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn code_mode_background_keeps_running_on_later_turn_without_wait() -> Result<()> {
+async fn code_mode_background_keeps_running_on_later_turn(
+    wait_during_approval: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
+    let gate = Arc::new(BackgroundApprovalGate::default());
+    let mut extensions = ExtensionRegistryBuilder::<Config>::new();
+    extensions.tool_lifecycle_contributor(gate.clone());
     let mut builder = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
         .with_model("test-gpt-5.1-codex")
         .with_config(|config| {
-            let _ = config.features.enable(Feature::CodeMode);
+            config.features.enable(Feature::CodeMode).unwrap();
+            config.features.enable(Feature::CriticalPathTiming).unwrap();
         });
     let test = builder.build(&server).await?;
     let resumed_file = test.workspace_path("code-mode-yield-resumed.txt");
@@ -6372,14 +6405,11 @@ async fn code_mode_background_keeps_running_on_later_turn_without_wait() -> Resu
     let write_file_command = format!("printf resumed > {resumed_file_quoted}");
     let wait_for_file_command =
         format!("while [ ! -f {resumed_file_quoted} ]; do sleep 0.01; done; printf ready");
-    let barrier = serde_json::json!({"barrier": {
-        "id": "background-command-approval", "participants": 2, "timeout_ms": 60_000,
-    }});
     let code = format!(
         r#"
 text("before yield");
 yield_control();
-await tools.test_sync_tool({barrier});
+await tools.test_sync_tool({{}});
 await tools.exec_command({{
     cmd: {write_file_command:?}, sandbox_permissions: "require_escalated",
     justification: "write the resumed file",
@@ -6406,12 +6436,24 @@ text("after yield");
     )
     .await;
 
-    test.submit_turn_with_approval_and_permission_profile(
-        "start yielded exec",
-        AskForApproval::OnRequest,
-        PermissionProfile::read_only(),
-    )
-    .await?;
+    let start = Instant::now();
+    let (_, origin) = tokio::try_join!(
+        test.submit_turn_with_approval_and_permission_profile(
+            "start yielded exec",
+            AskForApproval::OnRequest,
+            PermissionProfile::read_only(),
+        ),
+        async {
+            tokio::time::timeout(Duration::from_secs(20), gate.exec_started.notified()).await?;
+            let timing = codex_core::test_support::observe_turn_timing(&test.codex)
+                .await
+                .expect("active originating turn");
+            gate.release_exec.notify_one();
+            Ok(timing)
+        }
+    )?;
+    let yielded = Instant::now();
+    let frozen = origin(start, yielded).expect("complete yielded exec");
 
     let first_request = first_completion.single_request();
     let first_items = custom_tool_output_items(&first_request, "call-1");
@@ -6425,28 +6467,27 @@ text("after yield");
     );
     assert_eq!(text_item(&first_items, /*index*/ 1), "before yield");
 
-    responses::mount_sse_once(
+    // In the control the file must appear without a wait. This also proves the
+    // command's approval has cleared before the model asks for the cell result.
+    if !wait_during_approval {
+        let args = serde_json::json!({"cmd": wait_for_file_command});
+        responses::mount_sse_once(
+            &server,
+            sse(vec![
+                ev_response_created("resp-file"),
+                responses::ev_function_call("check-file", "exec_command", &args.to_string()),
+                ev_completed("resp-file"),
+            ]),
+        )
+        .await;
+    }
+    let cell_id = extract_running_cell_id(text_item(&first_items, /*index*/ 0));
+    let args = serde_json::json!({"cell_id": cell_id, "yield_time_ms": 30_000});
+    let wait = responses::mount_function_call_agent_response(
         &server,
-        sse(vec![
-            ev_response_created("resp-3"),
-            responses::ev_function_call("release-cell", "test_sync_tool", &barrier.to_string()),
-            responses::ev_function_call(
-                "call-2",
-                "exec_command",
-                &serde_json::to_string(&serde_json::json!({
-                    "cmd": wait_for_file_command,
-                }))?,
-            ),
-            ev_completed("resp-3"),
-        ]),
-    )
-    .await;
-    let second_completion = responses::mount_sse_once(
-        &server,
-        sse(vec![
-            ev_assistant_message("msg-2", "file appeared"),
-            ev_completed("resp-4"),
-        ]),
+        "wait-cell",
+        &args.to_string(),
+        "wait",
     )
     .await;
 
@@ -6467,6 +6508,9 @@ text("after yield");
     })
     .await;
     assert_ne!(approval.turn_id, servicing_turn);
+    let servicing = codex_core::test_support::observe_turn_timing(&test.codex)
+        .await
+        .expect("active servicing turn");
     test.codex
         .submit(Op::ExecApproval {
             id: approval.effective_approval_id(),
@@ -6479,23 +6523,45 @@ text("after yield");
     })
     .await;
 
-    let second_request = second_completion.single_request();
-    assert!(
-        second_request
-            .function_call_output_text("call-2")
-            .is_some_and(|output| output.ends_with("ready"))
+    if !wait_during_approval {
+        let output = wait
+            .function_call
+            .single_request()
+            .function_call_output_text("check-file")
+            .expect("shell output");
+        assert!(output.ends_with("ready"), "{output}");
+    }
+    let items = function_tool_output_items(&wait.completion.single_request(), "wait-cell");
+    assert_eq!(text_item(&items, /*index*/ 1), "after yield");
+    assert_eq!(
+        servicing(yielded, Instant::now()).is_none(),
+        wait_during_approval
     );
+    assert_eq!(origin(start, yielded), Some(frozen));
     assert_eq!(fs::read_to_string(&resumed_file)?, "resumed");
 
     Ok(())
 }
 
 struct InterruptedNestedToolObserver {
+    unavailable: Mutex<Option<String>>,
     started: Mutex<Option<oneshot::Sender<String>>>,
     finished: Mutex<Option<oneshot::Sender<ToolCallOutcome>>>,
 }
 
 impl ToolLifecycleContributor for InterruptedNestedToolObserver {
+    fn on_code_mode_cell_timing(
+        &self,
+        _: &str,
+        call_id: &str,
+        cell_id: &str,
+        timing: CodeModeCellTiming,
+    ) {
+        if call_id == "call-background" && matches!(timing, CodeModeCellTiming::CellUnavailable) {
+            *self.unavailable.lock().unwrap() = Some(cell_id.into());
+        }
+    }
+
     fn on_tool_start<'a>(&'a self, input: ToolStartInput<'a>) -> ToolLifecycleFuture<'a> {
         Box::pin(async move {
             let codex_extension_api::ToolCallSource::CodeMode { cell_id, .. } = input.source else {
@@ -6544,10 +6610,12 @@ async fn code_mode_interrupt_terminates_active_cells_and_nested_tools() -> Resul
     let (started_tx, started_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
-    extensions.tool_lifecycle_contributor(Arc::new(InterruptedNestedToolObserver {
+    let observer = Arc::new(InterruptedNestedToolObserver {
+        unavailable: Mutex::default(),
         started: Mutex::new(Some(started_tx)),
         finished: Mutex::new(Some(finished_tx)),
-    }));
+    });
+    extensions.tool_lifecycle_contributor(observer.clone());
 
     let server = responses::start_mock_server().await;
     let mut builder = test_codex()
@@ -6630,6 +6698,10 @@ async fn code_mode_interrupt_terminates_active_cells_and_nested_tools() -> Resul
         matches!(event, EventMsg::TurnAborted(_))
     })
     .await;
+    assert_eq!(
+        *observer.unavailable.lock().unwrap(),
+        Some(background_cell_id.clone())
+    );
     let nested_outcome = tokio::time::timeout(Duration::from_secs(10), finished_rx).await??;
     assert_eq!(nested_outcome, ToolCallOutcome::Aborted);
 
@@ -6884,28 +6956,48 @@ text("after");
     Ok(())
 }
 
+#[test_case(&[Feature::FileBackedToolAudio]; "server")]
+#[test_case(&[Feature::FileBackedToolAudio, Feature::CodeModeHostOutputTruncation]; "client")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_streamed_wav_preserves_the_original_bytes_within_budget(
+    disabled_features: &'static [Feature],
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    // A 100 ms clip costs one token even when FFmpeg wrote both lengths as unknown.
+    let mut wav = core_test_support::pcm16_wav(/*sample_count*/ 2_400);
+    wav[4..8].fill(0xff);
+    wav[40..44].fill(0xff);
+    let first = codex_utils_audio::audio_data_url("audio/wav", &wav);
+    // Change the first sample so keeping the second clip would fail the assertion.
+    wav[44..46].copy_from_slice(&1_i16.to_le_bytes());
+    let second = codex_utils_audio::audio_data_url("audio/wav", &wav);
+    let code = format!(
+        r#"// @exec: {{"max_output_tokens": 1}}
+audio({first:?}); audio({second:?});"#
+    );
+    let server = responses::start_mock_server().await;
+    let builder = code_mode_test_builder(disabled_features)
+        .with_model_info_override("gpt-5.4", |model| {
+            model.input_modalities.push(InputModality::Audio)
+        });
+    let (_test, follow_up) =
+        run_code_mode_turn_with_builder(&server, "Return two recordings", &code, builder).await?;
+    let items = custom_tool_output_items(&follow_up.single_request(), "call-1");
+    assert_eq!(
+        &items[1..],
+        &[
+            serde_json::json!({"type": "input_audio", "audio_url": first}),
+            serde_json::json!({"type": "input_text", "text": "[omitted 1 audio items ...]"}),
+        ]
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_omits_short_audio_and_preserves_other_output() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
-    let [short_audio_url, valid_audio_url] = [120_u32, 600].map(|frames| {
-        let sample_rate = 24_000_u32;
-        let data_size = frames * 2;
-        let mut wav = b"RIFF".to_vec();
-        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&16_u32.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes());
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        wav.extend_from_slice(&2_u16.to_le_bytes());
-        wav.extend_from_slice(&16_u16.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_size.to_le_bytes());
-        wav.resize(44 + data_size as usize, /*value*/ 0);
-        format!("data:audio/wav;base64,{}", BASE64_STANDARD.encode(wav))
-    });
+    let [short_audio_url, valid_audio_url] = [120, 600].map(core_test_support::pcm16_wav_data_url);
     let code = format!(
         r#"
 text("before");
@@ -10191,7 +10283,7 @@ async fn code_mode_argument_truncation_preserves_later_wait_completeness() -> Re
         .with_extensions(extensions(String::new()))
         .with_config(configure);
     let probe = probe_builder
-        .build_with_websocket_server(&probe_server)
+        .build_with_prewarmed_websocket(&probe_server)
         .await?;
     probe.submit_turn(PROMPT).await?;
     let probe_connection = probe_server.single_connection();
@@ -10225,7 +10317,7 @@ await new Promise(() => {});
         .with_model("test-gpt-5.1-codex")
         .with_extensions(extensions(padding))
         .with_config(configure);
-    let test = builder.build_with_websocket_server(&server).await?;
+    let test = builder.build_with_prewarmed_websocket(&server).await?;
     test.submit_turn(PROMPT).await?;
     let connection = server.single_connection();
     assert_eq!(connection.len(), 4);

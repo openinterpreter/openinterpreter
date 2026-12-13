@@ -25,6 +25,7 @@ pub(crate) use chat_composer::CommandPopupPlacement;
 pub(crate) use chat_composer::ComposerRenderOptions;
 pub(crate) use chat_composer::TranscriptFooter;
 pub(crate) use chat_composer::composer_layout::FooterLayout;
+pub(crate) use chat_composer::find_next_mention_token_range;
 pub(crate) use composer_gap::ComposerGap;
 pub(crate) use footer::footer_hint_items_line;
 pub(crate) use footer::inset_footer_hint_area;
@@ -164,6 +165,7 @@ mod footer;
 mod list_selection_view;
 mod memories_settings_view;
 mod mentions_v2;
+pub(crate) use mentions_v2::plugin_mention_name;
 mod picker_presets;
 mod picker_rows;
 mod picker_style;
@@ -376,6 +378,10 @@ pub(crate) struct BottomPaneParams {
 }
 
 impl BottomPane {
+    pub(crate) fn thread_view_id(&self) -> &crate::backend_id::ThreadViewId {
+        self.app_event_tx.view_id()
+    }
+
     pub(crate) fn set_picker_usage_home(
         &mut self,
         codex_home: &std::path::Path,
@@ -417,8 +423,7 @@ impl BottomPane {
             composer_config,
         );
         composer.set_frame_requester(frame_requester.clone());
-        let keymap = RuntimeKeymap::defaults();
-        composer.set_keymap_bindings(&keymap);
+        let keymap = composer.keymap.clone();
         composer.set_skill_mentions(skills);
         Self {
             composer,
@@ -453,6 +458,14 @@ impl BottomPane {
             context_window_used_tokens: None,
             keymap,
         }
+    }
+
+    pub(crate) fn set_cloud_account_skills(
+        &mut self,
+        skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    ) {
+        self.composer.set_cloud_account_skills(skills);
+        self.request_redraw();
     }
 
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -503,6 +516,10 @@ impl BottomPane {
     pub fn set_connectors_snapshot(&mut self, snapshot: Option<ConnectorsSnapshot>) {
         self.composer.set_connector_mentions(snapshot);
         self.request_redraw();
+    }
+
+    pub(crate) fn set_cloud_plugin_refresh(&mut self, enabled: bool) {
+        self.composer.set_cloud_plugin_refresh(enabled);
     }
 
     pub fn set_plugin_mentions(&mut self, plugins: Option<Vec<PluginCapabilitySummary>>) {
@@ -700,6 +717,11 @@ impl BottomPane {
         self.request_redraw();
     }
 
+    pub(crate) fn set_persistent_command_description(&mut self, description: Option<&'static str>) {
+        self.composer
+            .set_persistent_command_description(description);
+    }
+
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
         self.composer.set_goal_command_enabled(enabled);
         self.request_redraw();
@@ -807,6 +829,9 @@ impl BottomPane {
     }
 
     fn push_view(&mut self, view: Box<dyn BottomPaneView>) {
+        if self.key_chord_pending {
+            self.cancel_vim_count();
+        }
         self.key_chord_reset_requested = true;
         self.view_stack.push(view);
         self.schedule_active_view_frame();
@@ -932,13 +957,9 @@ impl BottomPane {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> InputResult {
-        if mode == RestrictedInputMode::DraftHandoff {
-            let result = self.composer.handle_restricted_key(key, mode);
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                self.record_composer_activity_at(Instant::now());
-            }
-            self.request_redraw();
-            return result;
+        if mode.is_handoff() {
+            self.handle_draft_handoff_key(key, /*allow_submit*/ false);
+            return InputResult::None;
         }
         self.view_stack.clear();
         self.warnings_view = None;
@@ -1009,6 +1030,7 @@ impl BottomPane {
             questions
                 .composer
                 .copy_history_for_key(&self.composer, key_event);
+            questions.composer.persistent_turn = self.composer.persistent_turn;
             questions.composer.set_task_running(self.is_task_running);
             questions.handle_key_event(key_event);
             self.request_redraw();
@@ -1089,6 +1111,19 @@ impl BottomPane {
                 self.request_redraw_in(ChatComposer::recommended_paste_flush_delay());
             }
             input_result
+        }
+    }
+
+    pub(crate) fn cancel_vim_count(&mut self) {
+        if self.warnings_active() {
+            return;
+        }
+        if let Some(view) = self.view_stack.last_mut() {
+            view.cancel_vim_count();
+        } else if let Some(questions) = self.questions.as_mut().filter(|q| q.expanded) {
+            questions.cancel_vim_count();
+        } else {
+            self.composer.cancel_vim_count();
         }
     }
 
@@ -1361,6 +1396,10 @@ impl BottomPane {
         self.composer.flush_pending_input();
     }
 
+    pub(crate) fn composer_draft_preview(&self) -> (&'static str, &TextArea) {
+        self.composer.draft_preview()
+    }
+
     /// Returns whether the composer currently accepts interactive draft edits.
     pub(crate) fn composer_input_enabled(&self) -> bool {
         self.composer.input_enabled()
@@ -1501,6 +1540,10 @@ impl BottomPane {
 
     // esc_backtrack_hint_visible removed; hints are controlled internally.
 
+    pub(crate) fn set_persistent_turn(&mut self, persistent: bool) {
+        self.composer.persistent_turn = persistent;
+    }
+
     pub fn set_task_running(&mut self, running: bool) {
         let was_running = self.is_task_running;
         self.is_task_running = running;
@@ -1552,7 +1595,18 @@ impl BottomPane {
         }
     }
 
-    pub(crate) fn new_status_indicator(&self) -> StatusIndicatorWidget {
+    pub(crate) fn inactive_status_row(
+        &self,
+    ) -> (
+        StatusIndicatorWidget,
+        &crate::status_indicator_widget::StatusTimer,
+    ) {
+        let mut row = self.new_status_indicator();
+        row.set_interrupt_hint_visible(/*visible*/ false);
+        (row, &self.status_timer)
+    }
+
+    fn new_status_indicator(&self) -> StatusIndicatorWidget {
         let mut status = StatusIndicatorWidget::new(
             self.app_event_tx.clone(),
             self.frame_requester.clone(),
@@ -2062,6 +2116,12 @@ impl BottomPane {
     /// running and some are not.
     pub(crate) fn no_modal_or_popup_active(&self) -> bool {
         self.can_launch_external_editor()
+    }
+
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if self.completion_can_yield_focus() {
+            self.composer.complete_deferred_mention();
+        }
     }
 
     pub(crate) fn clear_composer_selection(&mut self) {
@@ -2922,6 +2982,7 @@ mod tests {
     use ratatui::layout::Rect;
     use std::cell::Cell;
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Instant;
     use tokio::sync::mpsc::unbounded_channel;
 
@@ -3356,11 +3417,18 @@ mod tests {
         assert_eq!(pane.composer_text(), "draft");
         assert!(!pane.composer.popup_active());
         assert!(!pane.quit_shortcut_hint_visible());
+        pane.insert_str(" one two");
         pane.composer.set_vim_enabled(/*enabled*/ true);
-        pane.handle_key_event(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for ch in "02/foo".chars() {
+            pane.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
         assert_eq!(CancellationEvent::Handled, pane.on_ctrl_c());
-        assert_eq!(pane.composer_text(), "draft");
+        assert_eq!(pane.composer_text(), "draft one two");
         assert!(!pane.composer.popup_active());
+        for ch in "dw".chars() {
+            pane.handle_key_event(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert_eq!(pane.composer_text(), "one two");
     }
 
     // live ring removed; related tests deleted.
@@ -3616,6 +3684,51 @@ mod tests {
             pane.view_stack.last().and_then(|view| view.view_id()),
             Some("top")
         );
+    }
+
+    #[test]
+    fn cancel_vim_count_targets_the_focused_prompt() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let mut pane = test_pane(AppEventSender::new(tx));
+        pane.set_vim_enabled(/*enabled*/ true);
+        pane.composer
+            .set_text_content("one two three".to_owned(), Vec::new(), Vec::new());
+        for code in [KeyCode::Esc, KeyCode::Char('0'), KeyCode::Char('2')] {
+            pane.handle_key_event(code.into());
+        }
+        let submitted = Arc::new(std::sync::Mutex::new(String::new()));
+        let result = submitted.clone();
+        pane.show_text_prompt(custom_prompt_view::CustomPromptView::new(
+            "Rename".to_owned(),
+            "Name".to_owned(),
+            "one two three".to_owned(),
+            /*context_label*/ None,
+            Box::new(move |text| *result.lock().unwrap() = text),
+        ));
+        for code in [KeyCode::Esc, KeyCode::Char('0'), KeyCode::Char('2')] {
+            pane.handle_key_event(code.into());
+        }
+        pane.cancel_vim_count();
+        for code in [KeyCode::Char('d'), KeyCode::Char('w'), KeyCode::Enter] {
+            pane.handle_key_event(code.into());
+        }
+        assert_eq!(*submitted.lock().unwrap(), "two three");
+        for ch in ['d', 'w'] {
+            pane.handle_key_event(KeyCode::Char(ch).into());
+        }
+        assert_eq!(pane.composer.current_text(), "three");
+
+        pane.handle_key_event(KeyCode::Char('2').into());
+        pane.key_chord_pending = true;
+        pane.show_text_prompt(custom_prompt_view::CustomPromptView::new(
+            "Rename".to_owned(),
+            "Name".to_owned(),
+            String::new(),
+            /*context_label*/ None,
+            Box::new(|_| {}),
+        ));
+        let _ = pane.composer.handle_key_event(KeyCode::Char('x').into());
+        assert_eq!(pane.composer.current_text(), "hree");
     }
 
     #[test]

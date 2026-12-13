@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Deref;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use crate::bottom_pane::CommandPrefixHandling;
@@ -111,7 +112,9 @@ impl QueuedUserMessage {
         match self.action {
             QueuedInputAction::Literal => true,
             QueuedInputAction::Plain => self.user_message.text.trim_start().starts_with('/'),
-            QueuedInputAction::ParseSlash | QueuedInputAction::RunShell => false,
+            QueuedInputAction::ParseSlash
+            | QueuedInputAction::PersistentCommand
+            | QueuedInputAction::RunShell => false,
         }
     }
 
@@ -203,7 +206,7 @@ pub(crate) struct ThreadInputState {
     pub(crate) pending_thread_settings:
         Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     pub(super) initial_user_message: Option<UserMessage>,
-    pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
+    pub(super) startup_submission: Option<super::startup_submission::StartupSubmission>,
     pub(super) composer: Option<ThreadComposerState>,
     pub(super) safety_buffering_prompt: Option<UserMessage>,
     pub(super) safety_buffering_source: UserMessageSource,
@@ -222,10 +225,12 @@ pub(crate) struct ThreadInputState {
     pub(super) submit_pending_steers_after_interrupt: bool,
     pub(super) current_collaboration_mode: CollaborationMode,
     pub(super) active_collaboration_mask: Option<CollaborationModeMask>,
+    pub(super) effort_before_persistent: HashMap<super::ModeKind, ReasoningEffortConfig>,
     pub(super) plan_mode_reasoning_effort: Option<ReasoningEffortConfig>,
     pub(super) status_surface_overrides: StatusSurfaceOverrides,
     pub(super) task_running: bool,
     pub(super) agent_turn_running: bool,
+    pub(super) input_turn_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,48 +651,204 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) text_elements: Vec<TextElement>,
 }
 
-pub(crate) fn mention_bindings_from_user_inputs(
+#[derive(Clone, Copy)]
+pub(crate) enum MentionProjection {
+    Unchanged,
+    Cloud { plugins_enabled: bool },
+}
+
+impl MentionProjection {
+    /// Give Desktop's Cloud links the same spans as links inserted by the TUI.
+    pub(crate) fn annotate(self, items: &[UserInput]) -> Option<Vec<UserInput>> {
+        let Self::Cloud { plugins_enabled } = self else {
+            return None;
+        };
+        if !items.iter().any(|item| {
+        matches!(item, UserInput::Text { text, .. }
+            if text.contains("app://") || text.contains("skill://") || plugins_enabled && text.contains("plugin://"))
+    }) {
+        return None;
+    }
+
+        let text = items
+            .iter()
+            .filter_map(|item| match item {
+                UserInput::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        let (request, request_start) =
+            crate::user_prompt::extract_prompt_request_with_offset(&text);
+        let mut annotated = None;
+        for (range, label) in crate::mention_codec::inline_cloud_mentions(request, plugins_enabled)
+        {
+            annotate_mention_element(
+                items,
+                &mut annotated,
+                request_start + range.start..request_start + range.end,
+                Some(label),
+            );
+        }
+        annotated
+    }
+}
+
+fn annotate_mention_element(
     items: &[UserInput],
-    message: &str,
-) -> Vec<MentionBinding> {
-    let mention_start = |sigil: char, mention: &str| {
+    annotated: &mut Option<Vec<UserInput>>,
+    range: Range<usize>,
+    placeholder: Option<String>,
+) {
+    let mut offset = 0;
+    for (index, item) in annotated.as_deref().unwrap_or(items).iter().enumerate() {
+        let UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        else {
+            continue;
+        };
+        let base = offset;
+        offset += text.len();
+        if range.start < base || range.end > offset {
+            continue;
+        }
+        let start = range.start - base;
+        let end = range.end - base;
+        if text.get(start..end).is_none()
+            || text_elements
+                .iter()
+                .any(|element| start < element.byte_range.end && element.byte_range.start < end)
+        {
+            return;
+        }
+        let insert_at = text_elements.partition_point(|element| element.byte_range.start < start);
+        let items = annotated.get_or_insert_with(|| items.to_vec());
+        if let UserInput::Text { text_elements, .. } = &mut items[index] {
+            text_elements.insert(
+                insert_at,
+                AppServerTextElement::new(
+                    codex_app_server_protocol::ByteRange { start, end },
+                    placeholder,
+                ),
+            );
+        }
+        return;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn mention_bindings_from_user_inputs(items: &[UserInput]) -> Vec<MentionBinding> {
+    recalled_mentions(items).0
+}
+
+/// Supply missing editable spans before the display decoder rebases them around wire links.
+pub(crate) fn recalled_mentions(items: &[UserInput]) -> (Vec<MentionBinding>, Vec<TextElement>) {
+    // Compare all positions in the wire text. Display text can omit context and shorten links.
+    let mut raw_text = String::new();
+    let mut text_parts = Vec::new();
+    for item in items {
+        if let UserInput::Text {
+            text,
+            text_elements,
+        } = item
+        {
+            text_parts.push((raw_text.len(), text.as_str(), text_elements));
+            raw_text.push_str(text);
+        }
+    }
+    let (_, request_start) = crate::user_prompt::extract_prompt_request_with_offset(&raw_text);
+    let mut claimed = HashSet::new();
+    let mut spans = Vec::new();
+    let selected_position = |sigil: char, mention: &str, claimed: &HashSet<usize>| {
         let token = format!("{sigil}{mention}");
-        message.match_indices(&token).find_map(|(start, _)| {
-            let end = start + token.len();
-            message
-                .as_bytes()
-                .get(end)
-                .is_none_or(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-'))
-                .then_some(start)
+        text_parts.iter().find_map(|(offset, text, elements)| {
+            elements.iter().find_map(|element| {
+                let start = element.byte_range.start;
+                (!claimed.contains(&(offset + start))
+                    && offset + start >= request_start
+                    && text.get(start..element.byte_range.end) == Some(token.as_str()))
+                .then_some(offset + start)
+            })
         })
     };
-    let mut mention_bindings: Vec<MentionBinding> = items
-        .iter()
-        .filter_map(|item| match item {
+    let native_position = |sigil: char, mention: &str, claimed: &HashSet<usize>| {
+        let token = format!("{sigil}{mention}");
+        selected_position(sigil, mention, claimed).or_else(|| {
+            let mut cursor = request_start;
+            while let Some(range) =
+                crate::bottom_pane::find_next_mention_token_range(&raw_text, &token, cursor)
+            {
+                if !claimed.contains(&range.start)
+                    && text_parts.iter().all(|(offset, _, elements)| {
+                        elements.iter().all(|element| {
+                            range.start >= offset.saturating_add(element.byte_range.end)
+                                || range.end <= offset.saturating_add(element.byte_range.start)
+                        })
+                    })
+                {
+                    return Some(range.start);
+                }
+                cursor = range.end;
+            }
+            None
+        })
+    };
+    let mut mention_bindings = Vec::new();
+    for &(offset, text, text_elements) in &text_parts {
+        for element in text_elements {
+            let start = element.byte_range.start;
+            if offset + start >= request_start
+                && let Some(placeholder) = element.placeholder()
+                && let Some(binding) = crate::mention_codec::linked_mention_element(
+                    text,
+                    start..element.byte_range.end,
+                    placeholder,
+                )
+            {
+                mention_bindings.push((offset + start, binding));
+            }
+        }
+    }
+    let linked_count = mention_bindings.len();
+    for item in items {
+        let binding = match item {
             UserInput::Skill { name, path } => Some(MentionBinding {
                 sigil: TOOL_MENTION_SIGIL,
                 mention: name.clone(),
                 path: path.to_string_lossy().into_owned(),
             }),
             UserInput::Mention { name, path } => {
-                let plugin_id = path.strip_prefix("plugin://");
-                let mention = if let Some(plugin_id) = plugin_id {
-                    plugin_id
+                let (sigil, mention) = if let Some(plugin_id) = path.strip_prefix("plugin://") {
+                    let primary = plugin_id
                         .split_once('@')
-                        .map(|(plugin_name, _)| plugin_name)
-                        .unwrap_or(plugin_id)
-                        .to_string()
+                        .map_or(plugin_id, |(slug, _)| slug);
+                    let alternate = name.as_str();
+                    let generated = crate::bottom_pane::plugin_mention_name(primary, alternate);
+                    let candidates = [
+                        (PLUGIN_TEXT_MENTION_SIGIL, primary),
+                        (TOOL_MENTION_SIGIL, primary),
+                        (PLUGIN_TEXT_MENTION_SIGIL, alternate),
+                        (TOOL_MENTION_SIGIL, alternate),
+                        (PLUGIN_TEXT_MENTION_SIGIL, generated.as_str()),
+                    ];
+                    let (sigil, label) = candidates
+                        .into_iter()
+                        .find(|(sigil, label)| selected_position(*sigil, label, &claimed).is_some())
+                        .or_else(|| {
+                            candidates.into_iter().find(|(sigil, label)| {
+                                native_position(*sigil, label, &claimed).is_some()
+                            })
+                        })
+                        .unwrap_or((TOOL_MENTION_SIGIL, primary));
+                    (sigil, label.to_string())
                 } else if path.starts_with("app://") {
-                    codex_connectors::metadata::connector_mention_slug_from_name(name)
+                    (
+                        TOOL_MENTION_SIGIL,
+                        codex_connectors::metadata::connector_mention_slug_from_name(name),
+                    )
                 } else {
-                    name.clone()
-                };
-                let sigil = if plugin_id.is_some()
-                    && mention_start(PLUGIN_TEXT_MENTION_SIGIL, &mention).is_some()
-                {
-                    PLUGIN_TEXT_MENTION_SIGIL
-                } else {
-                    TOOL_MENTION_SIGIL
+                    (TOOL_MENTION_SIGIL, name.clone())
                 };
                 Some(MentionBinding {
                     sigil,
@@ -700,62 +861,38 @@ pub(crate) fn mention_bindings_from_user_inputs(
             | UserInput::LocalImage { .. }
             | UserInput::Audio { .. }
             | UserInput::LocalAudio { .. } => None,
-        })
-        .collect();
-    for item in items {
-        let UserInput::Text {
-            text,
-            text_elements,
-        } = item
-        else {
-            continue;
         };
-        for element in text_elements {
-            if let Some((mention, path, end)) =
-                crate::task_mentions::parse_task_link(text, element.byte_range.start)
-                && end == element.byte_range.end
-                && element
-                    .placeholder()
-                    .and_then(|placeholder| placeholder.strip_prefix('@'))
-                    == Some(mention.as_str())
-            {
-                mention_bindings.push(MentionBinding {
-                    sigil: '@',
-                    mention,
-                    path,
-                });
+        let Some(binding) = binding else { continue };
+        if binding.sigil == TOOL_MENTION_SIGIL
+            && codex_core_plugins::remote::is_cloud_skill_uri(&binding.path)
+            && selected_position(binding.sigil, &binding.mention, &claimed).is_none()
+            && mention_bindings[..linked_count]
+                .iter()
+                .any(|(_, linked)| linked.path == binding.path)
+        {
+            continue;
+        }
+        if let Some(position) = native_position(binding.sigil, &binding.mention, &claimed) {
+            if selected_position(binding.sigil, &binding.mention, &claimed).is_none() {
+                let end = position + binding.sigil.len_utf8() + binding.mention.len();
+                spans.push(TextElement::new(
+                    (position..end).into(),
+                    Some(raw_text[position..end].to_string()),
+                ));
             }
+            claimed.insert(position);
+            mention_bindings.push((position, binding));
+        } else if !crate::mention_codec::is_cloud_plugin_mention_path(&binding.path) {
+            mention_bindings.push((usize::MAX, binding));
         }
     }
-    mention_bindings.sort_by_key(|binding| {
-        let token = if crate::task_mentions::valid_thread_path(&binding.path).is_some() {
-            crate::task_mentions::format_task_link(&binding.mention, &binding.path)
-        } else {
-            format!("{}{}", binding.sigil, binding.mention)
-        };
-        let mut text_offset = 0;
-        items
-            .iter()
-            .find_map(|item| {
-                let UserInput::Text {
-                    text,
-                    text_elements,
-                } = item
-                else {
-                    return None;
-                };
-                let offset = text_offset;
-                text_offset += text.len();
-                text_elements.iter().find_map(|element| {
-                    (text.get(element.byte_range.start..element.byte_range.end)
-                        == Some(token.as_str()))
-                    .then_some(offset + element.byte_range.start)
-                })
-            })
-            .or_else(|| mention_start(binding.sigil, &binding.mention))
-            .unwrap_or(usize::MAX)
-    });
-    mention_bindings
+    mention_bindings.sort_by_key(|(position, _)| *position);
+    let bindings = mention_bindings
+        .into_iter()
+        .map(|(_, binding)| binding)
+        .collect();
+    let display = ChatWidget::display_with_recalled_spans(items, spans);
+    (bindings, display.text_elements)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,6 +902,19 @@ pub(super) struct PendingSteerCompareKey {
 }
 
 impl ChatWidget {
+    pub(crate) fn mention_projection(&self) -> MentionProjection {
+        if self.thread_params_mode == crate::ThreadParamsMode::Cloud {
+            MentionProjection::Cloud {
+                plugins_enabled: self
+                    .config
+                    .features
+                    .enabled(codex_features::Feature::Plugins),
+            }
+        } else {
+            MentionProjection::Unchanged
+        }
+    }
+
     pub(super) fn user_message_display_from_parts(
         message: String,
         text_elements: Vec<TextElement>,
@@ -837,6 +987,13 @@ impl ChatWidget {
     }
 
     pub(crate) fn user_message_display_from_inputs(items: &[UserInput]) -> UserMessageDisplay {
+        Self::display_with_recalled_spans(items, Vec::new())
+    }
+
+    fn display_with_recalled_spans(
+        items: &[UserInput],
+        spans: Vec<TextElement>,
+    ) -> UserMessageDisplay {
         if items
             .iter()
             .any(|item| matches!(item, UserInput::Audio { .. } | UserInput::LocalAudio { .. }))
@@ -899,7 +1056,12 @@ impl ChatWidget {
             }
         }
 
-        (message, text_elements) = crate::task_mentions::decode_task_links(&message, text_elements);
+        if !spans.is_empty() {
+            text_elements.extend(spans);
+            text_elements.sort_by_key(|element| element.byte_range.start);
+        }
+        (message, text_elements) =
+            crate::task_mentions::decode_mention_links(&message, text_elements);
 
         Self::user_message_display_from_parts(
             message,

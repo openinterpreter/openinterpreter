@@ -330,6 +330,13 @@ pub(crate) fn set_chatgpt_auth(chat: &mut ChatWidget) {
     chat.model_catalog = test_model_catalog(&chat.config);
 }
 
+pub(crate) fn enable_traditional_goals(chat: &mut ChatWidget) {
+    let model = get_available_model(chat, "gpt-5.5");
+    set_test_model_catalog(chat, vec![model]);
+    chat.sync_model_commands();
+    chat.set_feature_enabled(Feature::Goals, /*enabled*/ true);
+}
+
 pub(crate) fn set_test_model_catalog(chat: &mut ChatWidget, models: Vec<ModelPreset>) {
     chat.model_catalog = Arc::new(ModelCatalog::new(
         models,
@@ -409,7 +416,7 @@ pub(crate) async fn make_chatwidget_manual_with_sender() -> (
     tokio::sync::mpsc::UnboundedReceiver<Op>,
 ) {
     let (widget, rx, op_rx) = boxed_future!(make_chatwidget_manual(/*model_override*/ None)).await;
-    let app_event_tx = AppEventSender::new(widget.app_event_tx.app_event_tx.clone());
+    let app_event_tx = AppEventSender::new(widget.app_event_tx.channel());
     (widget, app_event_tx, rx, op_rx)
 }
 
@@ -1027,7 +1034,7 @@ pub(super) fn begin_exec_with_source(
     item
 }
 
-pub(super) fn begin_unified_exec_startup(
+pub(crate) fn begin_unified_exec_startup(
     chat: &mut ChatWidget,
     call_id: &str,
     process_id: &str,
@@ -1241,7 +1248,7 @@ pub(super) fn handle_budget_limited_turn(chat: &mut ChatWidget, turn_id: &str) {
     handle_turn_interrupted(chat, turn_id);
 }
 
-pub(super) fn begin_exec(
+pub(crate) fn begin_exec(
     chat: &mut ChatWidget,
     call_id: &str,
     raw_cmd: &str,

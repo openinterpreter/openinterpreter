@@ -25,7 +25,7 @@ use crate::text_formatting::truncate_text;
 use codex_utils_fuzzy_match::fold_for_match;
 use codex_utils_fuzzy_match::fuzzy_match;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MentionItem {
     pub(crate) display_name: String,
     pub(crate) description: Option<String>,
@@ -34,6 +34,64 @@ pub(crate) struct MentionItem {
     pub(crate) path: Option<String>,
     pub(crate) category_tag: Option<String>,
     pub(crate) sort_rank: u8,
+}
+
+pub(super) fn prepare_cloud_skills(skills: &mut Vec<codex_core_plugins::remote::AccountSkill>) {
+    skills.retain(|skill| {
+        !skill.name.trim().is_empty()
+            && (skill
+                .name
+                .bytes()
+                .all(crate::mention_codec::is_mention_name_char)
+                || skill.plugin_name.is_some()
+                    && skill.name.chars().count() <= 64
+                    && !skill.name.contains(['<', '>'])
+                    && !skill.name.chars().any(char::is_control))
+    });
+    let mut counts = HashMap::new();
+    for skill in skills.iter() {
+        *counts.entry(skill.name.clone()).or_insert(0usize) += 1;
+    }
+    for skill in skills.iter_mut() {
+        if counts[&skill.name] > 1
+            && let Some(uri) = &skill.uri
+        {
+            let id = uri
+                .trim_start_matches("skill://user/")
+                .trim_start_matches("skill://system/");
+            skill.description = Some(match &skill.description {
+                Some(description) => format!("{id} · {description}"),
+                None => id.to_string(),
+            });
+        }
+    }
+}
+
+impl From<&codex_core_plugins::remote::AccountSkill> for MentionItem {
+    fn from(skill: &codex_core_plugins::remote::AccountSkill) -> Self {
+        let name = &skill.name;
+        let alias = crate::mention_codec::cloud_skill_mention_name(name);
+        let (search_terms, category_tag) = match &skill.plugin_name {
+            Some(plugin) => (vec![alias.clone(), plugin.clone()], format!("[{plugin}]")),
+            None if skill
+                .uri
+                .as_deref()
+                .is_none_or(|uri| uri.starts_with("skill://system/")) =>
+            {
+                (vec![name.clone()], "[ChatGPT skill]".to_string())
+            }
+            None => (vec![name.clone()], "[Cloud skill]".to_string()),
+        };
+        MentionItem {
+            display_name: name.clone(),
+            description: skill.description.clone(),
+            insert_text: format!("${alias}"),
+            search_terms,
+            path: skill.uri.clone(),
+            category_tag: Some(category_tag),
+            sort_rank: 1,
+        }
+    }
 }
 
 /// The best fuzzy match for a mention and the display-name positions that can be highlighted.
@@ -154,7 +212,20 @@ impl SkillPopup {
     }
 
     pub(crate) fn set_mentions(&mut self, mentions: Vec<MentionItem>) {
+        if self.mentions == mentions {
+            return;
+        }
+        let selected = self.selected_mention().cloned();
         self.mentions = mentions;
+        if let Some(selected) = selected
+            && let Some(index) = self.filtered_items().iter().position(|&i| {
+                let item = &self.mentions[i];
+                item.path == selected.path
+                    && (item.path.is_some() || item.insert_text == selected.insert_text)
+            })
+        {
+            self.state.selected_idx = Some(index);
+        }
         self.clamp_selection();
     }
 
@@ -395,13 +466,26 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_mentions_shifts_rendered_window_snapshot() {
-        let mut popup = SkillPopup::new((0..(MAX_POPUP_ROWS + 2)).map(mention_item).collect());
+    fn refresh_keeps_plain_skill_selected_over_same_named_link() {
+        let mut plain = mention_item(/*index*/ 1);
+        plain.path = None;
+        let mut popup = SkillPopup::new(vec![plain.clone()]);
+        popup.set_query("mention");
+        let mut other = mention_item(/*index*/ 0);
+        other.path = None;
+        popup.set_mentions(vec![other, mention_item(/*index*/ 1), plain.clone()]);
+        assert_eq!(popup.selected_mention(), Some(&plain));
+    }
 
-        for _ in 0..=MAX_POPUP_ROWS {
+    #[test]
+    fn scrolling_mentions_shifts_rendered_window_snapshot() {
+        let mut popup = SkillPopup::new((1..(MAX_POPUP_ROWS + 2)).map(mention_item).collect());
+
+        for _ in 0..MAX_POPUP_ROWS {
             popup.move_down();
         }
 
+        popup.set_mentions((0..(MAX_POPUP_ROWS + 2)).map(mention_item).collect());
         insta::assert_snapshot!("skill_popup_scrolled", render_popup(&popup, /*width*/ 72));
     }
 

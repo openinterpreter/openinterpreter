@@ -353,6 +353,7 @@
             "apiKeySpendLimitExceeded",
             "projectSpendLimitExceeded",
             "organizationSpendLimitExceeded",
+            "gatewaySpendLimitExceeded",
             "rateLimitExceeded",
             "flexUnavailable",
             "serverOverloaded",
@@ -3592,6 +3593,14 @@
     "itemsBackwardsCursor": {
       "default": null,
       "description": "Opaque cursor for hydrating paginated items backwards.\n\nPass this as `cursor` to `thread/items/list` with `sortDirection: \"desc\"`. The first page includes the item identified by the cursor.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "itemsRevision": {
+      "default": null,
+      "description": "Opaque revision of the thread's persisted items.\n\nSee `thread/turns/list` for when you can reuse item pages across resume.",
       "type": [
         "string",
         "null"

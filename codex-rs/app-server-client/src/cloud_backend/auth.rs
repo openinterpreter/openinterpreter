@@ -1,12 +1,17 @@
 //! Opens the internal Cloud preview with the selected ChatGPT credentials and local transport policy.
 
+use super::AccountPluginCatalog;
+use super::CloudRecoverySignInChanged;
 use super::CloudTitleClient;
 use super::start_worker;
+use super::thread_title::resolve_backend_url;
 use crate::AppServerClient;
+use crate::RequestResult;
 use crate::legacy_core::config::Config;
 use codex_app_server_protocol as protocol;
 use codex_cloud_client as cloud;
 use codex_config::CloudConfigBundleLoader;
+use codex_config::ConfigLayerSource;
 use codex_config::ConfigLoadOptions;
 use codex_config::ConfigRequirementsToml;
 use codex_config::LoaderOverrides;
@@ -14,11 +19,140 @@ use codex_login::AuthConfig;
 use codex_login::CodexAuth;
 use codex_login::token_data::parse_jwt_expiration;
 use codex_protocol::account::PlanType;
+use codex_protocol::auth::AuthMode;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::bail;
 use color_eyre::eyre::eyre;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
 
 const ORIGIN: &str = "https://codex-cloud-backend.chatgpt.com";
+
+/// Reads account installations against the same selected identity as the Cloud thread.
+pub(crate) struct CloudPluginCatalog {
+    pub(super) login: Arc<super::idle::Login>,
+    auth: CodexAuth,
+    catalog: Option<AccountPluginCatalog>,
+}
+
+impl CloudPluginCatalog {
+    pub(crate) async fn uploaded_skills(
+        &self,
+    ) -> Result<Option<Vec<codex_core_plugins::remote::AccountSkill>>> {
+        let account_changed =
+            |_| eyre!("Your ChatGPT sign-in changed. Reopen Cloud to load skills.");
+        let catalog = self
+            .catalog
+            .as_ref()
+            .ok_or_else(|| eyre!("Could not load your ChatGPT account skills."))?;
+        let auth = self.current_auth().await.map_err(account_changed)?;
+        let response = catalog.uploaded_skills(&auth).await;
+        self.current_auth().await.map_err(account_changed)?;
+        Ok(response
+            .inspect_err(|_| tracing::warn!("Cloud skill discovery failed"))
+            .ok())
+    }
+
+    pub(crate) fn supports_recovery(&self) -> bool {
+        self.login.supports_recovery()
+    }
+
+    /// Preview clients remain bound to their original token even when the independent
+    /// plugin catalog can use refreshed credentials for the same account.
+    pub(crate) async fn bound_login_is_current(&self) -> bool {
+        if self.login.permit.check().is_err() {
+            return false;
+        }
+        let current = self.current_auth().await.is_ok_and(|auth| {
+            auth.get_token()
+                .is_ok_and(|token| token == self.login.token)
+        });
+        current && self.login.permit.check().is_ok()
+    }
+
+    pub(super) async fn builtin_skill_files(&self, uris: &[String]) -> Result<Vec<String>> {
+        let changed = |_| {
+            super::PreflightRejection(
+                "Reopen Cloud to load skills with your current ChatGPT sign-in.",
+            )
+        };
+        let catalog = self.catalog.as_ref().ok_or(super::PreflightRejection(
+            "Could not load your ChatGPT account skills.",
+        ))?;
+        let auth = self.current_auth().await.map_err(changed)?;
+        let files = catalog.builtin_skill_files(&auth, uris).await;
+        self.current_auth().await.map_err(changed)?;
+        files.map_err(|_| {
+            super::PreflightRejection(
+            "Could not load the selected ChatGPT skill as text. Try again or remove the mention.",
+        ).into()
+        })
+    }
+
+    async fn current_auth(&self) -> io::Result<CodexAuth> {
+        let changed = || io::Error::other(CloudRecoverySignInChanged);
+        let auth = self
+            .login
+            .storage
+            .load_auth_with_cached_auth(
+                /*enable_codex_api_key_env*/ false,
+                Some(&[self.login.mode]),
+                Some(&self.auth),
+            )
+            .await
+            .map_err(|_| io::Error::other("Could not read your ChatGPT sign-in."))?
+            .ok_or_else(changed)?;
+        let token = auth.get_token().map_err(|_| changed())?;
+        if matches!(
+            self.login.mode,
+            AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens
+        ) && self
+            .auth
+            .get_token_data()
+            .map_err(|_| changed())?
+            .login_owner_id
+            != auth.get_token_data().map_err(|_| changed())?.login_owner_id
+        {
+            return Err(changed());
+        }
+        let same_login = token == self.login.token
+            || (matches!(
+                self.login.mode,
+                AuthMode::Chatgpt | AuthMode::ChatgptAuthTokens
+            ) && self.auth.get_chatgpt_user_id().is_some_and(|user| {
+                !user.trim().is_empty() && auth.get_chatgpt_user_id() == Some(user)
+            }));
+        (auth.is_chatgpt_auth()
+            && !auth.is_fedramp_account()
+            && auth.get_account_id().as_deref() == Some(self.login.account.as_str())
+            && same_login
+            && match parse_jwt_expiration(&token) {
+                Ok(expiry) => {
+                    expiry.is_none_or(|expiry| SystemTime::from(expiry) > SystemTime::now())
+                }
+                Err(_) => self.login.mode == AuthMode::PersonalAccessToken,
+            })
+        .then_some(auth)
+        .ok_or_else(changed)
+    }
+
+    pub(crate) async fn installed(&self) -> io::Result<RequestResult> {
+        use super::account_plugins::internal_error as invalid;
+
+        let Some(catalog) = &self.catalog else {
+            return Ok(Err(invalid("Could not load your ChatGPT account plugins.")));
+        };
+        let auth = self.current_auth().await?;
+        let response = catalog.installed(&auth).await;
+        self.current_auth().await?;
+        Ok(response.and_then(|plugins| {
+            serde_json::to_value(plugins)
+                .map_err(|_| invalid("Invalid Cloud plugin catalog response."))
+        }))
+    }
+}
 
 /// Validate client requirements before connecting to the hosted executor.
 pub fn validate_cli_config(config: &Config) -> Result<()> {
@@ -42,6 +176,7 @@ fn client_requirements(mut requirements: ConfigRequirementsToml) -> Result<Confi
     requirements.rules = None;
     requirements.auto_review = None;
     requirements.guardian_policy_config = None;
+    requirements.additional_developer_instructions = None;
     let mut requirements = device_client_requirements(requirements)?;
 
     // Hooks run on the executor. Other features can configure the client's
@@ -85,7 +220,17 @@ pub async fn connect_cli(
     ) -> std::io::Result<CloudConfigBundleLoader>,
 ) -> Result<AppServerClient> {
     validate_cli_config(config)?;
-    connect_with_policy(config, async |storage, auth| {
+    let user_config_files = config
+        .config_layer_stack
+        .layers_low_to_high()
+        .filter_map(|layer| match &layer.name {
+            ConfigLayerSource::User { file, .. } if !loader_overrides.ignore_user_config => {
+                Some(file.to_path_buf())
+            }
+            _ => None,
+        })
+        .collect();
+    connect_with_policy(config, user_config_files, async |storage, auth| {
         let original = config.config_layer_stack.requirements_toml();
         let cloud_config_bundle = load_bundle(storage.clone(), auth, original).await?;
         let (current, layers) = codex_config::loader::load_managed_requirements_with_layers(
@@ -115,6 +260,7 @@ pub async fn connect_cli(
 
 async fn connect_with_policy(
     config: &Config,
+    user_config_files: Vec<PathBuf>,
     check_policy: impl AsyncFnOnce(&AuthConfig, &CodexAuth) -> Result<()>,
 ) -> Result<AppServerClient> {
     // The preview borrows Local's policy without owning credential updates.
@@ -143,21 +289,24 @@ async fn connect_with_policy(
     let permit = factory.network_policy().acquire(&origin)?;
     let credentials = cloud::Credentials::new(&token, &account_id)?;
     let client = cloud::Client::new(&factory, ORIGIN, credentials)?;
-    let title_client = CloudTitleClient::new(
-        factory,
-        &auth,
-        account_id.clone(),
-        config.chatgpt_backend_url(),
-    )
-    .ok();
+    let backend_url = config.chatgpt_backend_url();
+    let title_client =
+        CloudTitleClient::new(factory.clone(), &auth, account_id.clone(), &backend_url).ok();
+    let catalog = resolve_backend_url(&auth, &backend_url).ok().map(|url| {
+        AccountPluginCatalog::new(url.into(), factory, config.apps_mcp_product_sku.clone())
+    });
     Ok(start_worker(
         client,
-        super::idle::Login {
-            storage,
-            mode: auth.api_auth_mode(),
-            token,
-            account: account_id,
-            permit,
+        CloudPluginCatalog {
+            login: Arc::new(super::idle::Login {
+                storage,
+                mode: auth.api_auth_mode(),
+                token,
+                account: account_id,
+                permit,
+            }),
+            auth: auth.clone(),
+            catalog,
         },
         protocol::GetAccountResponse {
             user_id: auth.get_chatgpt_user_id(),
@@ -170,5 +319,10 @@ async fn connect_with_policy(
             workspace_routing: None,
         },
         title_client,
+        user_config_files,
     ))
 }
+
+#[cfg(test)]
+#[path = "auth_tests.rs"]
+pub(super) mod tests;

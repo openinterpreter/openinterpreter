@@ -789,8 +789,8 @@ impl McpServerElicitationOverlay {
             current_idx: 0,
             done: false,
             validation_error: None,
-            list_keymap: keymap.list,
-            composer_submit_keys: keymap.composer.submit,
+            list_keymap: keymap.list.clone(),
+            composer_submit_keys: keymap.composer.submit.clone(),
             composer_submit_hint,
         };
         overlay.reset_for_request();
@@ -1588,6 +1588,10 @@ impl Renderable for McpServerElicitationOverlay {
 impl BottomPaneView for McpServerElicitationOverlay {
     fn next_frame_delay(&self) -> Option<std::time::Duration> {
         self.composer.footer_flash_delay()
+    }
+
+    fn cancel_vim_count(&mut self) {
+        self.composer.cancel_vim_count();
     }
 
     fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {

@@ -40,6 +40,172 @@ fn escape(textarea: &mut TextArea) {
 }
 
 #[test]
+fn counted_motions_and_multiplied_operators() {
+    let four_words = "one two three four";
+    for (input, command, expected, cursor, mode, killed) in [
+        ("abc", "02x", "c", 0, "Normal", "ab"),
+        ("abcde", "2x.", "e", 0, "Normal", "cd"),
+        ("a👩‍💻\nb", "9x", "\nb", 0, "Normal", "a👩‍💻"),
+        ("", "2s", "", 0, "Insert", ""),
+        ("abc", "2s", "c", 0, "Insert", "ab"),
+        ("ab\ncd\nef", "2D", "\nef", 0, "Normal", "ab\ncd"),
+        ("ab\ncd\nef", "l2C", "a\nef", 1, "Insert", "b\ncd"),
+        ("abc", "c2h", "abc", 0, "Normal", ""),
+        ("abc", "c2j", "abc", 0, "Normal", ""),
+        (four_words, "3w2b", four_words, 4, "Normal", ""),
+        (four_words, "3e", four_words, 12, "Normal", ""),
+        ("a b\nc", "2dw", "\nc", 0, "Normal", "a b"),
+        ("a b  \n c", "2yw", "a b  \n c", 0, "Normal", "a b  "),
+        ("a\nb c", "d2w", "c", 0, "Normal", "a\nb "),
+        (four_words, "3dw", "four", 0, "Normal", "one two three "),
+        (four_words, "d3w", "four", 0, "Normal", "one two three "),
+        (
+            "one two three four five six seven",
+            "2d3w",
+            "seven",
+            0,
+            "Normal",
+            "one two three four five six ",
+        ),
+        (four_words, "2cw", " three four", 0, "Insert", "one two"),
+        (
+            "one two three",
+            "2ye",
+            "one two three",
+            0,
+            "Normal",
+            "one two",
+        ),
+        ("a\nb\nc\nd", "2d2d", "", 0, "Normal", "a\nb\nc\nd"),
+        ("a\nb\nc", "2cc", "\nc", 0, "Insert", "a\nb\n"),
+        ("a\n", "1ccX", "X\n", 1, "Insert", "a"),
+        ("a\n", "2ccX", "X", 1, "Insert", "a\n\n"),
+        ("a\nb\n", "c2jX", "X", 1, "Insert", "a\nb\n\n"),
+        ("a\nb\n", "2jc2kX", "X", 1, "Insert", "a\nb\n\n"),
+        ("a\nb\n", "jc2kX", "X\n", 1, "Insert", "a\nb\n"),
+        ("a\nb\nc\n", "c2jX", "X\n", 1, "Insert", "a\nb\nc\n"),
+        ("a\nb\nc", "2yy", "a\nb\nc", 0, "Normal", "a\nb\n"),
+        ("a\nb\nc\nd", "d2j", "d", 0, "Normal", "a\nb\nc\n"),
+        ("", "2cc", "", 0, "Insert", ""),
+        ("", "2cw", "", 0, "Insert", ""),
+        ("", "2c$", "", 0, "Insert", ""),
+        ("a\n", "2$2cw", "a\n", 2, "Insert", ""),
+        ("a\n", "2$2c$", "a\n", 2, "Insert", ""),
+        ("abc\n\ntail", "ld2$", "a\ntail", 1, "Normal", "bc\n"),
+        ("abc\ndef\ntail", "ld2$", "a\ntail", 1, "Normal", "bc\ndef"),
+        ("a\n\nb", "2ddp", "b\na\n", 2, "Normal", "a\n\n"),
+        ("a\n\n", "2ddp", "a\n", 0, "Normal", "a\n\n"),
+        ("a\n\nb", "2ccX\x1bp", "X\na\n\nb", 2, "Normal", "a\n\n"),
+        ("a\n", "2$", "a\n", 2, "Normal", ""),
+        ("abcdef", "3ld2h", "adef", 1, "Normal", "bc"),
+        ("a👩‍💻b", "d2l", "b", 0, "Normal", "a👩‍💻"),
+    ] {
+        let mut textarea = vim_textarea(input, /*cursor*/ 0);
+        keys(&mut textarea, command);
+        assert_eq!(
+            (
+                textarea.text(),
+                textarea.cursor(),
+                textarea.vim_mode_label(),
+                textarea.kill_buffer.as_str()
+            ),
+            (expected, cursor, Some(mode), killed),
+            "{command}"
+        );
+        assert!(!textarea.is_vim_operator_pending());
+    }
+    let mut textarea = vim_textarea("1\n2\n3\n4\n5\n6\n7\n8\n9\n10", /*cursor*/ 0);
+    keys(&mut textarea, "9dd");
+    assert_eq!(
+        (textarea.text(), textarea.kill_buffer.as_str()),
+        ("10", "1\n2\n3\n4\n5\n6\n7\n8\n9\n")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn bare_count_expires_from_last_digit() {
+    let mut textarea = vim_textarea("one two three", /*cursor*/ 0);
+    keys(&mut textarea, "2");
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    keys(&mut textarea, "0");
+    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    assert!(textarea.is_vim_operator_pending());
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert!(!textarea.is_vim_operator_pending());
+    keys(&mut textarea, "dw");
+    assert_eq!(textarea.text(), "two three");
+}
+
+#[test]
+fn counts_reset_and_keep_zero_and_literal_digits() {
+    let mut textarea = vim_textarea("abcdefghijklmnop", /*cursor*/ 0);
+    keys(&mut textarea, "10l");
+    assert_eq!(textarea.cursor(), 10);
+    keys(&mut textarea, "0");
+    assert_eq!(textarea.cursor(), 0);
+    keys(&mut textarea, "9\x1bl2zl");
+    assert_eq!(textarea.cursor(), 2);
+    keys(&mut textarea, "3");
+    textarea.set_text_clearing_elements("abc");
+    textarea.set_cursor(/*pos*/ 0);
+    keys(&mut textarea, "lr3i42\x1b");
+    assert_eq!(textarea.text(), "a423c");
+    keys(
+        &mut textarea,
+        "99999999999999999999999999999999999999999999l",
+    );
+    assert_eq!(textarea.cursor(), 4);
+    keys(
+        &mut textarea,
+        "99999999999999999999999999999999999999999999dd",
+    );
+    assert_eq!(textarea.text(), "");
+    let text = format!("{}👩‍💻", "a".repeat(10_000));
+    let mut textarea = vim_textarea(&text, /*cursor*/ 0);
+    keys(&mut textarea, "99999l");
+    assert_eq!(textarea.cursor(), 999);
+    keys(&mut textarea, "99999h");
+    assert_eq!(textarea.cursor(), 0);
+    keys(&mut textarea, "d99999l");
+    assert_eq!(
+        (textarea.text(), textarea.kill_buffer.as_str()),
+        (&text[999..], &text[..999])
+    );
+    for (command, count) in [
+        ("998l", 998),
+        ("999l", 999),
+        ("1000l", 999),
+        ("99d99l", 999),
+    ] {
+        let mut textarea = vim_textarea(&text, /*cursor*/ 0);
+        keys(&mut textarea, command);
+        assert_eq!(
+            if command.contains('d') {
+                textarea.kill_buffer.len()
+            } else {
+                textarea.cursor()
+            },
+            count
+        );
+    }
+    textarea.set_cursor(textarea.text().len());
+    keys(&mut textarea, "99999l");
+    assert!(textarea.text().is_char_boundary(textarea.cursor()));
+}
+
+#[test]
+fn counted_edits_repeat_semantically_after_remapping() {
+    let mut textarea = vim_textarea("one two three four five six", /*cursor*/ 0);
+    let mut keymap = RuntimeKeymap::defaults();
+    keymap.vim_operator.motion_word_forward = vec![crate::key_hint::plain(KeyCode::Char('z'))];
+    textarea.set_keymap_bindings(&keymap);
+    keys(&mut textarea, "d2z");
+    assert_eq!(textarea.text(), "three four five six");
+    keys(&mut textarea, ".");
+    assert_eq!(textarea.text(), "five six");
+}
+
+#[test]
 fn replace_character_preserves_normal_mode_and_grapheme_boundaries() {
     let mut textarea = vim_textarea("a👩‍💻c", /*cursor*/ 1);
     keys(&mut textarea, "rZ");
@@ -103,8 +269,13 @@ fn replace_mode_overwrites_graphemes_and_appends_at_line_end() {
 fn replace_mode_uses_configured_binding_and_respects_unbinding() {
     let mut textarea = vim_textarea("abc", /*cursor*/ 0);
     let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-    keymap.vim_normal.enter_replace_mode = vec![crate::key_hint::plain(KeyCode::F(2))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).enter_replace_mode =
+        vec![crate::key_hint::plain(KeyCode::F(2))];
     textarea.set_keymap_bindings(&keymap);
+    assert!(std::sync::Arc::ptr_eq(
+        &textarea.keymap.vim_normal,
+        &keymap.vim_normal,
+    ));
 
     keys(&mut textarea, "R");
     assert_eq!(textarea.vim_mode_label(), Some("Normal"));
@@ -114,7 +285,13 @@ fn replace_mode_uses_configured_binding_and_respects_unbinding() {
     assert_eq!(textarea.text(), "Xbc");
 
     escape(&mut textarea);
-    keymap.vim_normal.enter_replace_mode.clear();
+    std::sync::Arc::make_mut(&mut keymap.vim_normal)
+        .enter_replace_mode
+        .clear();
+    assert_eq!(
+        textarea.keymap.vim_normal.enter_replace_mode,
+        vec![crate::key_hint::plain(KeyCode::F(2))]
+    );
     textarea.set_keymap_bindings(&keymap);
     textarea.input(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
     assert_eq!(textarea.vim_mode_label(), Some("Normal"));
@@ -251,7 +428,8 @@ fn repeat_records_pasted_insertions_and_survives_keymap_changes() {
     let mut textarea = vim_textarea("one two three", /*cursor*/ 0);
     keys(&mut textarea, "dw");
     let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-    keymap.vim_normal.start_delete_operator = vec![crate::key_hint::plain(KeyCode::Char('z'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).start_delete_operator =
+        vec![crate::key_hint::plain(KeyCode::Char('z'))];
     textarea.set_keymap_bindings(&keymap);
     keys(&mut textarea, ".");
     assert_eq!(textarea.text(), "three");
@@ -355,7 +533,7 @@ fn repeat_replays_literal_tab_insertions() {
 #[test]
 fn repeat_replays_literal_newlines_with_custom_editor_bindings() {
     let mut textarea = vim_textarea("", /*cursor*/ 0);
-    std::sync::Arc::make_mut(&mut textarea.editor_keymap).insert_newline =
+    std::sync::Arc::make_mut(&mut textarea.keymap.editor).insert_newline =
         vec![crate::key_hint::plain(KeyCode::Char('n'))];
     keys(&mut textarea, "i");
     textarea.insert_str("\n");
@@ -370,13 +548,16 @@ fn repeat_replays_literal_newlines_with_custom_editor_bindings() {
 fn repeat_uses_configured_binding_and_supports_unbinding() {
     let mut textarea = vim_textarea("one two three", /*cursor*/ 0);
     let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-    keymap.vim_normal.repeat_last_change = vec![crate::key_hint::plain(KeyCode::Char('z'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).repeat_last_change =
+        vec![crate::key_hint::plain(KeyCode::Char('z'))];
     textarea.set_keymap_bindings(&keymap);
 
     keys(&mut textarea, "dwz");
     assert_eq!(textarea.text(), "three");
 
-    keymap.vim_normal.repeat_last_change.clear();
+    std::sync::Arc::make_mut(&mut keymap.vim_normal)
+        .repeat_last_change
+        .clear();
     textarea.set_keymap_bindings(&keymap);
     keys(&mut textarea, "z");
     assert_eq!(textarea.text(), "three");
@@ -400,13 +581,16 @@ fn replacing_the_buffer_discards_incomplete_dot_repeat_history() {
 fn replace_character_uses_configured_binding_and_supports_unbinding() {
     let mut textarea = vim_textarea("abc", /*cursor*/ 0);
     let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-    keymap.vim_normal.replace_char = vec![crate::key_hint::plain(KeyCode::Char('z'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).replace_char =
+        vec![crate::key_hint::plain(KeyCode::Char('z'))];
     textarea.set_keymap_bindings(&keymap);
 
     keys(&mut textarea, "zQ");
     assert_eq!(textarea.text(), "Qbc");
 
-    keymap.vim_normal.replace_char.clear();
+    std::sync::Arc::make_mut(&mut keymap.vim_normal)
+        .replace_char
+        .clear();
     textarea.set_keymap_bindings(&keymap);
     keys(&mut textarea, "zR");
     assert_eq!(textarea.text(), "Qbc");
@@ -456,7 +640,7 @@ fn change_accepts_word_line_and_repeated_operator_motions() {
     }
 
     let mut textarea = vim_textarea("hello world", /*cursor*/ 0);
-    textarea.vim_operator_keymap.motion_word_forward =
+    textarea.keymap.vim_operator.motion_word_forward =
         vec![crate::key_hint::plain(KeyCode::Char('c'))];
     keys(&mut textarea, "cc");
     assert_eq!(textarea.text(), " world");
@@ -618,9 +802,11 @@ fn character_find_never_splits_extended_graphemes() {
 #[test]
 fn character_find_and_operator_motion_use_configured_bindings() {
     let mut keymap = crate::keymap::RuntimeKeymap::defaults();
-    keymap.vim_normal.find_forward = vec![crate::key_hint::plain(KeyCode::Char('z'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).find_forward =
+        vec![crate::key_hint::plain(KeyCode::Char('z'))];
     keymap.vim_operator.motion_find_forward = vec![crate::key_hint::plain(KeyCode::Char('z'))];
-    keymap.vim_normal.till_forward = vec![crate::key_hint::plain(KeyCode::Char('q'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).till_forward =
+        vec![crate::key_hint::plain(KeyCode::Char('q'))];
     keymap.vim_operator.motion_till_forward = vec![crate::key_hint::plain(KeyCode::Char('q'))];
     for (motion, cursor, expected) in [("zb", 6, "eta gamma"), ("qb", 5, "beta gamma")] {
         let mut textarea = vim_textarea("alpha beta gamma", /*cursor*/ 0);
@@ -826,4 +1012,271 @@ fn yank_capture_debug_redacts_register_contents() {
     keys(&mut textarea, "y$");
     let action = VimAction::Yank(std::sync::Arc::new(textarea.register_snapshot()));
     assert!(!format!("{action:?}").contains("private-register-marker"));
+}
+
+#[test]
+fn linewise_delete_put_restores_a_single_line() {
+    for text in ["testing", "testing   ", "👩‍💻 café"] {
+        let mut textarea = vim_textarea(text, /*cursor*/ 0);
+        keys(&mut textarea, "ddp");
+        assert_eq!((textarea.text(), textarea.cursor()), (text, 0));
+    }
+}
+
+#[test]
+fn linewise_put_only_fills_completely_empty_drafts() {
+    for (destination, cursor, expected, expected_cursor) in [
+        ("", 0, "saved", 0),
+        (" ", 0, " \nsaved", 2),
+        ("\n", 0, "\nsaved\n", 1),
+        ("left\n\nright", 5, "left\n\nsaved\nright", 6),
+    ] {
+        let mut textarea = vim_textarea("saved\nother", /*cursor*/ 0);
+        keys(&mut textarea, "yy");
+        textarea.set_text_clearing_elements(destination);
+        textarea.set_cursor(cursor);
+        keys(&mut textarea, "p");
+        assert_eq!(
+            (textarea.text(), textarea.cursor()),
+            (expected, expected_cursor)
+        );
+    }
+}
+
+#[test]
+fn paste_before_respects_register_kind_and_cursor_boundaries() {
+    for (source, yank, destination, cursor, expected, expected_cursor) in [
+        ("xy", "y$", "abc", 1, "axybc", 2),
+        ("e\u{301}", "y$", "abc", 0, "e\u{301}abc", 0),
+        ("xy\nzz!", "2yy", "abc", 1, "xy\nzz!\nabc", 0),
+        ("  thing", "yy", "abc", 1, "  thing\nabc", 2),
+        ("\téclair", "yy", "abc", 1, "\téclair\nabc", 1),
+        ("  thing", "yy", "", 0, "  thing", 2),
+        ("   ", "yy", "abc", 1, "   \nabc", 2),
+        ("\nother", "yy", "abc", 1, "\nabc", 0),
+        ("saved\nother", "yy", "", 0, "saved", 0),
+        ("saved\nother", "yy", " ", 0, "saved\n ", 0),
+        ("saved\nother", "yy", "\n", 0, "saved\n\n", 0),
+        ("saved", "yy", "first\nlast", 7, "first\nsaved\nlast", 6),
+        (
+            "saved\nother",
+            "yy",
+            "left\n\nright",
+            5,
+            "left\nsaved\n\nright",
+            5,
+        ),
+    ] {
+        let mut textarea = vim_textarea(source, /*cursor*/ 0);
+        keys(&mut textarea, yank);
+        textarea.set_text_clearing_elements(destination);
+        textarea.set_cursor(cursor);
+        keys(&mut textarea, "P");
+        assert_eq!(
+            (textarea.text(), textarea.cursor()),
+            (expected, expected_cursor)
+        );
+    }
+    let mut textarea = vim_textarea("xy\nzz!", /*cursor*/ 0);
+    keys(&mut textarea, "y/!\n");
+    textarea.set_text_clearing_elements("abc");
+    textarea.set_cursor(/*pos*/ 1);
+    keys(&mut textarea, "P");
+    assert_eq!((textarea.text(), textarea.cursor()), ("axy\nzzbc", 1));
+}
+
+#[test]
+fn linewise_paste_before_places_following_delete_on_first_non_blank() {
+    let mut textarea = vim_textarea("  thing", /*cursor*/ 0);
+    keys(&mut textarea, "yyPx");
+    assert_eq!((textarea.text(), textarea.cursor()), ("  hing\n  thing", 2));
+
+    let mut textarea = vim_textarea("  ", /*cursor*/ 2);
+    textarea.insert_element("<image>");
+    textarea.set_cursor(/*pos*/ 0);
+    keys(&mut textarea, "yyPx");
+    assert_eq!(
+        (textarea.text(), textarea.element_payloads()),
+        ("  \n  <image>", vec!["<image>".to_owned()])
+    );
+}
+
+#[test]
+fn linewise_paste_before_renders_cursor_after_indentation() {
+    use super::super::TextAreaState;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::StatefulWidgetRef;
+
+    let mut textarea = vim_textarea("  thing", /*cursor*/ 0);
+    keys(&mut textarea, "yy");
+    textarea.set_text_clearing_elements("abc");
+    keys(&mut textarea, "P");
+    let area = Rect::new(0, 0, /*width*/ 8, /*height*/ 2);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut state = TextAreaState::default();
+    terminal
+        .draw(|frame| {
+            StatefulWidgetRef::render_ref(
+                &(&textarea),
+                frame.area(),
+                frame.buffer_mut(),
+                &mut state,
+            );
+        })
+        .unwrap();
+    insta::assert_snapshot!(
+        format!("cursor: {:?}\n{}", textarea.cursor_pos(area), terminal.backend()),
+        @r###"
+    cursor: Some((2, 0))
+    "  thing "
+    "abc     "
+    "###
+    );
+}
+
+#[test]
+fn backward_delete_and_substitute_line_reuse_counted_semantic_edits() {
+    for (text, cursor, command, expected, expected_cursor) in [
+        ("abc\ndef", 4, "X", "abc\ndef", 4),
+        ("abc\ndef", 4, "dh", "abc\ndef", 4),
+        ("abc\ndef", 5, "9X", "abc\nef", 4),
+        ("a👩‍💻b", "a👩‍💻".len(), "X", "ab", 1),
+        ("abc\ndef", 1, "Snew\x1b", "new\ndef", 2),
+        ("abc\ndef\nghi", 1, "2Snew\x1b", "new\nghi", 2),
+        ("abc\ndef", 1, "Xj0.", "bc\ndef", 3),
+        ("abc\ndef", 1, "Snew\x1bj.", "new\nnew", 6),
+    ] {
+        let mut textarea = vim_textarea(text, cursor);
+        keys(&mut textarea, command);
+        assert_eq!(
+            (textarea.text(), textarea.cursor()),
+            (expected, expected_cursor),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn paste_before_and_uppercase_aliases_support_remapping_and_unbinding() {
+    let mut textarea = vim_textarea("abc", /*cursor*/ 1);
+    let mut keymap = RuntimeKeymap::defaults();
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).paste_before =
+        vec![crate::key_hint::plain(KeyCode::Char('z'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).delete_char_backward =
+        vec![crate::key_hint::plain(KeyCode::Char('q'))];
+    std::sync::Arc::make_mut(&mut keymap.vim_normal).substitute_line =
+        vec![crate::key_hint::plain(KeyCode::Char('v'))];
+    textarea.set_keymap_bindings(&keymap);
+    keys(&mut textarea, "qz");
+    assert_eq!((textarea.text(), textarea.cursor()), ("abc", 0));
+    keys(&mut textarea, "vnew\x1b");
+    assert_eq!(textarea.text(), "new");
+    std::sync::Arc::make_mut(&mut keymap.vim_normal)
+        .paste_before
+        .clear();
+    std::sync::Arc::make_mut(&mut keymap.vim_normal)
+        .delete_char_backward
+        .clear();
+    std::sync::Arc::make_mut(&mut keymap.vim_normal)
+        .substitute_line
+        .clear();
+    textarea.set_keymap_bindings(&keymap);
+    keys(&mut textarea, "zqvPXS");
+    assert_eq!((textarea.text(), textarea.cursor()), ("new", 2));
+}
+
+#[test]
+fn linewise_register_preserves_selected_final_empty_lines() {
+    for (source, cursor, command, register) in [
+        ("a\n", 0, "yy", "a\n"),
+        ("a\n", 0, "yyGdd", "a\n"),
+        ("a\n", 0, "yyGyj", "a\n"),
+        ("a\n", 0, "dd2cc\x1b", "a\n"),
+        ("a\n", 0, "2yy", "a\n\n"),
+        ("a\n", 0, "2dd", "a\n\n"),
+        ("a\n", 0, "2cc\x1b", "a\n\n"),
+        ("a\n", 0, "yj", "a\n\n"),
+        ("a\n", 0, "dj", "a\n\n"),
+        ("a\n", 0, "cj\x1b", "a\n\n"),
+        ("a\n", 2, "yk", "a\n\n"),
+        ("a\n", 2, "ygg", "a\n\n"),
+        ("a\n", 0, "yG", "a\n\n"),
+        ("a\n", 2, "yy", "\n"),
+        ("", 0, "yy", "\n"),
+        ("a\n\n", 0, "2yy", "a\n\n"),
+        ("a\n\n", 0, "3yy", "a\n\n\n"),
+    ] {
+        for (destination, paste, expected) in [
+            ("", "p", register.strip_suffix('\n').unwrap().to_owned()),
+            ("", "P", register.strip_suffix('\n').unwrap().to_owned()),
+            (
+                "z",
+                "p",
+                format!("z\n{}", register.strip_suffix('\n').unwrap()),
+            ),
+            ("z", "P", format!("{register}z")),
+            ("z\nlast", "p", format!("z\n{register}last")),
+        ] {
+            let mut textarea = vim_textarea(source, cursor);
+            keys(&mut textarea, command);
+            assert_eq!(textarea.kill_buffer, register, "{source:?} {command}");
+            textarea.set_text_clearing_elements(destination);
+            textarea.set_cursor(/*pos*/ 0);
+            keys(&mut textarea, paste);
+            assert_eq!(textarea.text(), expected, "{source:?} {command} {paste}");
+        }
+    }
+}
+
+#[test]
+fn linewise_final_empty_capture_keeps_rich_ranges_and_clears_empty_register() {
+    let mut textarea = vim_textarea("", /*cursor*/ 0);
+    textarea.insert_element("<image>");
+    textarea.insert_str("\n");
+    textarea.set_cursor(/*pos*/ 0);
+    keys(&mut textarea, "2yy");
+    assert_eq!(textarea.kill_buffer, "<image>\n\n");
+    textarea.set_text_clearing_elements("z");
+    keys(&mut textarea, "p");
+    assert_eq!(
+        (textarea.text(), textarea.element_payloads()),
+        ("z\n<image>\n", vec!["<image>".to_owned()])
+    );
+    textarea.set_cursor(textarea.text().len());
+    keys(&mut textarea, "yy");
+    assert_eq!(textarea.kill_buffer, "\n");
+    assert!(textarea.register_elements.elements.is_empty());
+}
+
+#[test]
+fn linewise_paste_renders_selected_final_empty_line() {
+    use super::super::TextAreaState;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::StatefulWidgetRef;
+
+    let mut textarea = vim_textarea("a\n", /*cursor*/ 0);
+    keys(&mut textarea, "2yyP");
+    let area = Rect::new(0, 0, /*width*/ 3, /*height*/ 4);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let mut state = TextAreaState::default();
+    terminal
+        .draw(|frame| {
+            StatefulWidgetRef::render_ref(
+                &(&textarea),
+                frame.area(),
+                frame.buffer_mut(),
+                &mut state,
+            );
+        })
+        .unwrap();
+    insta::assert_snapshot!(terminal.backend(), @r###"
+    "a  "
+    "   "
+    "a  "
+    "   "
+    "###);
 }
