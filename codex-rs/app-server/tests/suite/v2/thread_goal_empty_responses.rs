@@ -308,8 +308,25 @@ async fn managed_goal_continuation_reads_the_current_revision(
                 .as_i64()
                 .map(|value| value + 1)
         );
+        // A budget change advances lifecycle, not the mission. Both cold resume
+        // and post-compaction continuation must still load the edited bytes.
+        let request = reader
+            .send_raw_request(
+                "thread/goal/set",
+                Some(json!({"threadId": thread.id, "tokenBudget": 1_000_000})),
+            )
+            .await?;
+        let budgeted: ThreadGoalSetResponse = reader.read_response(request).await?;
+        assert_eq!(budgeted.goal.token_budget, Some(1_000_000));
+        let mut expected = edited["revision"].clone();
+        expected["lifecycleRevision"] = json!(
+            expected["lifecycleRevision"]
+                .as_i64()
+                .expect("lifecycle revision")
+                + 1
+        );
         assert!(reader.shutdown_gracefully().await?.success());
-        (edited["revision"].clone(), content)
+        (expected, content)
     };
 
     let mut reopened = builder().build_initialized().await?;

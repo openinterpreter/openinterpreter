@@ -400,7 +400,7 @@ impl GoalService {
             return Ok(None);
         };
         if let Some(runtime) = runtime.as_ref() {
-            if first_activation {
+            if first_activation && goal.status == codex_state::ThreadGoalStatus::Active {
                 runtime.set_daybreak_snapshot(
                     &goal.goal_id,
                     daybreak.map(GoalDaybreakSelection::Saved),

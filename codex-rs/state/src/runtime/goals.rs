@@ -493,7 +493,12 @@ INSERT INTO thread_goal_creation_receipts (
             r#"
 UPDATE thread_goals
 SET objective = ?,
-    status = COALESCE(?, status),
+    status = CASE
+        WHEN status = 'budget_limited' AND ? IN ('paused', 'blocked') THEN status
+        WHEN ? = 'active' AND token_budget IS NOT NULL AND tokens_used >= token_budget
+            THEN 'budget_limited'
+        ELSE COALESCE(?, status)
+    END,
     mission_revision = mission_revision + 1,
     lifecycle_revision = lifecycle_revision + 1,
     updated_at_ms = ?
@@ -508,6 +513,8 @@ RETURNING
             "#,
         )
         .bind(objective)
+        .bind(status.map(crate::ThreadGoalStatus::as_str))
+        .bind(status.map(crate::ThreadGoalStatus::as_str))
         .bind(status.map(crate::ThreadGoalStatus::as_str))
         .bind(now_ms)
         .bind(thread_id.to_string())
@@ -790,7 +797,7 @@ RETURNING
 UPDATE thread_goals
 SET
     objective = COALESCE(?, objective),
-    mission_revision = mission_revision + 1,
+    mission_revision = CASE WHEN ? IS NOT NULL THEN mission_revision + 1 ELSE mission_revision END,
     lifecycle_revision = lifecycle_revision + 1,
     status = CASE
         WHEN status = ? AND ? IN (?, ?) THEN status
@@ -803,6 +810,7 @@ WHERE thread_id = ?
   AND (? IS NULL OR goal_id = ?)
             "#,
                 )
+                .bind(objective)
                 .bind(objective)
                 .bind(crate::ThreadGoalStatus::BudgetLimited.as_str())
                 .bind(status.as_str())
@@ -861,7 +869,7 @@ WHERE thread_id = ?
 UPDATE thread_goals
 SET
     objective = COALESCE(?, objective),
-    mission_revision = mission_revision + 1,
+    mission_revision = CASE WHEN ? IS NOT NULL THEN mission_revision + 1 ELSE mission_revision END,
     lifecycle_revision = lifecycle_revision + 1,
     token_budget = ?,
     status = CASE
@@ -873,6 +881,7 @@ WHERE thread_id = ?
   AND (? IS NULL OR goal_id = ?)
             "#,
                 )
+                .bind(objective)
                 .bind(objective)
                 .bind(token_budget)
                 .bind(token_budget)
@@ -1456,6 +1465,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn budget_updates_preserve_the_attached_mission() -> anyhow::Result<()> {
+        use crate::ThreadGoalDocumentCreateOutcome;
+        use crate::ThreadGoalStatus;
+
+        let runtime = test_runtime().await;
+        let thread_id = test_thread_id();
+        upsert_test_thread(&runtime, thread_id).await;
+        let store = runtime.thread_goals();
+        let ThreadGoalDocumentCreateOutcome::Created(receipt) = store
+            .create_initial_thread_goal_document(
+                thread_id,
+                "initial",
+                "digest",
+                "managed",
+                ThreadGoalStatus::Active,
+                None,
+                "mission.md",
+                "sha",
+                10,
+            )
+            .await?
+        else {
+            panic!("expected initial managed Goal");
+        };
+        let mut previous = receipt.goal;
+        for (status, budget) in [(None, Some(100)), (Some(ThreadGoalStatus::Paused), None)] {
+            let updated = store
+                .update_thread_goal(
+                    thread_id,
+                    GoalUpdate {
+                        objective: None,
+                        status,
+                        token_budget: Some(budget),
+                        expected_goal_id: Some(previous.goal_id.clone()),
+                    },
+                )
+                .await?
+                .expect("budget update");
+            assert_eq!(updated.goal_id, previous.goal_id);
+            assert_eq!(updated.token_budget, budget);
+            assert_eq!(updated.lifecycle_revision, previous.lifecycle_revision + 1);
+            assert_eq!(updated.mission_revision, receipt.document.mission_revision);
+            assert_eq!(
+                store.get_thread_goal_document(thread_id).await?.as_ref(),
+                Some(&receipt.document)
+            );
+            previous = updated;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn document_cas_respects_exhausted_budget() -> anyhow::Result<()> {
+        use crate::ThreadGoalStatus;
+
+        let runtime = test_runtime().await;
+        let thread_id = test_thread_id();
+        upsert_test_thread(&runtime, thread_id).await;
+        let store = runtime.thread_goals();
+        store
+            .replace_thread_goal(thread_id, "managed", ThreadGoalStatus::Active, Some(20))
+            .await?;
+        let GoalAccountingOutcome::Updated(mut previous) = store
+            .account_thread_goal_usage(thread_id, 1, 20, GoalAccountingMode::ActiveOnly, None)
+            .await?
+        else {
+            panic!("expected usage accounting");
+        };
+        for status in [
+            ThreadGoalStatus::Active,
+            ThreadGoalStatus::Paused,
+            ThreadGoalStatus::Blocked,
+            ThreadGoalStatus::Complete,
+        ] {
+            assert_eq!(previous.status, ThreadGoalStatus::BudgetLimited);
+            let updated = store
+                .update_thread_goal_document_cas(
+                    thread_id,
+                    "updated",
+                    Some(status),
+                    &previous.goal_id,
+                    previous.status,
+                    previous.mission_revision,
+                    previous.lifecycle_revision,
+                    "mission.md",
+                    "sha",
+                    10,
+                )
+                .await?
+                .expect("exact predecessor should update");
+            let expected = if status == ThreadGoalStatus::Complete {
+                ThreadGoalStatus::Complete
+            } else {
+                ThreadGoalStatus::BudgetLimited
+            };
+            assert_eq!(updated.status, expected);
+            assert_eq!(updated.tokens_used, 20);
+            assert_eq!(updated.token_budget, Some(20));
+            assert_eq!(updated.lifecycle_revision, previous.lifecycle_revision + 1);
+            assert_eq!(updated.mission_revision, previous.mission_revision + 1);
+            previous = updated;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replace_update_and_get_thread_goal() {
         let runtime = test_runtime().await;
         let thread_id = test_thread_id();
@@ -1503,7 +1618,6 @@ mod tests {
         let expected = crate::ThreadGoal {
             status: crate::ThreadGoalStatus::Paused,
             token_budget: Some(200_000),
-            mission_revision: goal.mission_revision + 1,
             lifecycle_revision: goal.lifecycle_revision + 1,
             updated_at: updated.updated_at,
             ..goal.clone()
