@@ -241,6 +241,17 @@ impl OpenAiModelsEndpoint {
             }
             .to_string();
         }
+        let request_url = match self.provider_info.model_catalog_url.as_deref() {
+            Some(catalog_url) => ModelsClient::<ReqwestTransport>::catalog_request_url(
+                &api_provider,
+                catalog_url,
+                client_version,
+            )
+            .map_err(map_api_error)?,
+            None => ModelsClient::<ReqwestTransport>::request_url(&api_provider, client_version),
+        };
+        self.provider_info
+            .apply_default_openai_compatibility_version(&request_url, &mut api_provider.headers);
         let http_client_factory = resolved
             .bind_http_client_factory(http_client_factory)
             .map_err(|error| map_api_error(error.into()))?;
@@ -252,15 +263,6 @@ impl OpenAiModelsEndpoint {
         )
         .await?;
         let api_auth = resolved.auth;
-        let request_url = match self.provider_info.model_catalog_url.as_deref() {
-            Some(catalog_url) => ModelsClient::<ReqwestTransport>::catalog_request_url(
-                &api_provider,
-                catalog_url,
-                client_version,
-            )
-            .map_err(map_api_error)?,
-            None => ModelsClient::<ReqwestTransport>::request_url(&api_provider, client_version),
-        };
         let auth_telemetry = auth_header_telemetry(api_auth.as_ref())
             .map_err(|error| map_api_error(error.into()))?;
         let agent_identity_telemetry = if let Some(CodexAuth::AgentIdentity(auth)) = auth.as_ref() {

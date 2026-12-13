@@ -569,7 +569,32 @@ other non-default provider fields are not supported"
         Ok(headers)
     }
 
+    /// Insert the automatic compatibility header only after selecting the final endpoint.
+    /// An explicit static or environment-provided header always takes precedence.
+    pub fn apply_default_openai_compatibility_version(
+        &self,
+        endpoint: &str,
+        headers: &mut HeaderMap,
+    ) {
+        if self.is_openai()
+            && self.requires_openai_auth
+            && is_openai_compatibility_route(endpoint)
+            && !headers.contains_key("version")
+        {
+            let version = codex_product_info::parse_package_compatibility_version(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
+                env!("CARGO_PKG_VERSION_PATCH"),
+            );
+            headers.insert(
+                "version",
+                HeaderValue::from_str(&version).expect("numeric compatibility version"),
+            );
+        }
+    }
+
     /// Builds an API provider with managed residency taking precedence over configured headers.
+    /// Automatic route-specific headers are applied separately after routing.
     pub fn to_api_provider(&self, auth_mode: Option<AuthMode>) -> CodexResult<ApiProvider> {
         let default_base_url = if matches!(
             auth_mode,
@@ -591,23 +616,6 @@ other non-default provider fields are not supported"
             .unwrap_or_else(|| default_base_url.to_string());
 
         let mut headers = self.build_header_map()?;
-        // Choose the built-in compatibility value at the effective destination,
-        // not when assembling provider defaults. Explicit headers remain intact.
-        if self.is_openai()
-            && self.requires_openai_auth
-            && is_openai_compatibility_route(&base_url)
-            && !headers.contains_key("version")
-        {
-            let version = codex_product_info::parse_package_compatibility_version(
-                env!("CARGO_PKG_VERSION_MAJOR"),
-                env!("CARGO_PKG_VERSION_MINOR"),
-                env!("CARGO_PKG_VERSION_PATCH"),
-            );
-            headers.insert(
-                "version",
-                HeaderValue::from_str(&version).expect("numeric compatibility version"),
-            );
-        }
         if let Some(requirement) = read_managed_residency_requirement() {
             let value = match requirement {
                 ResidencyRequirement::Us => HeaderValue::from_static("us"),

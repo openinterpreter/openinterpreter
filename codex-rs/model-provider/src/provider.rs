@@ -298,6 +298,10 @@ pub trait ModelProvider: fmt::Debug + Send + Sync {
                     *previously_routed = true;
                 }
             }
+            self.info().apply_default_openai_compatibility_version(
+                &provider.base_url,
+                &mut provider.headers,
+            );
             Ok(ResolvedResponsesProvider {
                 provider,
                 redirect_policy,
