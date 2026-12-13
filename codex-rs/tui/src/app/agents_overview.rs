@@ -204,6 +204,26 @@ impl App {
             || self.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID)
     }
 
+    pub(super) fn open_agents_overview_from_key(
+        &mut self,
+        app_server: &AppServerSession,
+        key: crate::key_hint::KeyBinding,
+    ) {
+        // Preserve existing arrow and offline Escape behavior. A Vim motion can
+        // also be a task action, including Stop, on the newly focused list.
+        if key != crate::key_hint::plain(crossterm::event::KeyCode::Left)
+            && key != crate::key_hint::plain(crossterm::event::KeyCode::Esc)
+        {
+            self.chat_widget.set_view_transition_key_guard(
+                crate::activation_key_guard::ActivationKeyGuard::for_task_action(
+                    key,
+                    std::time::Instant::now(),
+                ),
+            );
+        }
+        self.open_agents_overview(app_server);
+    }
+
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
         self.discover_dot_for_agents(app_server);
         let dock = self.local_settings.workspace_enabled(&self.config);
@@ -931,6 +951,14 @@ impl App {
                 cwd: Some(thread.cwd.to_path_buf()),
                 history_mode: Some(thread.history_mode),
             };
+            // Terminal scrollback needs the full resume history policy.
+            if tui.is_owned_screen()
+                && self.agents_overview.cloud_rows.manages(owner)
+                && self.eligible_cloud_row(owner.thread(thread_id))
+            {
+                self.app_event_tx.send(AppEvent::FocusCloudTask(target));
+                return Ok(AppRunControl::Continue);
+            }
             self.paint_docked_task_opening(tui, thread_id)?;
             self.app_event_tx
                 .send(AppEvent::ResumeBackendSession(target));
@@ -1082,7 +1110,10 @@ impl App {
                 codex_app_server_protocol::ThreadStatus::NotLoaded
             );
             let (prepared, started) = started.unzip();
-            let preserve_explicit_permissions = unloaded || started.is_some();
+            let fresh_start = started
+                .as_ref()
+                .is_some_and(|thread| thread.session.forked_from_id.is_none());
+            let preserve_explicit_permissions = fresh_start;
             let (mut resume_config, mut local_settings) = if let Some(settings) = prepared {
                 settings
             } else if unloaded {
@@ -1156,40 +1187,10 @@ impl App {
             let baseline_reviewer = resume_config.approvals_reviewer;
             let baseline_permissions =
                 RuntimePermissionProfileOverride::from_config(&resume_config);
-            let resume_model_settings = match target_thread.status {
-                codex_app_server_protocol::ThreadStatus::NotLoaded => {
-                    if let Err(error) = self.apply_runtime_policy_overrides(
-                        &mut resume_config,
-                        RuntimePolicyOverrideScope::ExplicitOnly,
-                    ) {
-                        self.add_agents_overview_error(format!("{error:#}"));
-                        return Ok(AppRunControl::Continue);
-                    }
-                    if matches!(self.runtime_approval_policy_override,
-                        Some(RuntimeApprovalPolicyOverride::Explicit(policy))
-                            if policy.to_core() != resume_config.permissions.approval_policy.value())
-                        || self
-                            .runtime_permission_profile_override
-                            .as_ref()
-                            .is_some_and(|profile| {
-                                profile.turn_override
-                                    == RuntimePermissionProfileTurnOverride::LegacySandbox
-                                    && !profile.matches_config(&resume_config)
-                            })
-                    {
-                        self.add_agents_overview_error(
-                            "Cannot resume task without preserving the selected permissions."
-                                .to_string(),
-                        );
-                        return Ok(AppRunControl::Continue);
-                    }
-                    self.resume_model_settings(&resume_config)
-                }
-                codex_app_server_protocol::ThreadStatus::Idle
-                | codex_app_server_protocol::ThreadStatus::Active { .. }
-                | codex_app_server_protocol::ThreadStatus::SystemError => {
-                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread
-                }
+            let resume_model_settings = if unloaded {
+                crate::app_server_session::ResumeModelSettings::Navigate
+            } else {
+                crate::app_server_session::ResumeModelSettings::PreserveExistingThread
             };
             let presentation = if startup_draft.is_some() {
                 ThreadAttachPresentation::FreshWithDraft
@@ -1213,7 +1214,6 @@ impl App {
                     (&resume_config, &local_settings),
                     root_thread_id,
                     resume_model_settings,
-                    self.resume_permission_overrides(&resume_config),
                 ))
                 .await
                 {
@@ -1327,7 +1327,7 @@ impl App {
                     .set_workspace_roots(self.config.permissions.workspace_roots().to_vec());
             }
             self.config = destination_config;
-            if is_new_session {
+            if fresh_start {
                 self.remember_launch_permissions();
             }
             if view.is_interactive() {

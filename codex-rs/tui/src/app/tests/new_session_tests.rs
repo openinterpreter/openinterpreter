@@ -802,13 +802,6 @@ async fn new_sessions_preserve_yolo_launch_and_later_permission_choices() -> Res
             /*new_thread_name*/ None,
         )
         .await;
-        let cached = app.root_session().await.unwrap();
-        let mut resumed = cached.clone();
-        resumed.approval_policy = AskForApproval::OnRequest;
-        resumed.permission_profile = PermissionProfile::read_only();
-        resumed.active_permission_profile = None;
-        app.restore_runtime_permissions(&mut resumed, &cached);
-        assert_eq!(resumed, cached);
     }
     let params = recorded_params(&requests, "thread/start");
     assert_eq!(
@@ -2603,10 +2596,7 @@ async fn check_retained_draft_handoff(
                 config.permissions.active_permission_profile(),
                 Some(ActivePermissionProfile::new(":workspace"))
             );
-            assert_eq!(
-                app.backend_settings().runtime.permission_profile,
-                Some(RuntimePermissionProfileOverride::from_config(config))
-            );
+            assert_eq!(app.backend_settings().runtime.permission_profile, None);
             assert!(
                 destination
                     .thread_settings_update(ThreadSettingsUpdateParams {
@@ -2638,7 +2628,7 @@ async fn check_retained_draft_handoff(
         );
         if saved_history {
             let resumes = recorded_params(&requests, "thread/resume");
-            assert_eq!(resumes.last().unwrap()["permissions"], ":workspace");
+            assert!(resumes.last().unwrap()["permissions"].is_null());
         }
         let op = app
             .chat_widget
@@ -2649,10 +2639,7 @@ async fn check_retained_draft_handoff(
         let turn = turns.last().expect("turn/start");
         assert!(turn["permissions"].is_null());
         assert!(turn["sandboxPolicy"].is_null());
-        assert_eq!(
-            turn["approvalPolicy"],
-            serde_json::to_value(parked_policy.unwrap_or(initial_policy))?
-        );
+        assert!(turn["approvalPolicy"].is_null());
         assert!(turn["approvalsReviewer"].is_null());
     }
     backends.shutdown().await?;
