@@ -16,6 +16,9 @@ impl App {
             .current_mut()
             .chat_widget
             .apply_keymap_update(config, &self.keymap);
+        if self.agents_overview.workspace.is_open() {
+            self.repaint_agents_overview();
+        }
     }
 
     pub(super) fn resolve_key_layout(&self, tui: &tui::Tui, key: KeyEvent) -> KeyEvent {
@@ -604,6 +607,8 @@ impl App {
     ) {
         let activation_key = self.routed_key_activation.take();
         if self.overlay.is_none()
+            && !self.workspace_center_owns_input()
+            && !self.keymap.app.open_agents.is_pressed(key_event)
             && self.chat_widget.cloud_submission_pending()
             && self.chat_widget.handle_startup_submission_key(key_event)
         {
@@ -911,7 +916,10 @@ impl App {
                 .chat_widget
                 .blocked_thread_command_center_key_pressed(key_event)
             {
-                self.open_agents_overview(app_server);
+                self.open_agents_overview_from_key(
+                    app_server,
+                    crate::key_hint::KeyBinding::from_event(key_event),
+                );
                 return;
             }
             if self.chat_widget.is_read_only_view() {

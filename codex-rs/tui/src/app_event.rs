@@ -377,6 +377,10 @@ pub(crate) enum AppEvent {
     CloseMisalignmentReview,
     /// Open the live command center for recent and locally retained root sessions.
     OpenAgentsOverview,
+    /// Carry the opening motion so a held key cannot act on the highlighted task.
+    OpenAgentsOverviewFromKey(crate::key_hint::KeyBinding),
+    /// Suppress held navigation while the modal hands focus back to a task.
+    GuardAgentsTaskKey(crate::key_hint::KeyBinding),
     ShowMoreAgentsOverview,
     SearchAgentsOverview(Uuid, usize),
     AgentsOverviewSearchPage {
@@ -877,6 +881,10 @@ pub(crate) enum AppEvent {
 
     /// Reattach an externally unarchived thread only while it remains displayed and unarchived.
     ResumeUnarchivedThread(ThreadId),
+
+    /// Focus a Command Center conversation while its Cloud subscription prepares.
+    FocusCloudTask(crate::resume_picker::SessionTarget),
+    RetryCloudTask(crate::backend_id::ThreadKey),
 
     /// Attach a conversation through the registered backend that owns it.
     ResumeBackendSession(crate::resume_picker::SessionTarget),
@@ -1435,6 +1443,16 @@ pub(crate) enum AppEvent {
     FetchMcpInventory {
         detail: McpServerStatusDetail,
         thread_id: Option<ThreadId>,
+    },
+
+    /// Load names only for the originating composer popup, without transcript output.
+    FetchMcpServerNames {
+        request_id: Uuid,
+        environment_id: Option<String>,
+    },
+    McpServerNamesLoaded {
+        request_id: Uuid,
+        names: Option<Vec<String>>,
     },
 
     StartMcpLogin {

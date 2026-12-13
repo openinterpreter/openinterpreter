@@ -24,6 +24,12 @@ async fn only_direct_launch_choices_override_saved_permissions() -> color_eyre::
         ResumePermissions::from_overrides(&config, &ConfigOverrides::default()),
         ResumePermissions::default(),
     );
+    let fork = super::ForkPermissions::from_overrides(&config, &ConfigOverrides::default())?;
+    assert_eq!(fork.profile_id.as_deref(), Some(":read-only"));
+    assert_eq!(
+        fork.approval_policy,
+        Some(codex_protocol::protocol::AskForApproval::Never)
+    );
     let direct_rules = builder
         .clone()
         .cli_overrides(vec![(
@@ -55,7 +61,6 @@ async fn only_direct_launch_choices_override_saved_permissions() -> color_eyre::
         ResumePermissions {
             approval_policy: true,
             profile: true,
-            workspace_roots: true,
             ..Default::default()
         },
     );

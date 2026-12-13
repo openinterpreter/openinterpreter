@@ -1205,18 +1205,38 @@ pub async fn run_main(
     loader_overrides: LoaderOverrides,
     explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
 ) -> std::io::Result<AppExitInfo> {
+    #[cfg(not(target_os = "linux"))]
     system_motion::initialize().await;
     startup_recovery::scope(async move {
+        // The Linux portal can stall. Overlap its bounded lookup with validation and
+        // bootstrap loading, but join it before deriving any animation settings.
+        #[cfg(target_os = "linux")]
+        let mut motion = tokio::task::JoinSet::new();
+        #[cfg(target_os = "linux")]
+        motion.spawn(system_motion::initialize());
+        let motion_ready = async {
+            #[cfg(target_os = "linux")]
+            motion
+                .join_next()
+                .await
+                .transpose()
+                .map_err(std::io::Error::other)?;
+            Ok(system_motion::mode())
+        };
         // Startup retains a large future for the whole session. Keep it off callers' stacks,
         // which also need room to construct a replacement chat widget on `/new`.
-        match boxed_future!(startup_orchestration::run_main_inner(
+        let result = boxed_future!(startup_orchestration::run_main_inner(
             cli,
             arg0_paths,
             loader_overrides,
             explicit_remote_endpoint,
+            motion_ready,
         ))
-        .await
-        {
+        .await;
+        // An early return must cancel and drain the lookup without waiting for the portal.
+        #[cfg(target_os = "linux")]
+        motion.shutdown().await;
+        match result {
             Err(err) if startup_draft::StartupCancelled::matches(&err) => {
                 Ok(AppExitInfo::default())
             }
@@ -2225,6 +2245,18 @@ async fn run_ratatui_app(
     #[cfg(not(target_os = "windows"))]
     let should_prompt_windows_sandbox_nux_at_startup = false;
 
+    if matches!(
+        session_selection,
+        resume_picker::SessionSelection::StartFresh
+    ) && (cli.resume_last || cli.resume_picker || cli.resume_session_id.is_some())
+        && let Some(warning) = add_dir_warning_message(
+            &cli.add_dir,
+            &config.permissions.effective_permission_profile(),
+            config.cwd.as_path(),
+        )
+    {
+        color_eyre::eyre::bail!("Error adding directories: {warning}");
+    }
     let initial_permission_config = if let Some(preset) = &cli.initial_approval_preset {
         let resuming = cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some();
         if resuming
