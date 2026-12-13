@@ -4923,6 +4923,7 @@ dependencies = [
 name = "codex-product-info"
 version = "0.0.72"
 dependencies = [
+ "serde_json",
  "tempfile",
 ]
 

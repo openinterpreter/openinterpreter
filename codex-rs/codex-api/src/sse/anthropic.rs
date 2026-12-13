@@ -56,26 +56,10 @@ struct AnthropicStreamState {
     cache_read_input_tokens: i64,
     output_tokens: i64,
     pending_blocks: BTreeMap<i64, PendingBlock>,
-    completed_blocks: BTreeMap<i64, ResponseItem>,
-    // A block can stop before the first argument when the output limit is hit.
-    // Leave a gap in completed_blocks until the message ends successfully.
-    empty_tools: BTreeMap<i64, EmptyTool>,
+    // Keep stopped blocks in wire form until emitted. A missing argument can
+    // be either a zero-argument call or a cut before the first input delta.
+    completed_blocks: BTreeMap<i64, PendingBlock>,
     next_completed_block_index: i64,
-    /// A tool call whose input never became valid JSON, kept until the stop
-    /// reason says whether the output limit cut it off.
-    truncated_tool_use: Option<TruncatedToolUse>,
-}
-
-#[derive(Debug)]
-struct EmptyTool {
-    id: String,
-    name: String,
-}
-
-#[derive(Debug)]
-struct TruncatedToolUse {
-    partial_output: Value,
-    parse_error: ApiError,
 }
 
 #[derive(Debug)]
@@ -254,9 +238,7 @@ async fn process_anthropic_event(
             if let Some(message) = event.message {
                 state.pending_blocks.clear();
                 state.completed_blocks.clear();
-                state.empty_tools.clear();
                 state.next_completed_block_index = 0;
-                state.truncated_tool_use = None;
                 state.message_id = Some(message.id.clone());
                 state.server_model = message.model.clone();
                 update_usage(state, message.usage.as_ref());
@@ -420,64 +402,10 @@ async fn process_anthropic_event(
             let Some(block) = state.pending_blocks.remove(&index) else {
                 return Ok(false);
             };
-            let item = match block {
-                PendingBlock::Text { text } => ResponseItem::Message {
-                    encrypted_content: None,
-                    status: None,
-                    id: None,
-                    role: "assistant".to_string(),
-                    content: vec![ContentItem::OutputText {
-                        text,
-                        annotations: None,
-                        logprobs: None,
-                    }],
-                    phase: None,
-                    internal_chat_message_metadata_passthrough: None,
-                },
-                PendingBlock::Thinking {
-                    id,
-                    text,
-                    signature,
-                } => ResponseItem::Reasoning {
-                    id: Some(ResponseItemId::from_server(id)),
-                    summary: vec![],
-                    content: Some(vec![ReasoningItemContent::ReasoningText { text }]),
-                    encrypted_content: signature,
-                    internal_chat_message_metadata_passthrough: None,
-                },
-                PendingBlock::ToolUse {
-                    id,
-                    name,
-                    input_json,
-                } if input_json.trim().is_empty() => {
-                    state.empty_tools.insert(index, EmptyTool { id, name });
-                    return Ok(false);
-                }
-                PendingBlock::ToolUse {
-                    id,
-                    name,
-                    input_json,
-                } => match normalize_tool_arguments(&input_json) {
-                    Ok(arguments) => tool_call(id, name, arguments),
-                    Err(parse_error) => {
-                        // Never emit a call with unparseable input. The stop reason
-                        // decides whether this is a truncated turn or a bad stream.
-                        state.truncated_tool_use = Some(TruncatedToolUse {
-                            partial_output: serde_json::json!({
-                                "type": "tool_use",
-                                "status": "incomplete",
-                                "id": id,
-                                "name": name,
-                                "partial_input": input_json,
-                            }),
-                            parse_error,
-                        });
-                        return Ok(false);
-                    }
-                },
-            };
-            state.completed_blocks.insert(index, item);
-            if flush_completed_blocks(state, tx_event).await? {
+            state.completed_blocks.insert(index, block);
+            if index == state.next_completed_block_index
+                && flush_completed_blocks(state, tx_event, /*message_finished*/ false).await?
+            {
                 return Ok(true);
             }
         }
@@ -496,14 +424,6 @@ async fn process_anthropic_event(
             }
         }
         "message_stop" => {
-            if let Some(truncated) = state.truncated_tool_use.take() {
-                return Err(truncated.parse_error);
-            }
-            for (index, tool) in std::mem::take(&mut state.empty_tools) {
-                state
-                    .completed_blocks
-                    .insert(index, tool_call(tool.id, tool.name, "{}".to_string()));
-            }
             if state.message_id.is_none()
                 || !state.pending_blocks.is_empty()
                 || state
@@ -517,7 +437,7 @@ async fn process_anthropic_event(
                     "Messages stream ended with incomplete output".to_string(),
                 ));
             }
-            if flush_completed_blocks(state, tx_event).await? {
+            if flush_completed_blocks(state, tx_event, /*message_finished*/ true).await? {
                 return Ok(true);
             }
             let token_usage = build_token_usage(state);
@@ -555,11 +475,63 @@ async fn process_anthropic_event(
 async fn flush_completed_blocks(
     state: &mut AnthropicStreamState,
     tx_event: &mpsc::Sender<Result<ResponseEvent, ApiError>>,
+    message_finished: bool,
 ) -> Result<bool, ApiError> {
-    while let Some(item) = state
+    while let Some(block) = state
         .completed_blocks
         .remove(&state.next_completed_block_index)
     {
+        let item = match block {
+            PendingBlock::Text { text } => ResponseItem::Message {
+                encrypted_content: None,
+                status: None,
+                id: None,
+                role: "assistant".to_string(),
+                content: vec![ContentItem::OutputText {
+                    text,
+                    annotations: None,
+                    logprobs: None,
+                }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            },
+            PendingBlock::Thinking {
+                id,
+                text,
+                signature,
+            } => ResponseItem::Reasoning {
+                id: Some(ResponseItemId::from_server(id)),
+                summary: vec![],
+                content: Some(vec![ReasoningItemContent::ReasoningText { text }]),
+                encrypted_content: signature,
+                internal_chat_message_metadata_passthrough: None,
+            },
+            PendingBlock::ToolUse {
+                id,
+                name,
+                input_json,
+            } => {
+                let arguments = match normalize_tool_arguments(&input_json) {
+                    Ok(arguments) => arguments,
+                    Err(_) if !message_finished => {
+                        // The later stop reason distinguishes a truncated response
+                        // from invalid JSON. Keep this and all following blocks.
+                        state.completed_blocks.insert(
+                            state.next_completed_block_index,
+                            PendingBlock::ToolUse {
+                                id,
+                                name,
+                                input_json,
+                            },
+                        );
+                        break;
+                    }
+                    Err(_) if input_json.trim().is_empty() => "{}".to_string(),
+                    Err(err) => return Err(err),
+                };
+                tool_call(id, name, arguments)
+            }
+        };
         state.next_completed_block_index += 1;
         if tx_event
             .send(Ok(ResponseEvent::OutputItemDone(item)))
@@ -576,44 +548,31 @@ async fn flush_completed_blocks(
 /// Responses `response.incomplete` with reason `max_output_tokens`: a terminal
 /// incomplete turn, never a normal completion and never a retried stream error.
 fn output_limit_reached(state: &mut AnthropicStreamState) -> ApiError {
-    let mut partial_output: Vec<Value> = state
-        .truncated_tool_use
-        .take()
-        .map(|truncated| truncated.partial_output)
-        .into_iter()
-        .collect();
-    for tool in std::mem::take(&mut state.empty_tools).into_values() {
-        partial_output.push(serde_json::json!({
-            "type": "tool_use",
-            "status": "incomplete",
-            "id": tool.id,
-            "name": tool.name,
-            "partial_input": "",
-        }));
-    }
-    partial_output.extend(
-        std::mem::take(&mut state.pending_blocks)
-            .into_values()
-            .map(|block| match block {
-                PendingBlock::Text { text } => {
-                    serde_json::json!({"type": "text", "status": "incomplete", "text": text})
-                }
-                PendingBlock::Thinking { text, .. } => {
-                    serde_json::json!({"type": "thinking", "status": "incomplete", "thinking": text})
-                }
-                PendingBlock::ToolUse {
-                    id,
-                    name,
-                    input_json,
-                } => serde_json::json!({
-                    "type": "tool_use",
-                    "status": "incomplete",
-                    "id": id,
-                    "name": name,
-                    "partial_input": input_json,
-                }),
+    // Already emitted items are absent from both maps. Never replay them.
+    let mut unflushed = std::mem::take(&mut state.completed_blocks);
+    unflushed.append(&mut state.pending_blocks);
+    let partial_output = unflushed
+        .into_values()
+        .map(|block| match block {
+            PendingBlock::Text { text } => {
+                serde_json::json!({"type": "text", "status": "incomplete", "text": text})
+            }
+            PendingBlock::Thinking { text, .. } => {
+                serde_json::json!({"type": "thinking", "status": "incomplete", "thinking": text})
+            }
+            PendingBlock::ToolUse {
+                id,
+                name,
+                input_json,
+            } => serde_json::json!({
+                "type": "tool_use",
+                "status": "incomplete",
+                "id": id,
+                "name": name,
+                "partial_input": input_json,
             }),
-    );
+        })
+        .collect();
     ApiError::ResponseIncomplete(Box::new(ResponseIncompleteError {
         partial_output,
         reason: "max_output_tokens".to_string(),
@@ -1066,6 +1025,41 @@ mod tests {
             assert_eq!(item["status"], "incomplete");
             assert_eq!(item["partial_input"], "");
         }
+    }
+
+    #[tokio::test]
+    async fn max_tokens_preserves_unflushed_blocks_in_order_without_replaying_calls() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mixed\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"sent\",\"name\":\"Read\",\"input\":{\"path\":\"a\"}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"empty\",\"name\":\"Clock\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"buffered\",\"name\":\"Read\",\"input\":{\"path\":\"b\"}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"cut\",\"name\":\"Read\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":32000}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [
+                Ok(ResponseEvent::Created { .. }),
+                Ok(ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { call_id, .. })),
+                Err(ApiError::ResponseIncomplete(_))
+            ] if call_id == "sent"
+        ));
+        let partial = assert_output_limit_reached(events.last(), "msg_mixed");
+        assert_eq!(partial.len(), 3);
+        assert_eq!(partial[0]["id"], "empty");
+        assert_eq!(partial[1]["id"], "buffered");
+        assert_eq!(partial[1]["partial_input"], "{\"path\":\"b\"}");
+        assert_eq!(partial[2]["id"], "cut");
+        assert_eq!(partial[2]["partial_input"], "{");
+        assert!(partial.iter().all(|item| item["status"] == "incomplete"));
     }
 
     #[tokio::test]

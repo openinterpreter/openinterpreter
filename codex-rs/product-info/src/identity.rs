@@ -69,16 +69,26 @@ fn executable_is_in_open_interpreter_package(exe: &Path) -> bool {
     let Ok(metadata) = std::fs::read_to_string(package_dir.join("codex-package.json")) else {
         return false;
     };
-    metadata
-        .split('"')
-        .collect::<Vec<_>>()
-        .windows(3)
-        .any(|window| window[0] == "variant" && window[2] == "open-interpreter")
+    serde_json::from_str::<serde_json::Value>(&metadata).is_ok_and(|root| {
+        root.get("variant").and_then(serde_json::Value::as_str) == Some("open-interpreter")
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_variant_cannot_override_codex_package_identity() {
+        let package = tempfile::tempdir().expect("tempdir");
+        let exe = package.path().join("bin/codex");
+        std::fs::write(
+            package.path().join("codex-package.json"),
+            br#"{"variant":"codex","nested":{"variant":"open-interpreter"}}"#,
+        )
+        .expect("metadata");
+        assert!(!executable_is_in_open_interpreter_package(&exe));
+    }
 
     #[test]
     fn binary_inside_open_interpreter_package_is_open_interpreter() {
