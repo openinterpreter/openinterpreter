@@ -189,6 +189,7 @@ impl App {
                     | AppEvent::ThreadNameSaved { .. }
                     | AppEvent::ArchiveFinished { .. }
                     | AppEvent::OpenAgentsOverview
+                    | AppEvent::OpenAgentsOverviewFromKey(_)
                     | AppEvent::ShowMoreAgentsOverview
                     | AppEvent::AgentsOverviewGroupsUpdated
                     | AppEvent::AgentsOverviewThreadsLoaded { .. }
@@ -833,7 +834,9 @@ impl App {
                     }
                 }
             }
-            AppEvent::ResumeBackendSession(_)
+            AppEvent::RetryCloudTask(key) => self.retry_cloud_task(key),
+            AppEvent::FocusCloudTask(_)
+            | AppEvent::ResumeBackendSession(_)
             | AppEvent::CycleNewConversationBackend
             | AppEvent::ChooseCloudEnvironment
             | AppEvent::StartCloudConversation { .. } => {
@@ -924,7 +927,7 @@ impl App {
                     let fork = app_server.fork_thread_at(
                         &self.local_settings,
                         fork_config,
-                        app_server.uses_remote_workspace().then(|| self.chat_widget.session_workspace_roots()),
+                        self.chat_widget.fork_parent_permissions().as_ref().filter(|_| !from_locked_thread),
                         thread_id,
                         /*last_turn_id*/ None,
                         /*before_turn_id*/ None,
@@ -2083,6 +2086,12 @@ impl App {
             AppEvent::FetchMcpInventory { detail, thread_id } => {
                 self.fetch_mcp_inventory(app_server, detail, thread_id);
             }
+            AppEvent::FetchMcpServerNames { request_id, environment_id } => {
+                self.fetch_mcp_server_names(app_server, request_id, environment_id);
+            }
+            AppEvent::McpServerNamesLoaded { request_id, names } => {
+                self.chat_widget.on_mcp_server_names(request_id, names);
+            }
             AppEvent::StartMcpLogin { name, environment_id, thread_id } => {
                 if self.pending_mcp_login_start.is_some() {
                     self.chat_widget.add_info_message(
@@ -2835,7 +2844,7 @@ impl App {
                     self.model_catalog = self.chat_widget.model_catalog();
                     // Only a refresh blocking turn submission needs a bounded wait.
                     let timeout = self.chat_widget.daybreak_refresh_pending.then_some(Duration::from_secs(/*secs*/ 5));
-                    app_server.fetch_models(request_id, self.model_catalog.provider(), timeout, self.chat_widget.event_sender().clone());
+                    app_server.fetch_models(request_id, &self.model_catalog, timeout, self.chat_widget.event_sender().clone());
                 }
             }
             AppEvent::ModelsLoaded { request_id, result: Ok(models) }
@@ -3608,6 +3617,14 @@ impl App {
             }
             AppEvent::Dot(_) => unreachable!("Dot events have a separate dispatch path"),
             AppEvent::OpenAgentsOverview => self.open_agents_overview(app_server),
+            AppEvent::GuardAgentsTaskKey(key) => {
+                self.chat_widget.set_view_transition_key_guard(
+                    crate::activation_key_guard::ActivationKeyGuard::for_task_action(key, std::time::Instant::now()),
+                );
+            }
+            AppEvent::OpenAgentsOverviewFromKey(key) => {
+                self.open_agents_overview_from_key(app_server, key);
+            }
             AppEvent::SearchAgentsOverview(id, limit) => {
                 self.search_agents_overview(tui.frame_requester(), app_server, id, limit);
             }
@@ -4727,6 +4744,7 @@ impl App {
         mode: ExitMode,
     ) -> AppRunControl {
         self.reconnect.cloud_resume = None;
+        self.agents_overview.cloud_rows.reset();
         for (_, task) in std::mem::take(&mut self.threads.dynamic_tool_tasks) {
             if ThreadId::from_string(&task.source)
                 .is_ok_and(|id| self.threads.overview.pending_archives.contains_key(&id))

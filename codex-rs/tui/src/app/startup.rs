@@ -3,13 +3,14 @@
 //! Owns the main app run loop from app-server bootstrap through terminal shutdown. Startup input
 //! remains isolated from protected interactive requests until the initialized composer owns it.
 //! Queued resume history replaces the provisional loading frame only when it is ready to render.
-//! Explicit local launch permissions remain runtime overrides across new sessions and reconnects.
+//! Explicit local launch permissions remain runtime overrides across new sessions only.
 
 use super::backend_selection::NewBackendSession;
 use super::reconnect::ReconnectState;
 use super::startup_bootstrap::bootstrap_server_owned_start;
 use super::startup_bootstrap::uses_server_owned_fresh_bootstrap;
 use super::*;
+use crate::app_server_session::confirm_added_directories;
 use crate::session_start::SessionStartAction;
 use crate::session_start::SessionStartConfig;
 use crate::session_start::SessionStartOutcome;
@@ -173,7 +174,7 @@ pub(super) fn startup_model(
 }
 
 impl App {
-    /// Keep explicit local launch choices available for new sessions and reconnect recovery.
+    /// Keep explicit local launch choices available for new sessions.
     pub(super) fn remember_launch_permissions(&mut self) {
         if self.app_server_target.thread_params_mode()
             == crate::app_server_session::ThreadParamsMode::Remote
@@ -781,6 +782,8 @@ impl App {
         });
         let initial_config = scoped.as_deref().unwrap_or(&config);
         let resuming_thread = matches!(&session_selection, SessionSelection::Resume(_));
+        let forking_thread =
+            matches!(&session_selection, SessionSelection::Fork(_)) && managed_worktree.is_none();
         let (mut chat_widget, initial_started_thread) = match session_selection {
             SessionSelection::StartFresh
             | SessionSelection::Exit
@@ -860,12 +863,17 @@ impl App {
                 (chat_widget, None)
             }
             SessionSelection::Resume(target_session) => {
-                if app_server_target.thread_params_mode()
-                    == crate::app_server_session::ThreadParamsMode::Remote
-                    && config_persistence::has_explicit_resume_permission_override(
+                let permissions = if has_preset {
+                    crate::resume_permissions::ResumePermissions::PRESET
+                } else {
+                    crate::resume_permissions::ResumePermissions::from_overrides(
                         &config,
                         &harness_overrides,
                     )
+                };
+                if app_server_target.thread_params_mode()
+                    == crate::app_server_session::ThreadParamsMode::Remote
+                    && permissions != Default::default()
                 {
                     return shutdown_on_startup_error(
                         app_server,
@@ -884,14 +892,28 @@ impl App {
                     &harness_overrides,
                     Some(&launch_choices),
                 );
-                let permissions = if has_preset {
-                    crate::resume_permissions::ResumePermissions::PRESET
-                } else {
-                    crate::resume_permissions::ResumePermissions::from_overrides(
-                        &config,
-                        &harness_overrides,
-                    )
-                };
+                let additions = &harness_overrides.additional_writable_roots;
+                // Resume can dispatch queued work or unarchive the thread before we see its reply.
+                if !additions.is_empty() {
+                    let read = app_server
+                        .thread_read(target_session.thread_id, /*include_turns*/ false);
+                    let result = startup_try!(startup_draft.run_until(tui, read).await);
+                    let parent = startup_try!(result);
+                    let saved = parent.cwd.as_path();
+                    let confirmed = matches!(parent.environments.as_deref(), Some([env])
+                        if env.environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
+                            && (!additions.iter().any(|dir| dir == saved)
+                                || startup_config_cwd(initial_config, &app_server, &app_server_target, Some(saved)) == saved)
+                            && additions.iter().all(|dir| env.runtime_workspace_roots.iter()
+                                .any(|root| root.as_path() == dir)));
+                    if !confirmed || permissions.workspace_roots || permissions.profile {
+                        let error = color_eyre::eyre::eyre!(
+                            "Cannot confirm --add-dir in the current workspace before resuming."
+                        );
+                        return shutdown_on_startup_error(app_server, &mut other_backends, error)
+                            .await;
+                    }
+                }
                 let resumed = match startup_draft
                     .run_until(
                         tui,
@@ -907,7 +929,8 @@ impl App {
                 {
                     Ok(Ok(resumed)) => Ok(resumed),
                     Ok(Err(err))
-                        if !permissions.confirm_preset
+                        if additions.is_empty()
+                            && !permissions.confirm_preset
                             && let Some(restriction) =
                                 ThreadOpenState::from_error(&err, target_session.thread_id)
                             && (app_server.thread_params_mode()
@@ -982,6 +1005,9 @@ impl App {
                         }
                     }
                 };
+                if let Some(thread) = &resumed {
+                    startup_try!(confirm_added_directories(&thread.session, additions));
+                }
                 let init = crate::chatwidget::ChatWidgetInit {
                     local_settings: local_settings.clone(),
                     config: config.clone(),
@@ -1014,12 +1040,9 @@ impl App {
                 (ChatWidget::new_with_app_event(init), resumed)
             }
             SessionSelection::Fork(target_session) => {
-                let explicit_permission_override = has_preset
-                    || config_persistence::has_explicit_resume_permission_override(
-                        &config,
-                        &harness_overrides,
-                    );
-                if explicit_permission_override
+                // A managed CLI checkout already has its own launch configuration. The server
+                // cannot inspect a cold parent's policy and roots without activating it.
+                if has_preset
                     && app_server_target.thread_params_mode()
                         == crate::app_server_session::ThreadParamsMode::Remote
                 {
@@ -1032,10 +1055,27 @@ impl App {
                     )
                     .await;
                 }
-                let permission_mode = if explicit_permission_override {
+                let permission_mode = if has_preset {
                     crate::app_server_session::ForkPermissionMode::OverrideFromCurrentConfig
+                } else if managed_worktree.is_some() {
+                    crate::app_server_session::ForkPermissionMode::Worktree(
+                        harness_overrides.approvals_reviewer.or_else(|| {
+                            crate::app_server_session::launch_value(
+                                &config.config_layer_stack,
+                                "approvals_reviewer",
+                            )?
+                            .clone()
+                            .try_into()
+                            .ok()
+                        }),
+                    )
                 } else {
-                    crate::app_server_session::ForkPermissionMode::InheritSaved
+                    crate::app_server_session::ForkPermissionMode::Launch(startup_try!(
+                        crate::resume_permissions::ForkPermissions::from_overrides(
+                            &config,
+                            &harness_overrides,
+                        )
+                    ))
                 };
                 session_telemetry.counter(
                     "codex.thread.fork",
@@ -1049,7 +1089,7 @@ impl App {
                             &local_settings,
                             initial_config.clone(),
                             target_session.thread_id,
-                            permission_mode,
+                            permission_mode.clone(),
                         ),
                     )
                     .await
@@ -1322,7 +1362,7 @@ See the Codex keymap documentation for supported actions and examples."
         }
         // The confirmed server settings own the first turn. Replaying a different
         // launch profile here could undo the preset. /new reloads the launch flags.
-        if !has_preset {
+        if !has_preset && !forking_thread {
             app.remember_launch_permissions();
         }
         if !tui.is_terminal_focused() {
@@ -1749,11 +1789,20 @@ See the Codex keymap documentation for supported actions and examples."
                     .recheck_statusline_input(backends.session_at(displayed_session))
                     .await;
                 let title_refresh = app.chat_widget.terminal_title_next_refresh;
+                let verify = codex_app_server_client::CloudRequestHandle::preview_login_is_current;
+                if let Some(key) = app.archived_cloud_selection() {
+                    crate::boxed_future!(app.open_archived(tui, &mut backends, key, verify)).await;
+                }
+                app.update_cloud_rows(tui, &backends);
                 let has_queued_thread_events = app.has_queued_thread_events();
                 let can_read_terminal =
                     app.can_read_terminal_after_thread_switch(tui, &app_event_rx);
                 let thread_view = app.thread_views.current_mut();
                 let control = select! {
+                    (key, result) = app.agents_overview.cloud_rows.next() => {
+                        crate::boxed_future!(app.finish_cloud_row(tui, &mut backends, key, result)).await;
+                        AppRunControl::Continue
+                    }
                     // Leave the previous frame visible and let other app work run between batches.
                     Some(transition) = std::future::ready(app.pending_input_drain), if app.pending_input_drain.is_some() => {
                         app.finish_thread_input_drain(tui, transition);
@@ -1841,6 +1890,12 @@ See the Codex keymap documentation for supported actions and examples."
                                 app.chat_widget.add_error_message(message);
                             }
                             continue;
+                        }
+                        if let AppEvent::FocusCloudTask(target) = event {
+                            let result = crate::boxed_future!(app.focus_cloud(tui, &mut backends, &target, verify)).await;
+                            app.chat_widget.resume_task_input();
+                            let Err(AppRunControl::Exit(reason)) = result else { continue };
+                            break Ok(reason);
                         }
                         if let AppEvent::ResumeBackendSession(target) = event {
                             let thread_id = target.thread_id;

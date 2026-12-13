@@ -830,6 +830,154 @@ async fn overview_right_opens_current_or_highlighted_task() {
     assert!(!app.chat_widget.no_modal_or_popup_active());
 }
 
+fn assert_docked_vim_open_guard(app: &mut App, view: &mut AgentsOverviewView) {
+    use crossterm::event::KeyEventKind;
+
+    view.hosted_in_dock = true;
+    let key = KeyCode::Char('l');
+    crate::app::conversation_workspace::dispatch_docked_key(
+        view,
+        &mut app.chat_widget,
+        key.into(),
+        /*activation*/ None,
+    );
+    let held = KeyEvent::new_with_kind(key, KeyModifiers::NONE, KeyEventKind::Repeat);
+    assert!(app.chat_widget.consume_view_transition_key_event(held));
+    let other = KeyCode::Char('a').into();
+    assert!(!app.chat_widget.consume_view_transition_key_event(other));
+}
+
+fn single_task_overview(app: &App, id: ThreadId) -> AgentsOverviewView {
+    let task = overview_thread(
+        id,
+        /*parent_thread_id*/ None,
+        "Task",
+        ThreadStatus::Idle,
+    );
+    app.agents_overview_view(vec![task], Some(id))
+}
+
+#[tokio::test]
+async fn overview_vim_l_opens_highlighted_task() {
+    for vim in [false, true] {
+        let mut app = make_test_app().await;
+        if vim {
+            app.chat_widget.toggle_vim_mode_and_notify();
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.app_event_tx = AppEventSender::new(tx);
+        let thread_id = ThreadId::new();
+        let view = single_task_overview(&app, thread_id);
+        app.chat_widget.show_bottom_pane_view(Box::new(view));
+        if vim {
+            app.chat_widget.handle_key_event(KeyCode::Char('?').into());
+            let help = render_bottom_popup(&app.chat_widget, /*width*/ 96);
+            let shortcuts = help
+                .lines()
+                .filter(|line| line.contains("Open") || line.contains("Hide"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            insta::assert_snapshot!("overview_vim_open_hint", shortcuts);
+            app.chat_widget.handle_key_event(KeyCode::Char('?').into());
+        }
+        app.chat_widget.handle_key_event(KeyCode::Char('l').into());
+        if vim {
+            assert!(
+                matches!(rx.try_recv(), Ok(AppEvent::GuardAgentsTaskKey(key)) if key == crate::key_hint::plain(KeyCode::Char('l')))
+            );
+            assert!(
+                matches!(rx.try_recv(), Ok(AppEvent::SelectAgentsOverviewThread { thread_id: selected }) if selected == thread_id)
+            );
+        } else {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn overview_hide_preserves_vim_navigation_and_explicit_bindings() {
+    for (vim, hide, rename, pressed, expected) in [
+        (true, None, None, 'h', true),
+        (true, None, None, 'H', false),
+        (false, None, None, 'h', true),
+        (true, Some("h"), None, 'h', true),
+        (true, Some("l"), None, 'l', true),
+        (true, None, Some("shift-h"), 'h', true),
+        (true, None, Some("shift-h r"), 'H', false),
+    ] {
+        let mut app = make_test_app().await;
+        if vim {
+            app.chat_widget.toggle_vim_mode_and_notify();
+        }
+        let config = &mut app.local_settings.tui.keymap;
+        config.agents.hide = hide.map(|key| KeybindingsSpec::One(KeybindingSpec(key.into())));
+        config.agents.rename = rename.map(|key| KeybindingsSpec::One(KeybindingSpec(key.into())));
+        app.keymap = crate::keymap::RuntimeKeymap::from_config(config).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.app_event_tx = AppEventSender::new(tx);
+        let thread_id = ThreadId::new();
+        let mut view = single_task_overview(&app, thread_id);
+        view.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Char(pressed),
+            KeyModifiers::NONE,
+            crossterm::event::KeyEventKind::Repeat,
+        ));
+        assert_eq!(
+            matches!(rx.try_recv(), Ok(AppEvent::HideAgentsOverviewThread { thread_id: hidden }) if hidden == thread_id),
+            !vim && expected
+        );
+        for _ in 0..2 {
+            view.handle_key_event(KeyCode::Char(pressed).into());
+            assert_eq!(
+                matches!(rx.try_recv(), Ok(AppEvent::HideAgentsOverviewThread { thread_id: hidden }) if hidden == thread_id),
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn overview_vim_l_preserves_rename_and_offline_state() {
+    let mut app = make_test_app().await;
+    app.chat_widget.toggle_vim_mode_and_notify();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = AppEventSender::new(tx);
+    let mut view = single_task_overview(&app, ThreadId::new());
+    view.handle_key_event(KeyCode::Char('r').into());
+    view.handle_key_event(KeyCode::Char('l').into());
+    assert_eq!(app.agents_overview.view().input.text(), "Taskl");
+    view.handle_key_event(KeyCode::Esc.into());
+    view.handle_key_event(KeyCode::Esc.into());
+    app.agents_overview.view().connection_notice = Some("Offline");
+    view.handle_key_event(KeyCode::Char('l').into());
+    assert!(rx.try_recv().is_err());
+
+    app.agents_overview.view().connection_notice = None;
+    assert_docked_vim_open_guard(&mut app, &mut view);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(AppEvent::SelectAgentsOverviewThread { .. })
+    ));
+}
+
+#[tokio::test]
+async fn overview_vim_l_respects_list_and_vim_remaps() {
+    for remap in [
+        "[list]\nmove_right = 'f6'",
+        "[vim_normal]\nmove_right = 'right'",
+    ] {
+        let mut app = make_test_app().await;
+        app.chat_widget.toggle_vim_mode_and_notify();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.app_event_tx = AppEventSender::new(tx);
+        let config = toml::from_str(remap).unwrap();
+        app.keymap = crate::keymap::RuntimeKeymap::from_config(&config).unwrap();
+        let mut view = single_task_overview(&app, ThreadId::new());
+        view.handle_key_event(KeyCode::Char('l').into());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
 #[tokio::test]
 async fn overview_right_preserves_editors_and_offline_state() {
     let mut app = make_test_app().await;
@@ -2909,7 +3057,7 @@ async fn root_switch_preserves_idle_root_with_running_subagent() -> Result<()> {
 }
 
 #[tokio::test]
-async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() -> Result<()> {
+async fn overview_resumes_without_reapplying_launch_permissions() -> Result<()> {
     let mut app = Box::pin(make_test_app()).await;
     trust_fixture_folders(&mut app);
     std::fs::write(
@@ -2925,7 +3073,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
         .approval_policy
         .set(codex_protocol::protocol::AskForApproval::Never)?;
     let mut thread_ids = Vec::new();
-    for day in 1..=5 {
+    for day in 1..=2 {
         thread_ids.push(ThreadId::from_string(
             &app_test_support::create_fake_rollout(
                 &server_config.codex_home,
@@ -2948,64 +3096,22 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
     ))
     .await?
     .session;
-    app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::AutoReview);
-    app.harness_overrides.sandbox_mode = Some(codex_protocol::config_types::SandboxMode::ReadOnly);
-    app.harness_overrides.approval_policy =
-        Some(codex_protocol::protocol::AskForApproval::UnlessTrusted);
-    app.config
-        .permissions
-        .set_permission_profile(PermissionProfile::read_only())?;
-    app.runtime_permission_profile_override =
-        Some(RuntimePermissionProfileOverride::from_config(&app.config));
-    app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
-        AskForApproval::UnlessTrusted,
-    ));
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    for (thread_id, expected_permissions, expected_approval) in [
-        (
-            loaded.thread_id,
-            loaded.permission_profile,
-            loaded.approval_policy,
-        ),
-        (
-            thread_ids[1],
-            PermissionProfile::read_only(),
-            codex_app_server_protocol::AskForApproval::UnlessTrusted,
-        ),
-        (
-            thread_ids[2],
-            PermissionProfile::read_only(),
-            codex_app_server_protocol::AskForApproval::UnlessTrusted,
-        ),
-        (
-            thread_ids[3],
-            PermissionProfile::read_only(),
-            codex_app_server_protocol::AskForApproval::UnlessTrusted,
-        ),
-    ] {
-        if thread_id == thread_ids[2] {
-            // A session-only /permissions choice must survive subsequent cold resumes.
-            std::fs::write(
-                app.config.codex_home.join("config.toml"),
-                "approvals_reviewer = \"auto_review\"\n[tui]\nresume_cwd = \"session\"\n",
-            )?;
-            app.harness_overrides.sandbox_mode =
-                Some(codex_protocol::config_types::SandboxMode::WorkspaceWrite);
-            app.harness_overrides.approval_policy =
-                Some(codex_protocol::protocol::AskForApproval::Never);
-            app.runtime_approvals_reviewer_override = Some(app.config.approvals_reviewer);
-            app.runtime_permission_profile_override =
-                Some(RuntimePermissionProfileOverride::from_config(&app.config));
-            app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
-                AskForApproval::UnlessTrusted,
-            ));
-        }
+    for thread_id in thread_ids {
+        app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::AutoReview);
+        app.harness_overrides.sandbox_mode =
+            Some(codex_protocol::config_types::SandboxMode::ReadOnly);
+        app.harness_overrides.approval_policy =
+            Some(codex_protocol::protocol::AskForApproval::UnlessTrusted);
+        app.config
+            .permissions
+            .set_permission_profile(PermissionProfile::read_only())?;
+        app.runtime_permission_profile_override =
+            Some(RuntimePermissionProfileOverride::from_config(&app.config));
+        app.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
+            AskForApproval::UnlessTrusted,
+        ));
         Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, thread_id)).await?;
-        assert_eq!(
-            app.runtime_approvals_reviewer_override,
-            (thread_id == thread_ids[2] || thread_id == thread_ids[3])
-                .then_some(ApprovalsReviewer::User)
-        );
         let observed = Box::pin(app_server.resume_thread(
             &app.local_settings,
             app.config.clone(),
@@ -3019,93 +3125,25 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
                 app.root_thread_id(),
                 observed.permission_profile,
                 observed.approval_policy,
-                observed.approvals_reviewer,
+                observed.approvals_reviewer
             ),
             (
                 Some(thread_id),
-                expected_permissions,
-                expected_approval,
-                ApprovalsReviewer::User
+                loaded.permission_profile.clone(),
+                loaded.approval_policy,
+                loaded.approvals_reviewer
             ),
         );
+        assert_eq!(app.runtime_approvals_reviewer_override, None);
+        assert_eq!(
+            app.chat_widget
+                .config_ref()
+                .permissions
+                .approval_policy
+                .value(),
+            loaded.approval_policy.to_core()
+        );
     }
-    let requirements = app.config.codex_home.join("requirements.toml");
-    std::fs::write(
-        &requirements,
-        "allowed_approvals_reviewers = [\"auto_review\"]\n",
-    )?;
-    app.loader_overrides.system_requirements_path = Some(requirements.to_path_buf());
-    let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
-    app.chat_widget.show_bottom_pane_view(Box::new(view));
-    Box::pin(app.select_agents_overview_thread(&mut tui, &mut app_server, thread_ids[4])).await?;
-    assert_eq!(
-        (
-            app.root_thread_id(),
-            app_server
-                .thread_read(thread_ids[4], /*include_turns*/ false)
-                .await?
-                .status
-        ),
-        (
-            Some(thread_ids[3]),
-            codex_app_server_protocol::ThreadStatus::NotLoaded
-        ),
-    );
-    let mut rendered =
-        crate::chatwidget::tests::helpers::render_bottom_popup(&app.chat_widget, /*width*/ 96);
-    let start = rendered.find("(set by ").expect("requirement source");
-    let end = start + rendered[start..].find(')').expect("source end") + 1;
-    rendered.replace_range(start..end, "(set by <requirements>)");
-    insta::with_settings!({snapshot_path => "../snapshots"}, {
-        insta::assert_snapshot!("agents_overview_reviewer_conflict", rendered);
-    });
-    // The picker must also abort when a session-only choice violates destination policy.
-    std::fs::write(&requirements, "allowed_approval_policies = [\"never\"]\n")?;
-    app.harness_overrides.approval_policy = Some(codex_protocol::protocol::AskForApproval::Never);
-    let backend_id = app_server.backend_id();
-    Box::pin(app.resume_target_session(
-        &mut tui,
-        &mut app_server,
-        SessionTarget {
-            backend_id,
-            path: None,
-            thread_id: thread_ids[4],
-            cwd: None,
-            history_mode: None,
-        },
-    ))
-    .await?;
-    assert_eq!(app.root_thread_id(), Some(thread_ids[3]));
-    assert_eq!(
-        app_server
-            .thread_read(thread_ids[4], /*include_turns*/ false)
-            .await?
-            .status,
-        codex_app_server_protocol::ThreadStatus::NotLoaded,
-    );
-
-    app.loader_overrides.system_requirements_path = None;
-    app.runtime_permission_profile_override = None;
-    Box::pin(app.handle_event(
-        &mut tui,
-        &mut app_server,
-        AppEvent::UpdateApprovalsReviewer(ApprovalsReviewer::AutoReview),
-    ))
-    .await?;
-    app.select_agents_overview_thread(&mut tui, &mut app_server, thread_ids[4])
-        .await?;
-    let resumed = app_server
-        .resume_thread(
-            &app.local_settings,
-            app.config.clone(),
-            thread_ids[4],
-            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
-        )
-        .await?;
-    assert_eq!(
-        resumed.session.approvals_reviewer,
-        ApprovalsReviewer::AutoReview
-    );
     app_server.shutdown().await?;
     Ok(())
 }

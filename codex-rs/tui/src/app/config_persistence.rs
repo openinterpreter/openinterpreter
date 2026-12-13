@@ -59,64 +59,7 @@ pub(super) fn resume_model_settings_for_overrides(
     }
 }
 
-pub(super) fn has_explicit_resume_permission_override(
-    config: &Config,
-    overrides: &ConfigOverrides,
-) -> bool {
-    // A directory choice is supported remotely even when permission overrides are not.
-    let selected = crate::resume_permissions::ResumePermissions::from_overrides(
-        config,
-        &ConfigOverrides {
-            cwd: None,
-            ..overrides.clone()
-        },
-    );
-    selected.approval_policy
-        || selected.approvals_reviewer
-        || selected.profile
-        || selected.workspace_roots
-}
-
-impl RuntimeOverrides {
-    pub(super) fn explicit_permissions(&self) -> crate::resume_permissions::ResumePermissions {
-        crate::resume_permissions::ResumePermissions {
-            approvals_reviewer: self.approvals_reviewer.is_some(),
-            approval_policy: matches!(
-                self.approval_policy,
-                Some(RuntimeApprovalPolicyOverride::Explicit(_))
-            ),
-            profile: self.permission_profile.as_ref().is_some_and(|profile| {
-                profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
-            }),
-            workspace_roots: false,
-            confirm_preset: false,
-        }
-    }
-
-    pub(super) fn resume_permissions(
-        &self,
-        config: &Config,
-        harness: &ConfigOverrides,
-    ) -> crate::resume_permissions::ResumePermissions {
-        let mut selected =
-            crate::resume_permissions::ResumePermissions::from_overrides(config, harness);
-        let explicit = self.explicit_permissions();
-        selected.approvals_reviewer |= explicit.approvals_reviewer;
-        selected.approval_policy |= explicit.approval_policy;
-        selected.profile |= explicit.profile;
-        selected
-    }
-}
-
 impl App {
-    pub(super) fn resume_permission_overrides(
-        &self,
-        config: &Config,
-    ) -> crate::resume_permissions::ResumePermissions {
-        self.runtime_overrides()
-            .resume_permissions(config, &self.harness_overrides)
-    }
-
     pub(super) async fn rebuild_config_for_cwd(&self, cwd: PathBuf) -> Result<Config> {
         self.rebuild_config_for_cwd_from(
             &self.config,
@@ -457,42 +400,37 @@ impl App {
         if self.chat_widget.thread_id() != Some(thread_id) {
             return None;
         }
-        if let Some(selection) = self
-            .threads
+        // Only a still-pending selection needs to be sent explicitly. The server handles
+        // confirmed parent settings, including re-resolution of named profiles.
+        self.threads
             .overview
             .requested_permission_profiles
             .get(&thread_id)
+            .cloned()
+    }
+
+    // Clear the outgoing thread's choices before the new view can release queued input.
+    pub(super) fn clear_runtime_permission_overrides(&mut self) {
+        self.runtime_approval_policy_override = None;
+        self.runtime_approvals_reviewer_override = None;
+        self.runtime_permission_profile_override = None;
+    }
+
+    /// Keep an explicit selection for new tasks only if this attachment confirmed it.
+    pub(super) fn adopt_attached_permissions(&mut self, thread_id: ThreadId) {
+        let widget = &self.thread_views.current().chat_widget;
+        self.config.permissions = widget.config_ref().permissions.clone();
+        self.config.approvals_reviewer = widget.config_ref().approvals_reviewer;
+        let selected = &mut self.threads.overview.selected_permission_profiles;
+        let confirmed = widget.confirmed_permissions.as_ref();
+        if let Some(active) = confirmed.and_then(|p| p.active.as_ref())
+            && selected.get(&thread_id) == Some(&active.id)
         {
-            return Some(selection.clone());
+            self.runtime_permission_profile_override =
+                Some(RuntimePermissionProfileOverride::from_config(&self.config));
+        } else {
+            selected.remove(&thread_id);
         }
-        if self.app_server_target.thread_params_mode()
-            == crate::app_server_session::ThreadParamsMode::Remote
-        {
-            return None;
-        }
-        let config = self.chat_widget.config_ref();
-        let active = config.permissions.active_permission_profile()?;
-        if active.id.starts_with(':')
-            || (self
-                .threads
-                .overview
-                .selected_permission_profiles
-                .get(&thread_id)
-                != Some(&active.id)
-                && self
-                    .config
-                    .custom_permission_profiles
-                    .iter()
-                    .any(|profile| profile.id == active.id))
-        {
-            return None;
-        }
-        Some(PermissionProfileSelection {
-            profile_id: active.id.clone(),
-            approval_policy: Some(config.permissions.approval_policy.value().into()),
-            approvals_reviewer: Some(config.approvals_reviewer),
-            display_label: active.id,
-        })
     }
 
     /// Adopt authoritative widget settings before deriving overrides for subsequent turns.
@@ -531,7 +469,12 @@ impl App {
                 .selected_permission_profiles
                 .insert(thread_id, active.id);
         }
-        self.adopt_server_permissions();
+        self.config.permissions = self.chat_widget.config_ref().permissions.clone();
+        self.config.approvals_reviewer = self.chat_widget.config_ref().approvals_reviewer;
+        self.runtime_permission_profile_override =
+            Some(RuntimePermissionProfileOverride::from_config(&self.config));
+        self.runtime_approval_policy_override = None;
+        self.runtime_approvals_reviewer_override = None;
     }
 
     pub(super) async fn refresh_in_memory_config_from_disk(&mut self) -> Result<()> {
@@ -961,12 +904,10 @@ impl App {
             self.set_approvals_reviewer_in_app_and_widget(self.config.approvals_reviewer);
         }
         if approval_policy_override.is_some() {
-            self.thread_views
-                .current_mut()
-                .chat_widget
-                .set_approval_policy(AskForApproval::from(
-                    self.config.permissions.approval_policy.value(),
-                ));
+            let policy = AskForApproval::from(self.config.permissions.approval_policy.value());
+            self.runtime_approval_policy_override =
+                Some(RuntimeApprovalPolicyOverride::Explicit(policy));
+            self.chat_widget.set_approval_policy(policy);
         }
         let permission_profile_override_value = permission_profile_override
             .is_some()
@@ -988,10 +929,8 @@ impl App {
             self.chat_widget
                 .add_error_message(format!("Failed to enable Approve for me: {err}"));
         }
-        if permission_profile_override.is_some() {
-            self.runtime_approvals_reviewer_override = Some(self.config.approvals_reviewer);
-            self.runtime_permission_profile_override =
-                Some(RuntimePermissionProfileOverride::from_config(&self.config));
+        if let Some(active) = &active_permission_profile_override {
+            self.remember_auto_review_profile(active);
         }
 
         if approval_policy_override.is_some()
@@ -1256,33 +1195,12 @@ impl App {
             })
     }
 
+    #[cfg(test)]
     pub(super) fn resume_model_settings(
         &self,
         config: &Config,
     ) -> crate::app_server_session::ResumeModelSettings {
         resume_model_settings_for_overrides(config, &self.harness_overrides, /*launch*/ None)
-    }
-
-    pub(super) fn reject_remote_resume_permission_override(
-        &mut self,
-        config: &Config,
-        target: &AppServerTarget,
-        runtime: &RuntimeOverrides,
-    ) -> bool {
-        if target.thread_params_mode() != crate::app_server_session::ThreadParamsMode::Remote {
-            return false;
-        }
-        let explicitly_selected =
-            has_explicit_resume_permission_override(config, &self.harness_overrides)
-                || runtime.explicit_permissions()
-                    != crate::resume_permissions::ResumePermissions::default();
-        if explicitly_selected {
-            self.add_agents_overview_error(
-                "Permission overrides are not supported when resuming a remote task.".into(),
-            );
-            return true;
-        }
-        false
     }
 
     pub(super) fn sync_tui_theme_selection(&mut self, name: String) {
@@ -1372,6 +1290,16 @@ impl App {
         }
     }
 
+    fn remember_auto_review_profile(&mut self, active: &ActivePermissionProfile) {
+        if let Some(id) = self.chat_widget.thread_id() {
+            let selected = &mut self.threads.overview.selected_permission_profiles;
+            selected.insert(id, active.id.clone());
+        }
+        self.runtime_approvals_reviewer_override = Some(self.config.approvals_reviewer);
+        self.runtime_permission_profile_override =
+            Some(RuntimePermissionProfileOverride::from_config(&self.config));
+    }
+
     async fn sync_auto_review_runtime_state_from_effective_config(
         &mut self,
         effective_config: &ConfigReadResponse,
@@ -1415,9 +1343,7 @@ impl App {
             return;
         }
 
-        self.runtime_approvals_reviewer_override = Some(self.config.approvals_reviewer);
-        self.runtime_permission_profile_override =
-            Some(RuntimePermissionProfileOverride::from_config(&self.config));
+        self.remember_auto_review_profile(&auto_review_preset.active_permission_profile);
         self.sync_active_thread_permission_settings_to_cached_session()
             .await;
 
