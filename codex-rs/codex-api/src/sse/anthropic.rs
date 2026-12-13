@@ -437,6 +437,15 @@ async fn process_anthropic_event(
                     "Messages stream ended with incomplete output".to_string(),
                 ));
             }
+            // Validate the entire deferred batch before sending any executable
+            // call. A later malformed block must not release an earlier one.
+            for block in state.completed_blocks.values() {
+                if let PendingBlock::ToolUse { input_json, .. } = block
+                    && !input_json.trim().is_empty()
+                {
+                    normalize_tool_arguments(input_json)?;
+                }
+            }
             if flush_completed_blocks(state, tx_event, /*message_finished*/ true).await? {
                 return Ok(true);
             }
@@ -1060,6 +1069,25 @@ mod tests {
         assert_eq!(partial[2]["id"], "cut");
         assert_eq!(partial[2]["partial_input"], "{");
         assert!(partial.iter().all(|item| item["status"] == "incomplete"));
+    }
+
+    #[tokio::test]
+    async fn malformed_later_input_rejects_entire_deferred_batch() {
+        let events = collect_events(&[
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bad_batch\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"empty\",\"name\":\"Clock\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"bad\",\"name\":\"Read\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        ])
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [Ok(ResponseEvent::Created { .. }), Err(ApiError::Stream(_))]
+        ));
     }
 
     #[tokio::test]
