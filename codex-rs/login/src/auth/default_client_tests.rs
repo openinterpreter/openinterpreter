@@ -415,16 +415,37 @@ async fn signed_reject_routes_preserve_invalid_ca_errors() {
 }
 
 #[test]
-fn test_get_codex_user_agent_uses_compatibility_profile() {
-    let user_agent = get_codex_user_agent();
+fn routed_user_agent_scopes_compatibility_to_first_party_https() {
     let compat = codex_product_info::parse_package_compatibility_version(
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
         env!("CARGO_PKG_VERSION_PATCH"),
     );
-    let expected_prefix = format!("{}/{compat} ", originator().value);
-    assert!(
-        user_agent.starts_with(&expected_prefix),
-        "expected {user_agent:?} to start with {expected_prefix:?}"
-    );
+    let originator = originator().value;
+    let package = env!("CARGO_PKG_VERSION");
+    assert!(get_codex_user_agent().starts_with(&format!("{originator}/{package} ")));
+    for (url, version) in [
+        ("https://api.openai.com/v1/responses", compat.as_str()),
+        (
+            "https://chatgpt.com/backend-api/codex/responses",
+            compat.as_str(),
+        ),
+        ("https://auth.openai.com/oauth/token", compat.as_str()),
+        ("https://api.anthropic.com/v1/messages", package),
+        ("https://api.openai.com.example.org/v1/responses", package),
+        (
+            "https://api.openai.com@provider.example/v1/responses",
+            package,
+        ),
+        ("https://api.openai.com:8443/v1/responses", package),
+        ("http://api.openai.com/v1/responses", package),
+        ("https://chatgpt.com/share/example", package),
+    ] {
+        let headers = default_headers_for_route(url);
+        let value = headers[USER_AGENT].to_str().unwrap();
+        assert!(
+            value.starts_with(&format!("{originator}/{version} ")),
+            "{url}: {value}"
+        );
+    }
 }

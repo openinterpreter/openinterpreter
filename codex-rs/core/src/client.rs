@@ -1744,6 +1744,8 @@ impl ModelClient {
             self.state.auth_env_telemetry.clone(),
         );
         let websocket_connect_timeout = self.state.provider.info().websocket_connect_timeout();
+        let default_headers =
+            codex_login::default_client::default_headers_for_route(&api_provider.base_url);
         let start = Instant::now();
         let result = match tokio::time::timeout(
             websocket_connect_timeout,
@@ -1754,7 +1756,7 @@ impl ModelClient {
             .connect(
                 http_client_factory,
                 headers,
-                codex_login::default_client::default_headers(),
+                default_headers,
                 /*turn_state*/ None,
                 Some(websocket_telemetry),
             ),

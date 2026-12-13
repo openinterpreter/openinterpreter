@@ -150,14 +150,13 @@ pub fn is_first_party_chat_originator(originator_value: &str) -> bool {
 }
 
 pub fn get_codex_user_agent() -> String {
+    user_agent_with_version(env!("CARGO_PKG_VERSION"))
+}
+
+fn user_agent_with_version(build_version: &str) -> String {
     // OS discovery can spawn subprocesses on Linux. Reuse it across requests,
     // while continuing to read the mutable originator and suffix below.
     static OS_INFO: LazyLock<os_info::Info> = LazyLock::new(os_info::get);
-    let build_version = codex_product_info::parse_package_compatibility_version(
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        env!("CARGO_PKG_VERSION_MINOR"),
-        env!("CARGO_PKG_VERSION_PATCH"),
-    );
     let os_info = &*OS_INFO;
     let originator = originator();
     let prefix = format!(
@@ -269,10 +268,7 @@ pub fn create_client_for_route(
 ) -> Result<HttpClient, BuildRouteAwareHttpClientError> {
     let legacy_fallback = redirect_policy == ClientRedirectPolicy::Default
         || !http_client_factory.protects_sensitive_headers();
-    let builder = match redirect_policy {
-        ClientRedirectPolicy::Default => default_http_client_builder(),
-        ClientRedirectPolicy::Reject => default_http_client_builder().without_redirects(),
-    };
+    let builder = routed_http_client_builder(request_url, redirect_policy);
     create_client_for_route_with_builder(
         http_client_factory,
         request_url,
@@ -346,14 +342,12 @@ pub async fn create_client_for_route_async(
 ) -> std::io::Result<HttpClient> {
     let legacy_fallback = redirect_policy == ClientRedirectPolicy::Default
         || !http_client_factory.protects_sensitive_headers();
+    let builder_url = request_url.clone();
     create_client_for_route_async_with_builder(
         http_client_factory,
         request_url,
         route_class,
-        move || match redirect_policy {
-            ClientRedirectPolicy::Default => default_http_client_builder(),
-            ClientRedirectPolicy::Reject => default_http_client_builder().without_redirects(),
-        },
+        move || routed_http_client_builder(&builder_url, redirect_policy),
         legacy_fallback,
     )
     .await
@@ -365,11 +359,15 @@ pub async fn create_client_for_route_without_request_logging_async(
     request_url: String,
     route_class: ClientRouteClass,
 ) -> std::io::Result<HttpClient> {
+    let builder_url = request_url.clone();
     create_client_for_route_async_with_builder(
         http_client_factory,
         request_url,
         route_class,
-        || default_http_client_builder().without_request_logging(),
+        move || {
+            routed_http_client_builder(&builder_url, ClientRedirectPolicy::Default)
+                .without_request_logging()
+        },
         /*legacy_fallback*/ true,
     )
     .await
@@ -460,6 +458,19 @@ fn default_http_client_builder() -> HttpClientBuilder {
         .with_chatgpt_cloudflare_cookie_store()
 }
 
+fn routed_http_client_builder(
+    request_url: &str,
+    redirect_policy: ClientRedirectPolicy,
+) -> HttpClientBuilder {
+    let builder = HttpClientBuilder::new()
+        .default_headers(default_headers_for_route(request_url))
+        .with_chatgpt_cloudflare_cookie_store();
+    match redirect_policy {
+        ClientRedirectPolicy::Default => builder,
+        ClientRedirectPolicy::Reject => builder.without_redirects(),
+    }
+}
+
 // These legacy constructors intentionally preserve the infallible behavior of `create_client`.
 // New endpoint-aware call sites use `create_client_for_route` and propagate construction errors.
 #[allow(deprecated)]
@@ -495,9 +506,37 @@ pub(crate) fn create_default_auth_client(
 }
 
 pub fn default_headers() -> HeaderMap {
+    headers_with_user_agent(get_codex_user_agent())
+}
+
+/// Advertise the Codex compatibility floor only to first-party HTTPS endpoints.
+pub fn default_headers_for_route(request_url: &str) -> HeaderMap {
+    let first_party = url::Url::parse(request_url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && match url.host_str() {
+                Some("api.openai.com" | "auth.openai.com") => true,
+                Some("chatgpt.com") => url.path().starts_with("/backend-api/"),
+                _ => false,
+            }
+    });
+    if !first_party {
+        return default_headers();
+    }
+    let version = codex_product_info::parse_package_compatibility_version(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    headers_with_user_agent(user_agent_with_version(&version))
+}
+
+fn headers_with_user_agent(user_agent: String) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("originator", originator().header_value);
-    if let Ok(user_agent) = HeaderValue::from_str(&get_codex_user_agent()) {
+    if let Ok(user_agent) = HeaderValue::from_str(&user_agent) {
         headers.insert(USER_AGENT, user_agent);
     }
     if let Some(requirement) = read_default_client_residency_requirement() {
