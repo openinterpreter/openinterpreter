@@ -1201,3 +1201,25 @@ fn cyber_access_program_capability_uses_provider_identity_and_explicit_overrides
         }
     }
 }
+
+#[test]
+fn openai_provider_version_header_uses_compatibility_profile() {
+    let provider = ModelProviderInfo::create_openai_provider(/*base_url*/ None);
+    let version = provider
+        .http_headers
+        .as_ref()
+        .and_then(|headers| headers.get("version"))
+        .map(|value| value.as_str());
+    let expected = codex_product_info::parse_package_compatibility_version(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    assert_eq!(version, Some(expected.as_str()));
+    let parts: Vec<u64> = version
+        .expect("version header present")
+        .split('.')
+        .map(|part| part.parse::<u64>().expect("numeric version component"))
+        .collect();
+    assert!(parts >= vec![0, 177, 1]);
+}

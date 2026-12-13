@@ -413,3 +413,18 @@ async fn signed_reject_routes_preserve_invalid_ca_errors() {
         );
     }
 }
+
+#[test]
+fn test_get_codex_user_agent_uses_compatibility_profile() {
+    let user_agent = get_codex_user_agent();
+    let compat = codex_product_info::parse_package_compatibility_version(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    let expected_prefix = format!("{}/{compat} ", originator().value);
+    assert!(
+        user_agent.starts_with(&expected_prefix),
+        "expected {user_agent:?} to start with {expected_prefix:?}"
+    );
+}

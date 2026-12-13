@@ -68,9 +68,12 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/ext/goal/templates/goals/continuation.md` | Direct waiting goal turns to use native wakes rather than repeated model polling. |
 | `codex-rs/ext/goal/tests/accounting.rs` | Cover the no-progress threshold, delay, and reset behavior. |
 | `codex-rs/features/src/feature_configs.rs` | Accept the existing max_exec_yield_time_ms host setting. |
-| `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue. |
-| `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints. |
-| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, direct Messages origin and unchanged upstream defaults. |
+| `codex-rs/login/Cargo.toml` | Link the additive product compatibility profile. |
+| `codex-rs/login/src/auth/default_client.rs` | Advertise the product compatibility profile in User-Agent headers without altering package versioning. |
+| `codex-rs/login/src/auth/default_client_tests.rs` | Verify that the Codex User-Agent advertises the compatibility profile. |
+| `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue and product compatibility profile. |
+| `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints; advertise the product compatibility version header. |
+| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, OpenAI provider compatibility version header, direct Messages origin and unchanged upstream defaults. |
 | `codex-rs/model-provider/src/auth.rs` | Send explicit API keys to the direct Messages API as a sensitive x-api-key header. |
 | `codex-rs/model-provider/src/auth_tests.rs` | Test direct Messages key header precedence and sensitivity. |
 | `codex-rs/model-provider/src/provider.rs` | Use provider-scoped bundled models for compatibility transports without first-party discovery or runtime auth. |

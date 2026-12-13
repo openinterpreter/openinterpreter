@@ -24,16 +24,11 @@ pub fn bundled_models_response()
 
 /// Return the numeric compatibility profile used by model discovery and its cache.
 pub fn client_version_to_whole() -> String {
-    let parts = [
+    codex_product_info::parse_package_compatibility_version(
         env!("CARGO_PKG_VERSION_MAJOR"),
         env!("CARGO_PKG_VERSION_MINOR"),
         env!("CARGO_PKG_VERSION_PATCH"),
-    ]
-    .map(|part| {
-        part.parse::<u64>()
-            .expect("Cargo version component is numeric")
-    });
-    codex_product_info::model_catalog_client_version((parts[0], parts[1], parts[2]))
+    )
 }
 
 #[cfg(test)]

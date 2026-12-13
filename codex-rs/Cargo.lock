@@ -4265,6 +4265,7 @@ dependencies = [
  "codex-keyring-store",
  "codex-model-provider-info",
  "codex-otel",
+ "codex-product-info",
  "codex-protocol",
  "codex-secrets",
  "codex-terminal-detection",
@@ -4590,6 +4591,7 @@ version = "0.0.72"
 dependencies = [
  "codex-client",
  "codex-http-client",
+ "codex-product-info",
  "codex-protocol",
  "codex-provider-catalog",
  "codex-utils-absolute-path",
