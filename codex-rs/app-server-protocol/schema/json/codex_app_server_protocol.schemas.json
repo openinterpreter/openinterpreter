@@ -24551,6 +24551,85 @@
         "title": "ThreadGoalClearedNotification",
         "type": "object"
       },
+      "ThreadGoalDocument": {
+        "properties": {
+          "byteLength": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "missionRevision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "byteLength",
+          "missionRevision",
+          "path",
+          "sha256"
+        ],
+        "type": "object"
+      },
+      "ThreadGoalDocumentCreatePrecondition": {
+        "oneOf": [
+          {
+            "properties": {
+              "admissionState": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "absent"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "admissionState",
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "expectedGoalId": {
+                "type": "string"
+              },
+              "expectedLifecycleRevision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "expectedMissionRevision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "expectedStatus": {
+                "$ref": "#/definitions/v2/ThreadGoalStatus"
+              },
+              "kind": {
+                "enum": [
+                  "completed"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "expectedGoalId",
+              "expectedLifecycleRevision",
+              "expectedMissionRevision",
+              "expectedStatus",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ThreadGoalGetParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -24576,8 +24655,21 @@
                 "type": "null"
               }
             ]
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadGoalRevision"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
+        "required": [
+          "revision"
+        ],
         "title": "ThreadGoalGetResponse",
         "type": "object"
       },
@@ -24588,6 +24680,31 @@
           "automatic"
         ],
         "type": "string"
+      },
+      "ThreadGoalRevision": {
+        "properties": {
+          "goalId": {
+            "type": "string"
+          },
+          "lifecycleRevision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "missionRevision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "status": {
+            "$ref": "#/definitions/v2/ThreadGoalStatus"
+          }
+        },
+        "required": [
+          "goalId",
+          "lifecycleRevision",
+          "missionRevision",
+          "status"
+        ],
+        "type": "object"
       },
       "ThreadGoalSetParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",

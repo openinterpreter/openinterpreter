@@ -4994,6 +4994,60 @@
       ],
       "type": "object"
     },
+    "ThreadGoalDocumentCreatePrecondition": {
+      "oneOf": [
+        {
+          "properties": {
+            "admissionState": {
+              "type": "string"
+            },
+            "kind": {
+              "enum": [
+                "absent"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "admissionState",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "expectedGoalId": {
+              "type": "string"
+            },
+            "expectedLifecycleRevision": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "expectedMissionRevision": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "expectedStatus": {
+              "$ref": "#/definitions/ThreadGoalStatus"
+            },
+            "kind": {
+              "enum": [
+                "completed"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "expectedGoalId",
+            "expectedLifecycleRevision",
+            "expectedMissionRevision",
+            "expectedStatus",
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ThreadGoalGetParams": {
       "properties": {
         "threadId": {
