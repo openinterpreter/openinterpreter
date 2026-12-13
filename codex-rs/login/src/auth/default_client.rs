@@ -511,18 +511,7 @@ pub fn default_headers() -> HeaderMap {
 
 /// Advertise the Codex compatibility floor only to first-party HTTPS endpoints.
 pub fn default_headers_for_route(request_url: &str) -> HeaderMap {
-    let first_party = url::Url::parse(request_url).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.port().is_none()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && match url.host_str() {
-                Some("api.openai.com" | "auth.openai.com") => true,
-                Some("chatgpt.com") => url.path().starts_with("/backend-api/"),
-                _ => false,
-            }
-    });
-    if !first_party {
+    if !codex_model_provider_info::is_openai_compatibility_route(request_url) {
         return default_headers();
     }
     let version = codex_product_info::parse_package_compatibility_version(

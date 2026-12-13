@@ -52,6 +52,20 @@ pub use oauth_session::OAuthSessionConfig;
 
 pub const RESIDENCY_HEADER_NAME: &str = "x-openai-internal-codex-residency";
 
+/// Whether a destination may receive automatic first-party compatibility headers.
+pub fn is_openai_compatibility_route(endpoint: &str) -> bool {
+    codex_http_client::validate_https_endpoint_url(endpoint, "compatibility endpoint").is_ok_and(
+        |url| {
+            url.port().is_none()
+                && match url.host_str() {
+                    Some("api.openai.com" | "auth.openai.com") => true,
+                    Some("chatgpt.com") => url.path().starts_with("/backend-api/"),
+                    _ => false,
+                }
+        },
+    )
+}
+
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ResidencyRequirement {
@@ -577,6 +591,23 @@ other non-default provider fields are not supported"
             .unwrap_or_else(|| default_base_url.to_string());
 
         let mut headers = self.build_header_map()?;
+        // Choose the built-in compatibility value at the effective destination,
+        // not when assembling provider defaults. Explicit headers remain intact.
+        if self.is_openai()
+            && self.requires_openai_auth
+            && is_openai_compatibility_route(&base_url)
+            && !headers.contains_key("version")
+        {
+            let version = codex_product_info::parse_package_compatibility_version(
+                env!("CARGO_PKG_VERSION_MAJOR"),
+                env!("CARGO_PKG_VERSION_MINOR"),
+                env!("CARGO_PKG_VERSION_PATCH"),
+            );
+            headers.insert(
+                "version",
+                HeaderValue::from_str(&version).expect("numeric compatibility version"),
+            );
+        }
         if let Some(requirement) = read_managed_residency_requirement() {
             let value = match requirement {
                 ResidencyRequirement::Us => HeaderValue::from_static("us"),
@@ -669,19 +700,7 @@ other non-default provider fields are not supported"
             aws: None,
             wire_api: WireApi::Responses,
             query_params: None,
-            http_headers: Some(
-                [(
-                    "version".to_string(),
-                    codex_product_info::parse_package_compatibility_version(
-                        env!("CARGO_PKG_VERSION_MAJOR"),
-                        env!("CARGO_PKG_VERSION_MINOR"),
-                        env!("CARGO_PKG_VERSION_PATCH"),
-                    )
-                    .into(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
+            http_headers: None,
             env_http_headers: Some(
                 [
                     (
