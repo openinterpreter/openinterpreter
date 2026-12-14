@@ -31,6 +31,14 @@ def prepare_package_dir(package_dir: Path, *, force: bool) -> None:
     package_dir.mkdir(parents=True, exist_ok=True)
 
 
+def check_engine_option(variant: PackageVariant, engine_dir: Path | None) -> None:
+    if variant.name == "open-interpreter":
+        if engine_dir is None:
+            raise ValueError("Open Interpreter packages require --llama-server-dir")
+    elif engine_dir is not None:
+        raise ValueError("only Open Interpreter packages support a bundled engine")
+
+
 def build_package_dir(
     package_dir: Path,
     version: str,
@@ -40,8 +48,7 @@ def build_package_dir(
     *,
     engine_dir: Path | None = None,
 ) -> None:
-    if engine_dir is not None and variant.name != "open-interpreter":
-        raise ValueError("only Open Interpreter packages support a bundled engine")
+    check_engine_option(variant, engine_dir)
     bin_dir = package_dir / "bin"
     resources_dir = package_dir / "codex-resources"
     path_dir = package_dir / "codex-path"
@@ -112,8 +119,6 @@ def validate_package_dir(
     package_dir: Path,
     variant: PackageVariant,
     spec: TargetSpec,
-    *,
-    require_engine: bool = False,
 ) -> None:
     required_dirs = [
         Path("bin"),
@@ -199,9 +204,7 @@ def validate_package_dir(
                 if not block:
                     break
 
-    if require_engine and variant.name != "open-interpreter":
-        raise ValueError("only Open Interpreter packages support a bundled engine")
-    validate_engine(package_dir, metadata, spec, required=require_engine)
+    validate_engine(package_dir, metadata, spec, required=variant.name == "open-interpreter")
 
 
 def copy_executable(src: Path, dest: Path, *, is_windows: bool) -> None:

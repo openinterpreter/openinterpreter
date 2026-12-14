@@ -60,6 +60,7 @@ def reviewed_engine(spec: TargetSpec) -> EngineInventory:
         raise ValueError("engine release manifest digest mismatch")
     manifest = json.loads(raw, object_pairs_hook=unique_object)
     if (not isinstance(manifest, dict)
+            or set(manifest) != {"sourceTag", "sourceCommit", "releaseTag", "sha256", "notices", "linkage"}
             or manifest.get("sourceTag") != "b12774"
             or manifest.get("sourceCommit") != "171527522610996f5f0acf12334e185156ca8f44"
             or manifest.get("releaseTag") != "llama-server-b12774-v1"
@@ -75,8 +76,13 @@ def reviewed_engine(spec: TargetSpec) -> EngineInventory:
                 or not all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d)
                            for d in group.values())):
             raise ValueError(f"invalid engine manifest {key} inventory")
-    if manifest["notices"][llama_server.MUSL_NOTICE_NAME] != llama_server.MUSL_NOTICE_SHA256:
-        raise ValueError("engine manifest musl copyright digest mismatch")
+    toolchain = getattr(llama_server, "TOOLCHAIN_NOTICES", {})
+    if set(toolchain) != {"LICENSE-zig", "LICENSE-llvm"}:
+        raise ValueError("missing engine toolchain notice pins")
+    pinned = {llama_server.MUSL_NOTICE_NAME: llama_server.MUSL_NOTICE_SHA256, **toolchain}
+    for name, digest in pinned.items():
+        if manifest["notices"][name] != digest:
+            raise ValueError(f"engine manifest differs from pinned notice: {name}")
     required = llama_server.LLAMA_CPP_NOTICES + (LINUX_NOTICES if spec.is_linux else ())
     return EngineInventory(
         "llama-server" + spec.exe_suffix,
@@ -95,12 +101,17 @@ def _check_files(directory: Path, binary: Path, spec: TargetSpec, engine: Engine
             raise ValueError(f"engine notice digest mismatch: {name}")
 
 
-def stage_engine(package: Path, source: Path, spec: TargetSpec) -> dict:
+def verify_engine_source(source: Path, spec: TargetSpec) -> tuple[EngineInventory, Path]:
     engine = reviewed_engine(spec)
     if source.is_symlink() or not source.is_dir():
         raise ValueError("invalid engine input directory")
     binary = source / f"llama-server-{spec.target}{spec.exe_suffix}"
     _check_files(source, binary, spec, engine)
+    return engine, binary
+
+
+def stage_engine(package: Path, source: Path, spec: TargetSpec) -> dict:
+    engine, binary = verify_engine_source(source, spec)
     dest = package / RESOURCE_DIR
     dest.mkdir()
     staged = dest / engine.binary

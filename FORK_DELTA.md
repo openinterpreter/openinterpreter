@@ -111,7 +111,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/tui/src/cli.rs` | Take the product name in interactive help from the brand crate. |
 | `codex-rs/utils/home-dir/Cargo.toml` | Link the product identity used for home resolution. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor INTERPRETER_HOME; Open Interpreter defaults to ~/.openinterpreter and ignores CODEX_HOME, other builds keep upstream resolution. |
-| `scripts/codex_package/cli.py` | Finalize the Open Interpreter alias after stripping and validate pinned engine inputs before archiving. |
+| `scripts/codex_package/cli.py` | Require verified engine inputs before building Open Interpreter, finalize the alias after stripping and recheck files before archiving. |
 | `scripts/codex_package/layout.py` | Verify a distinct final entrypoint alias and stage reviewed target-specific engine bytes and notices for Open Interpreter only. |
 | `scripts/codex_package/test_cli.py` | Exercise post-strip alias byte equality and bundled engine preservation using local fixtures. |
 | `scripts/codex_package/test_layout.py` | Exercise finalized entrypoint layout in package archive fixtures. |

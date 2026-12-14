@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from codex_package import llama_server
 from codex_package.cli import parse_package_version
 from codex_package.cli import archive_package, assemble_package, create_parser
 from codex_package.cargo import SourceBuildOutputs
@@ -51,6 +52,48 @@ class PackageVersionTest(unittest.TestCase):
             with self.subTest(version=version):
                 with self.assertRaises(argparse.ArgumentTypeError):
                     parse_package_version(version)
+
+
+class EngineRequirementTest(unittest.TestCase):
+    def test_missing_engine_in_pinned_fetch_stops_before_build(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            engine_release(Path(tmp)) as source,
+            patch("codex_package.cli.build_source_binaries", side_effect=AssertionError("built")),
+        ):
+            target = "x86_64-unknown-linux-musl"
+            (source / f"llama-server-{target}").unlink()
+            args = create_parser().parse_args([
+                "--target", target, "--variant", "open-interpreter",
+                "--llama-server-dir", str(source), "--package-dir", str(Path(tmp) / "output"),
+            ])
+            with self.assertRaisesRegex(ValueError, "missing or linked"):
+                assemble_package(args)
+            self.assertFalse(args.package_dir.exists())
+
+    def test_refuse_missing_engine_or_pin_before_build_or_archive(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("codex_package.cli.build_source_binaries", side_effect=AssertionError("built")),
+            patch("codex_package.cli.write_archive", side_effect=AssertionError("archived")),
+            patch.object(llama_server, "RELEASE_MANIFEST_SHA256", None, create=True),
+        ):
+            package = Path(tmp) / "package"
+            archive = Path(tmp) / "package.tar.gz"
+            flags = [
+                "--variant", "open-interpreter", "--target", "x86_64-unknown-linux-musl",
+                "--cargo-profile", "release", "--package-dir", str(package),
+                "--archive-output", str(archive),
+            ]
+            for extra, error in (([], "require.*--llama-server-dir"),
+                                 (["--llama-server-dir", tmp], "not pinned")):
+                args = create_parser().parse_args(flags + extra)
+                with self.subTest(error=error, step="assemble"), self.assertRaisesRegex(ValueError, error):
+                    assemble_package(args)
+                with self.subTest(error=error, step="archive"), self.assertRaisesRegex(ValueError, error):
+                    archive_package(package, args)
+            self.assertFalse(package.exists())
+            self.assertFalse(archive.exists())
 
 
 @unittest.skipUnless(

@@ -61,5 +61,8 @@ def engine_release(root):
         patch.object(oix_engine, "MANIFEST", reviewed),
         patch.object(llama_server, "RELEASE_MANIFEST_SHA256", pin, create=True),
         patch.object(llama_server, "MUSL_NOTICE_SHA256", manifest["notices"]["LICENSE-musl"]),
+        patch.object(llama_server, "TOOLCHAIN_NOTICES", {
+            name: manifest["notices"][name] for name in ("LICENSE-zig", "LICENSE-llvm")
+        }, create=True),
     ):
         yield source

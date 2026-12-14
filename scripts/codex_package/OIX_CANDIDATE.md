@@ -42,10 +42,11 @@ review must bind its byte-exact `manifest.json` as
 sets this pin. Until then the workflow stops before fetching or building.
 The manifest covers six binaries, seven notices and the two Linux linkage
 reports; the reports, manifest and signature are not package members.
-The builder's `--llama-server-dir` consumes the verified target fetch, never
-strips the engine, and rechecks staged bytes. The archive verifier independently
-checks each resource against the same reviewed manifest. A development package
-without an engine is not a valid candidate.
+The Open Interpreter builder requires `--llama-server-dir` for every profile.
+It checks the target fetch before building, never strips the engine, and
+rechecks staged bytes before archiving. The archive verifier independently
+checks each resource against the reviewed manifest and the Linux musl, Zig
+and LLVM notices against the producer's source digests.
 
 `codex-package_SHA256SUMS` and `open-interpreter-package_SHA256SUMS` are
 byte-identical. Each row is the lowercase SHA-256 of the exact compressed

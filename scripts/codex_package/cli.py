@@ -8,9 +8,11 @@ from pathlib import Path
 from .archive import write_archive
 from .cargo import build_source_binaries
 from .layout import build_package_dir
+from .layout import check_engine_option
 from .layout import copy_entrypoint_alias
 from .layout import prepare_package_dir
 from .layout import validate_package_dir
+from .oix_engine import reviewed_engine, verify_engine_source
 from .ripgrep import resolve_rg_bin
 from .symbols import strip_binary
 from .targets import PACKAGE_VARIANTS
@@ -188,7 +190,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--llama-server-dir",
         type=Path,
-        help="Directory of verified engine release assets for Open Interpreter only.",
+        help="Required for Open Interpreter only: directory of verified engine release assets.",
     )
     return parser
 
@@ -205,8 +207,9 @@ def assemble_package(args: argparse.Namespace) -> Path:
     spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
     variant = PACKAGE_VARIANTS[args.variant]
     engine_dir = args.llama_server_dir
-    if engine_dir is not None and variant.name != "open-interpreter":
-        raise ValueError("only Open Interpreter packages support a bundled engine")
+    check_engine_option(variant, engine_dir)
+    if engine_dir is not None:
+        verify_engine_source(engine_dir, spec)
     package_dir_arg = getattr(args, "package_dir", None)
     package_dir = (
         package_dir_arg.resolve()
@@ -274,11 +277,18 @@ def assemble_package(args: argparse.Namespace) -> Path:
         ):
             strip_binary(package_dir / "bin" / filename, spec, tool=args.strip_tool)
     copy_entrypoint_alias(package_dir, variant, spec)
-    validate_package_dir(package_dir, variant, spec, require_engine=engine_dir is not None)
+    validate_package_dir(package_dir, variant, spec)
     return package_dir
 
 
 def archive_package(package_dir: Path, args: argparse.Namespace) -> None:
+    if args.archive_output:
+        spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
+        variant = PACKAGE_VARIANTS[args.variant]
+        check_engine_option(variant, args.llama_server_dir)
+        if variant.name == "open-interpreter":
+            reviewed_engine(spec)
+        validate_package_dir(package_dir, variant, spec)
     for archive_output in args.archive_output:
         archive_path = archive_output.resolve()
         write_archive(
