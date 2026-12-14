@@ -5,6 +5,7 @@ import shutil
 import stat
 from pathlib import Path
 
+from .oix_engine import stage_engine, unique_object, validate_engine
 from .targets import PackageInputs
 from .targets import PackageVariant
 from .targets import TargetSpec
@@ -30,13 +31,24 @@ def prepare_package_dir(package_dir: Path, *, force: bool) -> None:
     package_dir.mkdir(parents=True, exist_ok=True)
 
 
+def check_engine_option(variant: PackageVariant, engine_dir: Path | None) -> None:
+    if variant.name == "open-interpreter":
+        if engine_dir is None:
+            raise ValueError("Open Interpreter packages require --llama-server-dir")
+    elif engine_dir is not None:
+        raise ValueError("only Open Interpreter packages support a bundled engine")
+
+
 def build_package_dir(
     package_dir: Path,
     version: str,
     variant: PackageVariant,
     spec: TargetSpec,
     inputs: PackageInputs,
+    *,
+    engine_dir: Path | None = None,
 ) -> None:
+    check_engine_option(variant, engine_dir)
     bin_dir = package_dir / "bin"
     resources_dir = package_dir / "codex-resources"
     path_dir = package_dir / "codex-path"
@@ -89,6 +101,8 @@ def build_package_dir(
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
     }
+    if engine_dir is not None:
+        metadata.update(stage_engine(package_dir, engine_dir, spec))
     write_json(package_dir / "codex-package.json", metadata)
 
 
@@ -121,7 +135,7 @@ def validate_package_dir(
         raise RuntimeError("Missing package metadata: codex-package.json")
 
     with open(metadata_path, encoding="utf-8") as fh:
-        metadata = json.load(fh)
+        metadata = json.load(fh, object_pairs_hook=unique_object)
 
     expected_metadata = {
         "layoutVersion": LAYOUT_VERSION,
@@ -189,6 +203,8 @@ def validate_package_dir(
                     raise RuntimeError("Package alias bytes differ from entrypoint")
                 if not block:
                     break
+
+    validate_engine(package_dir, metadata, spec, required=variant.name == "open-interpreter")
 
 
 def copy_executable(src: Path, dest: Path, *, is_windows: bool) -> None:

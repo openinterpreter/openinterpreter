@@ -7,3 +7,4 @@ third_party/voice/sources.json text eol=lf
 patches/v8_array_sort_elements_kind.patch text eol=lf
 brand/brand.toml text eol=lf
 brand/examples/example-fork.toml text eol=lf
+scripts/codex_package/llama-server-manifest.json -text

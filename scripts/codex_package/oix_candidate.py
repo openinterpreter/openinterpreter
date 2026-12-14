@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 
 from .cli import parse_package_version
+from .oix_engine import RESOURCE_DIR, reviewed_engine, unique_object
 from .targets import HOST_RELEASE_TARGETS
 from .targets import PACKAGE_VARIANTS
 from .targets import TARGET_SPECS
@@ -77,14 +78,9 @@ def validate_packaged_version(package_dir, target, requested):
                 f"{name} must report exactly {expected.decode('ascii')!r}")
 
 
-def unique_object(pairs):
-    result = dict(pairs)
-    require(len(pairs) == len(result), "duplicate JSON key")
-    return result
-
-
 def validate_archive(path, target, version):
     spec = TARGET_SPECS[target]
+    engine = reviewed_engine(spec)
     suffix = spec.exe_suffix
     alias_name = f"bin/{VARIANT.alias_name(spec)}"
     metadata = {
@@ -96,11 +92,13 @@ def validate_archive(path, target, version):
         "execServer": f"bin/codex-exec-server{suffix}",
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
+        **engine.metadata(),
     }
     executable = {
         metadata["entrypoint"],
         alias_name,
         metadata["execServer"],
+        metadata["llamaServer"],
         f"bin/codex-code-mode-host{suffix}",
         f"codex-path/rg{suffix}",
     }
@@ -111,22 +109,35 @@ def validate_archive(path, target, version):
             ["codex-resources/codex-command-runner.exe",
              "codex-resources/codex-windows-sandbox-setup.exe"]
         )
-    directories = {"bin", "codex-path", "codex-resources"}
+    directories = {"bin", "codex-path", "codex-resources", RESOURCE_DIR}
+    resources = {f"{RESOURCE_DIR}/{name}": digest for name, digest in engine.files().items()}
+    hashed = {metadata["entrypoint"], alias_name, *resources}
     with tarfile.open(path, mode="r:gz") as archive:
         entries = {}
         seen = set()
+        digests = {}
+        actual = None
         for member in archive:
             name = member.name
             require(
                 re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name)
                 and not {".", ".."}.intersection(name.split("/"))
                 and name.casefold() not in seen
-                and (member.isdir() or member.isreg()),
+                and (member.isdir() or (member.isreg() and not member.issparse())),
                 f"{path.name}: invalid or duplicate archive member {name!r}",
             )
             entries[name] = member
             seen.add(name.casefold())
-        unexpected = set(entries) - directories - executable - {"codex-package.json"}
+            # Read in tar order: seeking backwards repeatedly would inflate
+            # the large engine and CLI binaries once per notice.
+            if member.isreg() and name in hashed:
+                with archive.extractfile(member) as stream:
+                    digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            if member.isreg() and name == "codex-package.json":
+                require(member.size <= 16_384, f"{path.name}: oversized metadata")
+                with archive.extractfile(member) as stream:
+                    actual = json.load(stream, object_pairs_hook=unique_object)
+        unexpected = set(entries) - directories - executable - resources.keys() - {"codex-package.json"}
         require(not unexpected, f"{path.name}: unexpected archive members {sorted(unexpected)!r}")
         for name in directories:
             require(name in entries and entries[name].isdir(), f"{path.name}: missing directory {name}")
@@ -136,18 +147,16 @@ def validate_archive(path, target, version):
             require(spec.is_windows or entry.mode & 0o111, f"{path.name}: not executable: {name}")
         primary, alias = entries[metadata["entrypoint"]], entries[alias_name]
         require(primary.mode == alias.mode, f"{path.name}: alias mode differs from entrypoint")
-        with archive.extractfile(primary) as primary_stream, archive.extractfile(alias) as alias_stream:
-            require(hashlib.file_digest(primary_stream, "sha256").digest()
-                    == hashlib.file_digest(alias_stream, "sha256").digest(),
-                    f"{path.name}: alias bytes differ from entrypoint")
-        descriptor = entries.get("codex-package.json")
-        require(descriptor and descriptor.isreg() and descriptor.size <= 16_384,
-                f"{path.name}: missing or oversized metadata")
-        with archive.extractfile(descriptor) as stream:
-            actual = json.load(stream, object_pairs_hook=unique_object)
+        require(digests[primary.name] == digests[alias.name],
+                f"{path.name}: alias bytes differ from entrypoint")
         require(isinstance(actual, dict) and type(actual.get("layoutVersion")) is int
-                and all(actual.get(k) == v for k, v in metadata.items()),
+                and actual == metadata,
                 f"{path.name}: package metadata disagrees with candidate")
+        for name, expected in resources.items():
+            entry = entries.get(name)
+            require(entry and entry.isreg() and entry.size > 0,
+                    f"{path.name}: missing engine file {name}")
+            require(digests[name] == expected, f"{path.name}: engine digest mismatch: {name}")
 
 
 def checksum_rows(dist, version):
@@ -192,6 +201,11 @@ def main():
     parser.add_argument("--attempt")
     args = parser.parse_args()
     try:
+        subjects = {archive_name(t) for t in TARGETS}
+        if args.mode == "verify":
+            subjects.update(MANIFESTS)
+        require({path.name for path in args.dist.iterdir()} == subjects,
+                "distribution must contain only the exact candidate subjects for this step")
         if args.mode == "verify":
             require(re.fullmatch(r"[0-9a-f]{40}", args.commit or "")
                     and re.fullmatch(r"[1-9][0-9]*", args.run or "")

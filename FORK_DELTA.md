@@ -20,7 +20,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 
 | Upstream path | Reason |
 | --- | --- |
-| `.gitattributes` | Preserve exact checked-in branding input bytes on all candidate build hosts. |
+| `.gitattributes` | Preserve exact branding and engine release manifest bytes on all candidate build hosts. |
 | `.github/actions/build-cargo-package-binaries/action.yml` | Allow the Open Interpreter candidate build to require the checked-in dependency lock and branding inputs. |
 | `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
 | `.github/workflows/bazel.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
@@ -111,9 +111,9 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/tui/src/cli.rs` | Take the product name in interactive help from the brand crate. |
 | `codex-rs/utils/home-dir/Cargo.toml` | Link the product identity used for home resolution. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor INTERPRETER_HOME; Open Interpreter defaults to ~/.openinterpreter and ignores CODEX_HOME, other builds keep upstream resolution. |
-| `scripts/codex_package/cli.py` | Finalize the Open Interpreter entrypoint alias after stripping and validate the package before archiving. |
-| `scripts/codex_package/layout.py` | Stage and verify the Open Interpreter entrypoint alias as a distinct copy of the final entrypoint; leave upstream variants unchanged. |
-| `scripts/codex_package/test_cli.py` | Exercise post-strip Open Interpreter alias byte equality using a local ELF fixture. |
+| `scripts/codex_package/cli.py` | Require verified engine inputs before building Open Interpreter, finalize the alias after stripping and recheck files before archiving. |
+| `scripts/codex_package/layout.py` | Verify a distinct final entrypoint alias and stage reviewed target-specific engine bytes and notices for Open Interpreter only. |
+| `scripts/codex_package/test_cli.py` | Exercise post-strip alias byte equality and bundled engine preservation using local fixtures. |
 | `scripts/codex_package/test_layout.py` | Exercise finalized entrypoint layout in package archive fixtures. |
 | `scripts/codex_package/targets.py` | Assemble the Open Interpreter release layout without changing either upstream variant. |
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |

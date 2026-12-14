@@ -8,9 +8,11 @@ from pathlib import Path
 from .archive import write_archive
 from .cargo import build_source_binaries
 from .layout import build_package_dir
+from .layout import check_engine_option
 from .layout import copy_entrypoint_alias
 from .layout import prepare_package_dir
 from .layout import validate_package_dir
+from .oix_engine import reviewed_engine, verify_engine_source
 from .ripgrep import resolve_rg_bin
 from .symbols import strip_binary
 from .targets import PACKAGE_VARIANTS
@@ -185,6 +187,11 @@ def create_parser() -> argparse.ArgumentParser:
             "scripts/codex_package/rg."
         ),
     )
+    parser.add_argument(
+        "--llama-server-dir",
+        type=Path,
+        help="Required for Open Interpreter only: directory of verified engine release assets.",
+    )
     return parser
 
 
@@ -199,6 +206,10 @@ def assemble_package(args: argparse.Namespace) -> Path:
     """Build the directory before optional downstream additions and archiving."""
     spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
     variant = PACKAGE_VARIANTS[args.variant]
+    engine_dir = args.llama_server_dir
+    check_engine_option(variant, engine_dir)
+    if engine_dir is not None:
+        verify_engine_source(engine_dir, spec)
     package_dir_arg = getattr(args, "package_dir", None)
     package_dir = (
         package_dir_arg.resolve()
@@ -252,7 +263,8 @@ def assemble_package(args: argparse.Namespace) -> Path:
         codex_windows_sandbox_setup_bin=source_outputs.codex_windows_sandbox_setup_bin,
     )
     prepare_package_dir(package_dir, force=args.force)
-    build_package_dir(package_dir, args.package_version, variant, spec, inputs)
+    build_package_dir(package_dir, args.package_version, variant, spec, inputs,
+                      engine_dir=engine_dir)
     for filename, prebuilt in (
         (variant.entrypoint_name(spec), args.entrypoint_bin),
         (f"codex-code-mode-host{spec.exe_suffix}", args.code_mode_host_bin),
@@ -270,6 +282,13 @@ def assemble_package(args: argparse.Namespace) -> Path:
 
 
 def archive_package(package_dir: Path, args: argparse.Namespace) -> None:
+    if args.archive_output:
+        spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
+        variant = PACKAGE_VARIANTS[args.variant]
+        check_engine_option(variant, args.llama_server_dir)
+        if variant.name == "open-interpreter":
+            reviewed_engine(spec)
+        validate_package_dir(package_dir, variant, spec)
     for archive_output in args.archive_output:
         archive_path = archive_output.resolve()
         write_archive(
