@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - name: Check declared upstream changes
         env:
-          FORK_DELTA_BASE: 90b9cdaa1fb2c4dc87af6f3924aebf7eed024c1d
+          FORK_DELTA_BASE: 6837a0f91427b6e31a8b360befacdab0552bbc36
         run: python3 .github/scripts/check-fork-delta.py
       - name: Report user-visible upstream product name
         run: |

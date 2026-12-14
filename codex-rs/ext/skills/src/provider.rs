@@ -36,6 +36,8 @@ pub struct SkillListQuery<'a> {
     pub executor_roots: Vec<AccessedSelectedCapabilityRoot<'a>>,
     pub host_snapshot: Option<Arc<HostSkillsSnapshot>>,
     pub include_host_skills: bool,
+    /// Only grouped prompts consume plugin descriptions from executor manifests.
+    pub include_plugin_descriptions: bool,
     pub include_bundled_skills: bool,
     pub include_cloud_skills: bool,
     pub mcp_resources: Option<Arc<McpResourceClient>>,
@@ -60,6 +62,8 @@ pub enum SkillReadContext<'a> {
     Host {
         host_snapshot: Option<Arc<HostSkillsSnapshot>>,
         accessors: Vec<&'a dyn EnvironmentAccess>,
+        /// Model reads carry permission-bound host access. Explicit injections use the native path.
+        package_access: Option<&'a dyn EnvironmentAccess>,
     },
     Executor {
         fs: &'a dyn EnvironmentAccess,

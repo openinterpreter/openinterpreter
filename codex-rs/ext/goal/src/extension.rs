@@ -4,6 +4,7 @@ use std::sync::Weak;
 use codex_analytics::AnalyticsEventsClient;
 use codex_core::ThreadManager;
 use codex_core::TurnStartOptions;
+use codex_core::turn_has_committed_file_change;
 use codex_extension_api::ConfigContributor;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionEventSink;
@@ -348,6 +349,22 @@ where
             {
                 input.thread_store.remove::<TurnStartOptions>();
                 tracing::warn!("failed to stop goal after empty responses for {turn_id}: {err}");
+                return;
+            }
+            if let Some(expected_goal_id) = runtime
+                .accounting_state()
+                .no_progress_spin_goal(turn_id, turn_has_committed_file_change(input.turn_store))
+                && let Err(err) = runtime
+                    .stop_active_goal_for_turn(
+                        turn_id,
+                        ActiveGoalStopReason::NoProgressSpin { expected_goal_id },
+                    )
+                    .await
+            {
+                input.thread_store.remove::<TurnStartOptions>();
+                tracing::warn!(
+                    "failed to stop active goal after repeated no-progress turns for {turn_id}: {err}"
+                );
                 return;
             }
             if let Err(err) = runtime

@@ -18,6 +18,7 @@ use crate::accounting::BudgetLimitedGoalDisposition;
 use crate::accounting::GoalAccountingState;
 use crate::analytics::GoalAnalytics;
 use crate::analytics::GoalEventAttribution;
+use crate::document::read_managed_goal_document;
 use crate::events::GoalEventEmitter;
 use crate::metrics::GoalMetrics;
 use crate::steering::continuation_request;
@@ -43,6 +44,7 @@ pub(crate) enum ActiveGoalStopReason {
     TurnError,
     UsageLimit,
     ExecutionUnavailable { expected_goal_id: String },
+    NoProgressSpin { expected_goal_id: String },
     EmptyResponse,
 }
 
@@ -386,7 +388,10 @@ impl GoalRuntimeHandle {
         else {
             return Ok(());
         };
-        if let ActiveGoalStopReason::ExecutionUnavailable { expected_goal_id } = &reason
+        if let (
+            ActiveGoalStopReason::ExecutionUnavailable { expected_goal_id }
+            | ActiveGoalStopReason::NoProgressSpin { expected_goal_id },
+        ) = (&reason,)
             && accounting_goal_id != *expected_goal_id
         {
             return Ok(());
@@ -416,6 +421,11 @@ impl GoalRuntimeHandle {
             }
             ActiveGoalStopReason::ExecutionUnavailable { expected_goal_id } => (
                 "execution-unavailable",
+                codex_state::ThreadGoalStatus::Blocked,
+                Some(expected_goal_id),
+            ),
+            ActiveGoalStopReason::NoProgressSpin { expected_goal_id } => (
+                "no-progress-spin",
                 codex_state::ThreadGoalStatus::Blocked,
                 Some(expected_goal_id),
             ),
@@ -518,6 +528,11 @@ impl GoalRuntimeHandle {
             self.inner.accounting_state.clear_active_goal();
             return Ok(());
         }
+        if std::env::var_os("CODEX_DISABLE_GOAL_SPIN_BACKOFF").is_none()
+            && let Some(delay) = self.inner.accounting_state.no_progress_spin_backoff()
+        {
+            tokio::time::sleep(delay).await;
+        }
         // Hold this through the read/start window so external set/clear cannot
         // change the goal after we read it but before the continuation launches.
         let _goal_state_permit = self.goal_state_permit().await?;
@@ -563,10 +578,8 @@ impl GoalRuntimeHandle {
             .map(|options| options.as_ref().clone())
             .unwrap_or_default();
         let selection = self.daybreak_for_goal(&goal.goal_id);
-        let request = continuation_request(
-            &protocol_goal_from_state(goal),
-            thread.config().await.update_plan_enabled,
-        );
+        let prompt_goal = self.goal_for_continuation(goal).await?;
+        let request = continuation_request(&prompt_goal, thread.config().await.update_plan_enabled);
 
         let snapshot = match selection {
             Some(GoalDaybreakSelection::Explicit(captured)) => {
@@ -623,6 +636,41 @@ impl GoalRuntimeHandle {
                 .reset_idle_progress_baseline_and_clear_active_goal();
         }
         Ok(())
+    }
+
+    // Called under the Goal-state permit so an external CAS cannot replace the
+    // mission between selecting its revision and launching the turn.
+    async fn goal_for_continuation(
+        &self,
+        goal: codex_state::ThreadGoal,
+    ) -> Result<ThreadGoal, String> {
+        let state = self.inner.state_dbs.thread_goals();
+        let metadata = state
+            .get_thread_goal_document(goal.thread_id)
+            .await
+            .map_err(|err| err.to_string())?;
+        let is_managed_pointer = goal.objective.starts_with("managed Goal document: ");
+        let Some(metadata) = metadata else {
+            if is_managed_pointer {
+                return Err("managed Goal continuation has no persisted document".into());
+            }
+            return Ok(protocol_goal_from_state(goal));
+        };
+        if metadata.mission_revision < goal.mission_revision && !is_managed_pointer {
+            // An objective-only edit supersedes an older attachment.
+            return Ok(protocol_goal_from_state(goal));
+        }
+        if metadata.thread_id != goal.thread_id
+            || metadata.mission_revision != goal.mission_revision
+        {
+            return Err("managed Goal continuation document revision does not match".into());
+        }
+        let text = read_managed_goal_document(self.inner.state_dbs.sqlite().home(), &metadata)
+            .await
+            .map_err(str::to_owned)?;
+        let mut prompt_goal = protocol_goal_from_state(goal);
+        prompt_goal.objective = text;
+        Ok(prompt_goal)
     }
 
     pub(crate) async fn inject_active_turn_steering(&self, item: ResponseItem) {

@@ -56,6 +56,7 @@ impl SkillProvider for HostSkillProvider {
             let SkillReadContext::Host {
                 host_snapshot: Some(host_snapshot),
                 accessors,
+                package_access,
             } = request.context
             else {
                 return Err(SkillProviderError::new(
@@ -66,12 +67,12 @@ impl SkillProvider for HostSkillProvider {
             // provider. Despite its name, it also serves repository skills from the caller's environment;
             // the loader currently rejects foreign paths. Host-owned skills use the app-server's local
             // filesystem.
-            let resource_path = PathUri::from_host_native_path(request.resource.as_str()).ok();
+            let package_path = PathUri::from_host_native_path(&request.package.0).ok();
             let Some(skill) = host_snapshot
                 .outcome()
                 .skills
                 .iter()
-                .find(|skill| Some(&skill.path_to_skills_md) == resource_path.as_ref())
+                .find(|skill| Some(&skill.path_to_skills_md) == package_path.as_ref())
             else {
                 return Err(SkillProviderError::new(format!(
                     "host skill resource is not loaded: {}",
@@ -79,15 +80,26 @@ impl SkillProvider for HostSkillProvider {
                 )));
             };
 
-            let contents = host_snapshot
-                .read_skill_text(skill, &accessors)
-                .await
-                .map_err(|err| {
-                    SkillProviderError::new(format!(
-                        "failed to read host skill resource {}: {err}",
-                        request.resource.as_str()
-                    ))
-                })?;
+            let contents = if let Some(host) = package_access {
+                host_snapshot
+                    .outcome()
+                    .read_package_file(skill, &accessors, host, request.resource.as_str())
+                    .await
+            } else if PathUri::from_host_native_path(request.resource.as_str()).ok() == package_path
+            {
+                // Only explicit invocations use the loaded native main prompt path.
+                host_snapshot.read_skill_text(skill, &accessors).await
+            } else {
+                return Err(SkillProviderError::new(
+                    "host skill package access is unavailable",
+                ));
+            }
+            .map_err(|err| {
+                SkillProviderError::new(format!(
+                    "failed to read host skill resource {}: {err}",
+                    request.resource.as_str()
+                ))
+            })?;
 
             Ok(SkillReadResult {
                 resource: request.resource,
@@ -138,6 +150,7 @@ fn catalog_from_outcome(outcome: &SkillLoadOutcome) -> SkillCatalog {
         if let Some(root) = outcome.skill_root_for_path(&skill.path_to_skills_md) {
             // Alias labels share the display path's separators so catalog rendering stays stable.
             entry = entry.with_alias_root(root.to_string_lossy().replace('\\', "/"));
+            entry.has_filtered_siblings = outcome.product_filtered_roots.contains(root);
             if let Some(root_order) = root_order_by_path.get(root.as_path()) {
                 entry = entry.with_alias_root_order(*root_order);
             }
@@ -160,9 +173,15 @@ fn catalog_entry_from_skill(skill: &SkillMetadata, enabled: bool) -> SkillCatalo
         SkillResourceId::new(skill_path),
     )
     .with_short_description(skill.short_description.clone())
+    .with_plugin_id(skill.plugin_id.clone())
+    .with_remote_plugin_id(skill.remote_plugin_id.clone())
     .with_display_path(display_path)
     .with_prompt_scope(skill.scope)
     .with_dependencies(skill.dependencies.clone());
+
+    entry.analytics_scope = Some(skill.scope);
+    entry.plugin_id = skill.plugin_id.clone();
+    entry.remote_plugin_id = skill.remote_plugin_id.clone();
 
     if !enabled {
         entry = entry.disabled();

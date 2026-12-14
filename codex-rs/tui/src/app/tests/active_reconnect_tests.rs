@@ -1,4 +1,4 @@
-//! Active recovery keeps local input and policy while reusing ordinary thread resume.
+//! Active recovery keeps local input and adopts live policy while reusing ordinary thread resume.
 
 use super::*;
 use crate::app::reconnect::ReconnectPresentation;
@@ -30,22 +30,6 @@ async fn disconnect_releases_pending_editor_input() {
 }
 
 #[tokio::test]
-async fn reconnect_restores_launch_reviewer_without_a_profile_override() -> Result<()> {
-    let (mut app, _events, _ops) = make_test_app_with_channels().await;
-    let mut cached = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());
-    cached.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    app.primary_thread_id = Some(cached.thread_id);
-    app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    app.harness_overrides.approvals_reviewer = Some(ApprovalsReviewer::AutoReview);
-    app.remember_launch_permissions();
-    let mut resumed = cached.clone();
-    resumed.approvals_reviewer = ApprovalsReviewer::User;
-    app.restore_runtime_permissions(&mut resumed, &cached);
-    assert_eq!(resumed, cached);
-    Ok(())
-}
-
-#[tokio::test]
 async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Result<()> {
     for (recovered_queue, edit_offline, resume_error_code, deferred_notice, notice_enabled) in [
         (true, false, -32603, false, false),
@@ -57,6 +41,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         (true, true, -32600, false, false),
         (true, false, -32603, true, true),
     ] {
+        let legacy_preset = recovered_queue && !edit_offline && resume_error_code == -32600;
         let pending_profile = !recovered_queue && resume_error_code == -32600;
         let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
         app.local_settings.tui.show_server_version_notice = notice_enabled;
@@ -77,10 +62,13 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         app.runtime_permission_profile_override =
             Some(RuntimePermissionProfileOverride::from_config(&app.config));
         app.bind_thread_view(Some(id));
-        app.primary_thread_id = Some(id);
+        app.bind_task_root(id);
         let mut thread_session = test_thread_session(id, cwd.to_path_buf());
         thread_session.approval_policy = AskForApproval::OnRequest;
         thread_session.permission_profile = PermissionProfile::read_only();
+        if legacy_preset {
+            thread_session.active_permission_profile = Some(ActivePermissionProfile::read_only());
+        }
         app.ensure_thread_channel(id)
             .store
             .lock()
@@ -184,8 +172,9 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                         assert!(!edit_offline);
                         let params = request.params.as_ref().unwrap();
                         assert_eq!(params["input"][0]["text"], if recovered_queue { "old queued input" } else { "fresh follow-up" });
-                        assert_eq!(params["approvalPolicy"], if pending_profile { "never" } else { "on-request" });
-                        assert_eq!(params["sandboxPolicy"]["type"], if pending_profile { json!(null) } else { json!("readOnly") });
+                        assert!(params["approvalPolicy"].is_null());
+                        assert!(params["sandboxPolicy"].is_null());
+                        assert!(params["permissions"].is_null());
                         assert_eq!(params["collaborationMode"], json!(expected_submitted_mode));
                         Some(json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}}))
                     }
@@ -260,7 +249,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
             app.chat_widget.show_bottom_pane_view(Box::new(view));
         }
-        app.app_server_backend_id = Some(session.backend_id());
+        app.bind_test_backend(session.backend_id());
         let foreign_owner = crate::backend_id::BackendId::new();
         let foreign_thread = ThreadId::new();
         app.backend_registry.observe(foreign_owner, foreign_thread);
@@ -323,12 +312,8 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                     .recovered_queue
             );
         }
-        let stale_picker_refresh = app
-            .threads
-            .agent_navigation
-            .begin_picker_refresh(id)
-            .unwrap();
-        app.last_subagent_backfill_attempt = Some(id);
+        let stale_picker_refresh = app.agents_mut().begin_picker_refresh(id).unwrap();
+        app.agents_mut().backfilled = true;
         app.rate_limit_refresh_state
             .start(
                 RateLimitRefreshOrigin::Recovery,
@@ -350,17 +335,9 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             .creating_worktree = true;
         let old_sender = app.app_event_tx.clone();
         let backend_id = session.backend_id();
-        let connected = reconnect(
-            session.backend_id(),
-            app.app_server_target.clone(),
-            app.config.clone(),
-            app.local_settings.clone(),
-            Some(id),
-            /*remote_cwd*/ None,
-            transport,
-            ReconnectPresentation::Conversation,
-        )
-        .await?;
+        session.thread_settings_update_supported = !legacy_preset;
+        session = session.with_thread_tool_transport(transport);
+        let connected = app.prepare_reconnect(&session).await?;
         let paused = call_mcp().send().await?.text().await?;
         assert!(
             paused.contains("TUI is reconnecting; tool was not sent"),
@@ -445,15 +422,22 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 .requested_permission_profiles
                 .is_empty()
         );
-        if pending_profile {
+        for config in [&app.config, app.chat_widget.config_ref()] {
             assert_eq!(
-                app.resume_permission_overrides(&app.config),
-                crate::resume_permissions::ResumePermissions {
-                    approvals_reviewer: true,
-                    ..Default::default()
-                }
+                config.permissions.permission_profile(),
+                &PermissionProfile::Disabled
             );
+            assert_eq!(
+                config.permissions.approval_policy.value(),
+                AskForApproval::Never.to_core()
+            );
+            assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
         }
+        let primary = app.root_session().await.unwrap();
+        assert_eq!(primary.permission_profile, PermissionProfile::Disabled);
+        assert_eq!(primary.approval_policy, AskForApproval::Never);
+        assert_eq!(app.runtime_permission_profile_override, None);
+        assert_eq!(app.runtime_approvals_reviewer_override, None);
         assert!(!app.pending_managed_worktree_creation);
         assert!(
             !app.agents_overview
@@ -464,7 +448,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         );
         assert!(!app.reconnect.offline);
         assert!(!app.thread_unavailable(id));
-        assert_eq!(app.last_subagent_backfill_attempt, None);
+        assert!(!app.agents().backfilled);
         assert!(
             app.rate_limit_refresh_state
                 .start(
@@ -473,15 +457,9 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 )
                 .is_some()
         );
+        assert!(app.agents_mut().begin_picker_refresh(id).is_some());
         assert!(
-            app.threads
-                .agent_navigation
-                .begin_picker_refresh(id)
-                .is_some()
-        );
-        assert!(
-            app.threads
-                .agent_navigation
+            app.agents_mut()
                 .finish_picker_refresh(id, stale_picker_refresh)
                 .is_none()
         );
@@ -567,6 +545,10 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 "unacknowledged prompt"
             );
             assert!(ops.try_recv().is_err());
+        } else if legacy_preset {
+            assert!(!app.chat_widget.maybe_send_next_queued_input());
+            assert!(app.chat_widget.has_queued_follow_up_messages());
+            assert_snapshot!(history.lines().find(|line| line.contains("Check /permissions")).unwrap(), @"■ The server did not confirm your permission change. Check /permissions before sending.");
         } else if recovered_queue {
             assert!(!app.chat_widget.has_queued_follow_up_messages());
             assert_snapshot!(
@@ -601,7 +583,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 .iter()
                 .filter(|method| *method == "turn/start")
                 .count(),
-            usize::from(!edit_offline)
+            usize::from(!edit_offline && !legacy_preset)
         );
     }
     Ok(())
@@ -619,7 +601,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         .set_permission_profile(PermissionProfile::Disabled)?;
     app.runtime_permission_profile_override =
         Some(RuntimePermissionProfileOverride::from_config(&app.config));
-    app.primary_thread_id = Some(primary);
+    app.bind_task_root(primary);
     app.bind_thread_view(Some(displayed));
     for id in [primary, displayed] {
         let mut session = test_thread_session(id, cwd.clone());
@@ -630,7 +612,6 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
             .await
             .set_session(session.clone(), Vec::new());
         if id == primary {
-            app.primary_session_configured = Some(session);
             app.upsert_agent_picker_thread(
                 id, /*agent_nickname*/ None, /*agent_role*/ None,
                 /*is_closed*/ false,
@@ -678,7 +659,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
                 "turn/start" => {
                     let params = request.params.as_ref().unwrap();
                     assert_eq!(params["permissions"], serde_json::Value::Null);
-                    assert_eq!(params["approvalPolicy"], "on-request");
+                    assert!(params["approvalPolicy"].is_null());
                     assert_eq!(params["sandboxPolicy"], json!(null));
                     json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}})
                 }
@@ -703,17 +684,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         .await?;
     }
     assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("› /config"));
-    let connected = reconnect(
-        session.backend_id(),
-        app.app_server_target.clone(),
-        app.config.clone(),
-        app.local_settings.clone(),
-        Some(displayed),
-        /*remote_cwd*/ None,
-        session.thread_tool_transport(),
-        ReconnectPresentation::Conversation,
-    )
-    .await?;
+    let connected = app.prepare_reconnect(&session).await?;
     app.finish_reconnect(
         &mut tui,
         &mut session,
@@ -782,7 +753,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
 
 #[tokio::test]
 async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Result<()> {
-    let (mut app, _, _) = make_test_app_with_channels().await;
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?,
@@ -796,6 +767,7 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
             app.app_server_target.clone(),
             app.config.clone(),
             app.local_settings.clone(),
+            app.chat_widget.statusline_feature_enabled,
             id,
             /*remote_cwd*/ None,
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
@@ -808,16 +780,14 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
         .err()
         .expect("reconnect should time out");
     assert_eq!(start.elapsed().as_secs(), 120);
-    app.bind_thread_view(Some(ThreadId::new()));
     app.begin_reconnect();
     app.reconnect.failed = true;
+    assert!(!app.can_retry_reconnect());
+    app.bind_thread_view(Some(ThreadId::new()));
     let target = std::mem::replace(&mut app.app_server_target, AppServerTarget::Cloud);
     assert!(!app.can_retry_reconnect());
     app.app_server_target = target;
-    app.reconnect.presentation = ReconnectPresentation::Overview;
-    let can_retry = app.can_retry_reconnect();
-    app.chat_widget.reconnect_failed(can_retry);
-    app.reconnect.presentation = ReconnectPresentation::Conversation;
+    app.reconnect_failed();
     assert_snapshot!(
         "reconnect_failed",
         format!(
@@ -831,6 +801,9 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
     tokio::time::resume();
     let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Esc.into()))
+        .await?;
+    assert!(!app.chat_widget.has_active_view());
     app.chat_widget.toggle_vim_mode_and_notify();
     for key in [
         KeyCode::Esc.into(),
@@ -849,19 +822,114 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
         TuiEvent::Key(KeyCode::Char('x').into()),
     )
     .await?;
-    for key in [
-        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-        KeyEvent::new(KeyCode::Char('\u{0012}'), KeyModifiers::NONE),
+    for keys in [
+        vec![KeyCode::Enter.into()],
+        vec![KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)],
+        vec![
+            KeyCode::Esc.into(),
+            KeyEvent::new(KeyCode::Char('\u{0012}'), KeyModifiers::NONE),
+        ],
     ] {
-        app.reconnect.failed = true;
-        let can_retry = app.can_retry_reconnect();
-        app.chat_widget.reconnect_failed(can_retry);
-        app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
-            .await?;
+        app.reconnect_failed();
+        for &key in &keys {
+            app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
+                .await?;
+        }
+        drain_app_events(&mut app, &mut tui, &mut session, &mut events).await?;
         assert!(app.is_offline());
-        assert!(!app.reconnect.failed, "{key:?} should start a retry");
+        assert!(!app.reconnect.failed, "{keys:?} should start a retry");
+        assert!(!app.chat_widget.has_active_view());
         assert_eq!(app.chat_widget.composer_text_with_pending(), "x");
     }
+    // The configured list action takes precedence over the retry shortcut in both menus.
+    let config = toml::from_str("[list]\naccept = 'ctrl-r'")?;
+    let keymap = RuntimeKeymap::from_config(&config).map_err(|err| color_eyre::eyre::eyre!(err))?;
+    app.chat_widget.apply_keymap_update(config, &keymap);
+    app.keymap = keymap;
+    app.reconnect_failed();
+    let select_second = [
+        KeyCode::Down.into(),
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+    ];
+    for key in select_second {
+        app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
+            .await?;
+    }
+    assert_matches!(
+        app.handle_event(&mut tui, &mut session, events.try_recv()?)
+            .await?,
+        AppRunControl::Continue
+    );
+    for key in select_second {
+        app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
+            .await?;
+    }
+    assert_matches!(
+        app.handle_event(&mut tui, &mut session, events.try_recv()?)
+            .await?,
+        AppRunControl::Exit(ExitReason::UserRequested)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reconnect_timeout_during_typing_requires_confirming_draft_loss() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.app_server_target = AppServerTarget::Remote {
+        endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
+    };
+    app.bind_thread_view(Some(ThreadId::new()));
+    app.begin_reconnect();
+    app.chat_widget.insert_str("use option ");
+    drain_app_events(&mut app, &mut tui, &mut session, &mut events).await?;
+
+    app.reconnect_failed();
+    for key in [KeyCode::Char('2'), KeyCode::Enter] {
+        app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key.into()))
+            .await?;
+    }
+    assert_matches!(
+        app.handle_event(&mut tui, &mut session, events.try_recv()?)
+            .await?,
+        AppRunControl::Continue
+    );
+    assert_snapshot!(
+        "reconnect_discard_confirmation",
+        render_bottom_popup(&app.chat_widget, /*width*/ 80)
+    );
+
+    // Holding Enter while moving to Discard must not confirm it.
+    let repeat = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+    for key in [KeyCode::Down.into(), repeat, KeyCode::Up.into()] {
+        app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
+            .await?;
+    }
+    assert!(events.try_recv().is_err());
+
+    // Accepting the default returns to the editable draft.
+    for key in [KeyCode::Enter, KeyCode::Char('2')] {
+        app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key.into()))
+            .await?;
+    }
+    assert!(!app.chat_widget.has_active_view());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "use option 2");
+    assert!(events.try_recv().is_err());
+
+    // Ctrl+C can arrive before the queued confirmation is dispatched.
+    app.reconnect_failed();
+    let cancel = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    for key in [KeyCode::Down.into(), KeyCode::Enter.into(), cancel] {
+        assert_matches!(
+            app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(key))
+                .await?,
+            AppRunControl::Continue
+        );
+    }
+    drain_app_events(&mut app, &mut tui, &mut session, &mut events).await?;
+    assert!(!app.chat_widget.has_active_view());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "use option 2");
     Ok(())
 }
 
@@ -907,6 +975,7 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
             },
             app.config.clone(),
             app.local_settings.clone(),
+            app.chat_widget.statusline_feature_enabled,
             Some(id),
             /*remote_cwd*/ None,
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
@@ -917,7 +986,7 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
         if delay == 15 {
             app.app_server_target = AppServerTarget::Remote { endpoint };
             app.bind_thread_view(Some(id));
-            app.primary_thread_id = Some(id);
+            app.bind_task_root(id);
             let cached = test_thread_session(id, app.config.cwd.to_path_buf());
             app.ensure_thread_channel(id)
                 .store
@@ -1033,7 +1102,7 @@ async fn interrupt_failure_reaches_its_original_store_while_another_backend_is_o
 
     let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = AppEventSender::new(tx);
-    app.app_server_backend_id = Some(crate::backend_id::BackendId::new());
+    app.bind_test_backend(crate::backend_id::BackendId::new());
     app.reconnect.offline = true;
     app.ensure_thread_channel(id);
     app.bind_thread_view(Some(id));

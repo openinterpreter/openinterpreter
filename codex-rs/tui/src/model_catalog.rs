@@ -15,6 +15,19 @@ pub(crate) type ProviderWrite = Arc<Mutex<bool>>;
 pub(crate) const LUNA_RESERVE_MODEL: &str = "gpt-reserve";
 pub(crate) const LUNA_MODEL: &str = "gpt-6-luna";
 
+/// Check the destination provider’s models before migrating a fresh chat.
+pub(crate) fn migrate_goals_for_new_chat(models: &[ModelPreset], model: Option<&str>) -> bool {
+    model != Some(LUNA_RESERVE_MODEL) && models.iter().any(supports_persistent)
+}
+
+pub(crate) fn supports_persistent(model: &ModelPreset) -> bool {
+    model.show_in_picker
+        && model.model != LUNA_RESERVE_MODEL
+        && model.supported_reasoning_efforts.iter().any(|option| {
+            option.effort == codex_protocol::openai_models::ReasoningEffort::Persistent
+        })
+}
+
 pub(crate) fn model_display_name(model: &str) -> &str {
     if model.eq_ignore_ascii_case(LUNA_RESERVE_MODEL) {
         "Luna Reserve"
@@ -30,6 +43,8 @@ pub(crate) struct ModelCatalog {
     // None keeps Cloud and unsupported or unidentified server catalogs unscoped.
     provider: Option<String>,
     default_provider: Option<String>,
+    // Temporary choices for the active provider while its routing refresh is pending.
+    pub(crate) retained_for_routing: bool,
     models_by_provider: HashMap<Option<String>, Arc<[ModelPreset]>>,
     pub(crate) collaboration_modes: Vec<CollaborationModeMask>,
 }
@@ -38,6 +53,7 @@ impl ModelCatalog {
     pub(crate) fn new(models: Vec<ModelPreset>, provider: Option<String>) -> Self {
         Self {
             default_provider: provider.clone(),
+            retained_for_routing: false,
             models_by_provider: HashMap::from([(provider.clone(), models.into())]),
             provider,
             backend: None,
@@ -58,6 +74,7 @@ impl ModelCatalog {
     }
 
     pub(crate) fn set_models(&mut self, models: Vec<ModelPreset>) {
+        self.retained_for_routing = false;
         self.models_by_provider
             .insert(self.provider.clone(), models.into());
     }
@@ -67,6 +84,10 @@ impl ModelCatalog {
     }
 
     pub(crate) fn select_provider(&mut self, provider: String) {
+        if self.retained_for_routing && self.provider() != Some(provider.as_str()) {
+            self.models_by_provider.remove(&self.provider);
+            self.retained_for_routing = false;
+        }
         self.provider = Some(provider);
     }
 
@@ -79,15 +100,18 @@ impl ModelCatalog {
         self.models_for(&self.default_provider)
     }
 
-    fn models_for(&self, provider: &Option<String>) -> &[ModelPreset] {
+    pub(crate) fn models_for(&self, provider: &Option<String>) -> &[ModelPreset] {
         self.models_by_provider
             .get(provider)
             .map(AsRef::as_ref)
             .unwrap_or_default()
     }
 
-    pub(crate) fn clear_models(&mut self) {
-        self.models_by_provider.clear();
+    pub(crate) fn clear_models(&mut self, except_provider: Option<&str>) {
+        self.models_by_provider.retain(|provider, _| {
+            except_provider.is_some() && provider.as_deref() == except_provider
+        });
+        self.retained_for_routing = !self.models().is_empty();
     }
 
     pub(crate) fn for_backend(

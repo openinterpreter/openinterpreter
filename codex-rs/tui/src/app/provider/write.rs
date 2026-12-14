@@ -67,6 +67,7 @@ impl Write {
         {
             return;
         }
+        app.chat_widget.sync_model_commands();
         let handle = server.request_handle();
         let tx = app.app_event_tx.clone();
         let offline = app.reconnect.offline;
@@ -145,8 +146,10 @@ impl Completion {
         if backend != self.backend {
             return;
         }
+        app.chat_widget.sync_model_commands();
         let present = matches!(self.dismissed.has_changed(), Ok(false));
         if app.model_catalog.provider_may_have_changed() {
+            app.chat_widget.finish_daybreak_refresh();
             app.chat_widget.dismiss_stale_model_picker();
         }
         match self.result {

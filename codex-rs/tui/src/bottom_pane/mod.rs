@@ -423,8 +423,7 @@ impl BottomPane {
             composer_config,
         );
         composer.set_frame_requester(frame_requester.clone());
-        let keymap = RuntimeKeymap::defaults();
-        composer.set_keymap_bindings(&keymap);
+        let keymap = composer.keymap.clone();
         composer.set_skill_mentions(skills);
         Self {
             composer,
@@ -459,6 +458,14 @@ impl BottomPane {
             context_window_used_tokens: None,
             keymap,
         }
+    }
+
+    pub(crate) fn set_cloud_account_skills(
+        &mut self,
+        skills: Vec<codex_core_plugins::remote::AccountSkill>,
+    ) {
+        self.composer.set_cloud_account_skills(skills);
+        self.request_redraw();
     }
 
     pub fn set_skills(&mut self, skills: Option<Vec<SkillMetadata>>) {
@@ -533,9 +540,15 @@ impl BottomPane {
         self.composer.set_image_paste_enabled(/*enabled*/ true);
     }
 
-    pub(crate) fn agents_navigation_key_available(&self) -> bool {
-        let left = KeyEvent::from(KeyCode::Left);
-        self.composer.agents_navigation_key_available()
+    pub(crate) fn agents_navigation_hint_for(
+        &self,
+        available: impl Fn(KeyEvent) -> bool,
+    ) -> Option<KeyBinding> {
+        self.composer.agents_navigation_hint_for(available)
+    }
+
+    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
+        self.composer.agents_navigation_key_available(key)
             && !crate::keymap::keymap_action_ids()
                 .filter(|action| {
                     matches!(
@@ -549,13 +562,13 @@ impl BottomPane {
                         action.context.config_name(),
                         action.action,
                     )
-                    .is_some_and(|bindings| bindings.is_pressed(left))
+                    .is_some_and(|bindings| bindings.is_pressed(key))
                 })
             && !self.keymap.chords.bindings.iter().any(|binding| {
                 matches!(
                     binding.action.context,
                     KeymapContext::Global | KeymapContext::Chat | KeymapContext::Voice
-                ) && binding.chord.prefix.is_press(left)
+                ) && binding.chord.prefix.is_press(key)
             })
     }
 
@@ -708,6 +721,11 @@ impl BottomPane {
     ) {
         self.composer.set_service_tier_commands(commands, speeds);
         self.request_redraw();
+    }
+
+    pub(crate) fn set_persistent_command_description(&mut self, description: Option<&'static str>) {
+        self.composer
+            .set_persistent_command_description(description);
     }
 
     pub fn set_goal_command_enabled(&mut self, enabled: bool) {
@@ -945,13 +963,9 @@ impl BottomPane {
         key: KeyEvent,
         mode: RestrictedInputMode,
     ) -> InputResult {
-        if mode == RestrictedInputMode::DraftHandoff {
-            let result = self.composer.handle_restricted_key(key, mode);
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                self.record_composer_activity_at(Instant::now());
-            }
-            self.request_redraw();
-            return result;
+        if mode.is_handoff() {
+            self.handle_draft_handoff_key(key, /*allow_submit*/ false);
+            return InputResult::None;
         }
         self.view_stack.clear();
         self.warnings_view = None;
@@ -1022,6 +1036,7 @@ impl BottomPane {
             questions
                 .composer
                 .copy_history_for_key(&self.composer, key_event);
+            questions.composer.persistent_turn = self.composer.persistent_turn;
             questions.composer.set_task_running(self.is_task_running);
             questions.handle_key_event(key_event);
             self.request_redraw();
@@ -1530,6 +1545,10 @@ impl BottomPane {
     }
 
     // esc_backtrack_hint_visible removed; hints are controlled internally.
+
+    pub(crate) fn set_persistent_turn(&mut self, persistent: bool) {
+        self.composer.persistent_turn = persistent;
+    }
 
     pub fn set_task_running(&mut self, running: bool) {
         let was_running = self.is_task_running;
@@ -2105,6 +2124,12 @@ impl BottomPane {
         self.can_launch_external_editor()
     }
 
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if self.completion_can_yield_focus() {
+            self.composer.complete_deferred_mention();
+        }
+    }
+
     pub(crate) fn clear_composer_selection(&mut self) {
         self.composer.clear_mouse_selection();
     }
@@ -2601,6 +2626,15 @@ impl BottomPane {
     pub(crate) fn on_file_search_result(&mut self, query: String, matches: Vec<FileMatch>) {
         self.composer.on_file_search_result(query, matches);
         self.request_redraw();
+    }
+
+    pub(crate) fn on_mcp_server_names(&mut self, id: uuid::Uuid, names: Option<Vec<String>>) {
+        self.composer.on_mcp_server_names(id, names);
+        self.request_redraw();
+    }
+
+    pub(crate) fn invalidate_mcp_server_names(&mut self) {
+        self.composer.invalidate_mcp_server_names();
     }
 
     /// Settle typing before an accepted handoff image without starting shell mode.

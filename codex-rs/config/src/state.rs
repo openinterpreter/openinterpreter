@@ -253,6 +253,9 @@ impl ConfigLayerEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigLayerStack {
+    /// Host reload generation captured before reading the user layer. An MCP-only
+    /// refresh retains this value along with the previous user settings.
+    pub user_config_generation: u64,
     /// Runtime-only EMA authority; it does not change the configuration's contents.
     cloud_config_binding: Option<crate::CloudConfigBundleBinding>,
     /// Runtime-only cancellation inherited by config snapshots and pending EMA startups.
@@ -286,6 +289,9 @@ pub struct ConfigLayerStack {
     /// surfaced via APIs. Keep it off the stack of futures that carry a config.
     requirements_toml: Box<ConfigRequirementsToml>,
 
+    /// Host constraint on merged app preferences. Never read from user configuration.
+    app_tool_preapproval_disabled: bool,
+
     /// Whether execpolicy should skip `.rules` files from user and project config-layer folders.
     ignore_user_and_project_exec_policy_rules: bool,
 
@@ -302,6 +308,7 @@ pub struct ConfigLayerStack {
 impl PartialEq for ConfigLayerStack {
     fn eq(&self, other: &Self) -> bool {
         let Self {
+            user_config_generation: _,
             cloud_config_binding: _,
             mcp_ema_cancellation: _,
             applied_config_server,
@@ -313,6 +320,7 @@ impl PartialEq for ConfigLayerStack {
             guardian_binding: _,
             requirements,
             requirements_toml,
+            app_tool_preapproval_disabled,
             ignore_user_and_project_exec_policy_rules,
             startup_warnings,
             is_projectless,
@@ -326,6 +334,7 @@ impl PartialEq for ConfigLayerStack {
             && layers == &other.layers
             && requirements == &other.requirements
             && requirements_toml == &other.requirements_toml
+            && *app_tool_preapproval_disabled == other.app_tool_preapproval_disabled
             && *ignore_user_and_project_exec_policy_rules
                 == other.ignore_user_and_project_exec_policy_rules
             && startup_warnings == &other.startup_warnings
@@ -362,6 +371,7 @@ impl ConfigLayerStack {
             &requirements_toml,
         )?);
         let mut stack = Self {
+            user_config_generation: 0,
             cloud_config_binding: None,
             mcp_ema_cancellation: crate::McpEmaCancellation::default(),
             applied_config_server: None,
@@ -376,6 +386,7 @@ impl ConfigLayerStack {
             layers: layers.into_iter().map(Arc::new).collect(),
             requirements,
             requirements_toml: Box::new(requirements_toml),
+            app_tool_preapproval_disabled: false,
             ignore_user_and_project_exec_policy_rules: false,
             startup_warnings: None,
             is_projectless: false,
@@ -406,6 +417,17 @@ impl ConfigLayerStack {
                     )
                 }),
         )
+    }
+
+    /// When disabled, explicit app tool preapprovals use normal approval checks.
+    /// Managed requirements retain their own precedence.
+    pub fn with_app_tool_preapproval_disabled(mut self, disabled: bool) -> Self {
+        self.app_tool_preapproval_disabled = disabled;
+        self
+    }
+
+    pub fn app_tool_preapproval_disabled(&self) -> bool {
+        self.app_tool_preapproval_disabled
     }
 
     pub fn with_user_and_project_exec_policy_rules_ignored(
@@ -787,6 +809,7 @@ impl ConfigLayerStack {
     /// every non-user layer already present in this stack.
     pub fn with_user_layer_from(&self, other: &Self) -> Self {
         let mut stack = self.clone();
+        stack.user_config_generation = other.user_config_generation;
         let layers = &mut stack.layers;
         layers.retain(|layer| !matches!(layer.name, ConfigLayerSource::User { .. }));
         let user_layers = other

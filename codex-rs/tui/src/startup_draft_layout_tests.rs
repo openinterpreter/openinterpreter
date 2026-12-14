@@ -64,7 +64,7 @@ fn new_startup_decoration_tracks_draft_and_session_action() {
     }
     assert_eq!(
         blossom_visible,
-        [true, false, true, false, false, false, true]
+        [true, true, true, false, false, false, true]
     );
 }
 
@@ -106,6 +106,7 @@ async fn configured_welcome_opt_out_disables_blossom_and_clicks() -> anyhow::Res
             },
             Vec::new(),
             /*config_cwd*/ None,
+            std::future::ready(Ok(crate::motion::MotionMode::Animated)),
         )
         .await?;
         let mut pump = crate::startup_draft::tests::quiet_startup_test_pump();

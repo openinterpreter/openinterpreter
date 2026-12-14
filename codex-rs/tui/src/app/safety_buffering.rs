@@ -38,7 +38,7 @@ impl App {
         } = retry;
         if self.active_thread_id() != Some(thread_id)
             || self.chat_widget.thread_id() != Some(thread_id)
-            || self.primary_thread_id != Some(thread_id)
+            || self.root_thread_id() != Some(thread_id)
         {
             return;
         }
@@ -201,7 +201,7 @@ impl App {
             .fork_thread_at(
                 &self.local_settings,
                 retry_config,
-                Some(self.chat_widget.session_workspace_roots()),
+                self.chat_widget.fork_parent_permissions().as_ref(),
                 thread_id,
                 /*last_turn_id*/ None,
                 /*before_turn_id*/ Some(turn_id),
@@ -209,7 +209,7 @@ impl App {
                 selected_profile.as_ref(),
             )
             .await;
-        let started = match started {
+        let started = match self.accept_primary_session(app_server, started).await {
             Ok(started) => started,
             Err(err) => {
                 self.fail_safety_buffered_branch(input_state, prompt, err);

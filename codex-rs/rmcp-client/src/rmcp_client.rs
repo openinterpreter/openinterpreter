@@ -38,6 +38,7 @@ use rmcp::model::CustomNotification;
 use rmcp::model::ElicitRequestParams;
 use rmcp::model::ElicitResult;
 use rmcp::model::ElicitationAction;
+use rmcp::model::ErrorCode;
 use rmcp::model::Extensions;
 use rmcp::model::InitializeRequestParams;
 use rmcp::model::ListResourceTemplatesRequest;
@@ -63,7 +64,6 @@ use rmcp::service::RequestHandle;
 use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
 use rmcp::service::ServiceError;
-use rmcp::transport::AuthorizationManager;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::auth::AuthClient;
@@ -104,6 +104,7 @@ use crate::oauth_client_credentials::OAuthClientCredentials;
 use crate::oauth_http_client::OAuthHttpClientAdapter;
 use crate::oauth_refresh_mode::McpOAuthRefreshMode;
 use crate::ordered_byte_transport::OrderedByteTransport;
+use crate::perform_oauth_login::resolve_mcp_authorization_manager;
 use crate::protocol_mode::McpProtocolMode;
 use crate::request_cancellation::RequestCancellation;
 use crate::startup_error::is_authentication_required_error;
@@ -547,6 +548,21 @@ impl RmcpClient {
         self.protocol_mode
     }
 
+    /// Check before initialization whether a failed or cancelled handshake must
+    /// wait for the local process via [`Self::shutdown_before_retry`].
+    pub fn needs_startup_cleanup(&mut self) -> bool {
+        // Keep discovery cleanup even if a Windows launch without a job fell back to legacy.
+        if self.protocol_mode == McpProtocolMode::DiscoverLocalStdio {
+            return true;
+        }
+        matches!(
+            self.state.get_mut(),
+            ClientState::Connecting {
+                transport: Some(PendingTransport::Stdio { transport }),
+            } if transport.has_local_cleanup()
+        )
+    }
+
     /// Matches the registered HTTP route and header configuration after dispatch.
     /// A client that selected stored OAuth during session recovery no longer qualifies.
     pub fn matches_result_body_source(
@@ -861,6 +877,22 @@ impl RmcpClient {
         Ok(initialize_result)
     }
 
+    // rmcp 3.12 defaults to MethodNotFound for unadvertised lists. Still query
+    // the server because some implement listings without advertising them.
+    fn listing_result<T: Default>(
+        optional: bool,
+        result: Result<T, impl Into<ClientOperationError>>,
+    ) -> Result<T, ClientOperationError> {
+        match result.map_err(Into::into) {
+            Err(ClientOperationError::Service(ServiceError::McpError(error)))
+                if optional && error.code == ErrorCode::METHOD_NOT_FOUND =>
+            {
+                Ok(T::default())
+            }
+            other => other,
+        }
+    }
+
     #[instrument(
         name = "mcp.tools.list_page",
         skip_all,
@@ -884,9 +916,15 @@ impl RmcpClient {
             None
         };
         let edits = edits.as_ref();
+        let first_page = params.as_ref().is_none_or(|page| page.cursor.is_none());
         let result = self
             .run_service_operation("tools/list", timeout, move |service| {
                 let mut params = params.clone();
+                let optional = first_page
+                    && service
+                        .peer()
+                        .peer_info()
+                        .is_some_and(|info| info.capabilities.tools.is_none());
                 async move {
                     if let Some(edits) = edits {
                         edits
@@ -921,6 +959,7 @@ impl RmcpClient {
                         _ => Err(ServiceError::UnexpectedResponse.into()),
                     }
                 }
+                .map(move |result| Self::listing_result(optional, result))
             })
             // Box the retry loop once per page to bound the instrumented future's layout.
             .boxed()
@@ -1003,9 +1042,15 @@ impl RmcpClient {
         let params = crate::trace_context::traced_pagination(params);
         self.refresh_oauth_if_needed().await?;
         let cancellation = self.request_cancellation();
+        let first_page = params.as_ref().is_none_or(|page| page.cursor.is_none());
         let result = self
             .run_service_operation("resources/list", timeout, move |service| {
                 let params = params.clone();
+                let optional = first_page
+                    && service
+                        .peer()
+                        .peer_info()
+                        .is_some_and(|info| info.capabilities.resources.is_none());
                 async move {
                     if matches!(cancellation, RequestCancellation::Disabled) {
                         return service.list_resources(params).await;
@@ -1026,6 +1071,7 @@ impl RmcpClient {
                         _ => Err(ServiceError::UnexpectedResponse),
                     }
                 }
+                .map(move |result| Self::listing_result(optional, result))
                 .boxed()
             })
             .await?;
@@ -1041,9 +1087,15 @@ impl RmcpClient {
         let params = crate::trace_context::traced_pagination(params);
         self.refresh_oauth_if_needed().await?;
         let cancellation = self.request_cancellation();
+        let first_page = params.as_ref().is_none_or(|page| page.cursor.is_none());
         let result = self
             .run_service_operation("resources/templates/list", timeout, move |service| {
                 let params = params.clone();
+                let optional = first_page
+                    && service
+                        .peer()
+                        .peer_info()
+                        .is_some_and(|info| info.capabilities.resources.is_none());
                 async move {
                     if matches!(cancellation, RequestCancellation::Disabled) {
                         return service.list_resource_templates(params).await;
@@ -1066,6 +1118,7 @@ impl RmcpClient {
                         _ => Err(ServiceError::UnexpectedResponse),
                     }
                 }
+                .map(move |result| Self::listing_result(optional, result))
                 .boxed()
             })
             .await?;
@@ -1347,10 +1400,7 @@ impl RmcpClient {
                                 options,
                             )
                             .await?;
-                        match result {
-                            ServerResult::CallToolResult(result) => Ok(Ok(result)),
-                            _ => Err(rmcp::service::ServiceError::UnexpectedResponse),
-                        }
+                        crate::request_input::complete_tool_result(result).map(Ok)
                     }
                     .boxed()
                 },
@@ -1553,7 +1603,7 @@ impl RmcpClient {
         }
     }
 
-    /// Wait for a failed discovery process to release resources needed by a subsequent launch.
+    /// Wait for a failed stdio server to release resources needed by a subsequent launch.
     pub async fn shutdown_before_retry(&self) -> io::Result<()> {
         self.shutdown_for(StdioTermination::Restart).await
     }
@@ -1568,11 +1618,15 @@ impl RmcpClient {
             Some(slot) => Some(slot.lock().await.close()),
             None => None,
         };
-        if matches!(reason, StdioTermination::Restart) {
-            // Let the helper see EOF before escalating to process-group termination.
-            drop(previous_state);
-        }
         if let Some(process) = process {
+            if let Some(cleanup) = process.start_local_cleanup(reason) {
+                // Release stdin during the grace period, even if a call still holds the session.
+                if let ClientState::Ready(session) = &previous_state {
+                    session.service.cancellation_token().cancel();
+                }
+                drop(previous_state);
+                return cleanup.await;
+            }
             process.terminate(reason).await?;
         }
         Ok(())
@@ -2391,15 +2445,9 @@ async fn create_oauth_transport_and_runtime(
         has_configured_headers,
         redirect_mode,
     )?);
-    let mut manager =
-        AuthorizationManager::new_with_oauth_http_client(url.to_string(), oauth_http_client)
-            .await?;
-    manager.set_allow_missing_issuer(true);
-    let metadata = manager
-        .resolve_metadata()
+    let (mut manager, metadata) = resolve_mcp_authorization_manager(url, oauth_http_client)
         .await
-        .context("failed to resolve OAuth metadata before using stored credentials")?
-        .metadata;
+        .context("failed to resolve OAuth metadata before using stored credentials")?;
     let use_stored_access_token_only =
         match validate_refresh_token_issuer(&metadata, &initial_tokens) {
             Ok(()) => false,

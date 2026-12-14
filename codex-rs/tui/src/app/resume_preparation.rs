@@ -11,6 +11,7 @@ use crate::backend_id::BackendId;
 use codex_app_server_client::CloudRecoveryRelease;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ThreadItem;
+use codex_config::config_toml::is_reserved_model_provider_id;
 use std::io;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -34,9 +35,7 @@ pub(super) struct RuntimeOverrides {
 }
 
 pub(super) fn needs_remote_provider_config(mode: crate::ThreadParamsMode, provider: &str) -> bool {
-    mode == crate::ThreadParamsMode::Remote
-        && !codex_model_provider_info::built_in_model_providers(/*openai_base_url*/ None)
-            .contains_key(provider)
+    mode == crate::ThreadParamsMode::Remote && !is_reserved_model_provider_id(provider)
 }
 
 /// The settings source for a resume attempt.
@@ -512,7 +511,13 @@ impl App {
                     .chain(confirmed.as_deref())
                     .chain(superseded.map(String::as_str))
                     .collect::<Vec<_>>();
+                let known_items = anchor
+                    .as_ref()
+                    .map(|_| order.keys().map(String::as_str).collect());
                 const LAST_SAMPLE_MS: u64 = 1000;
+                // Only eager terminal scrollback requires complete history.
+                let require_complete = !local_settings.transcript_mode.is_owned()
+                    && !view.pages_on_demand(Some(thread_id));
                 let mut scan_beyond_viewport = scan_for_receipt;
                 for delay_ms in [0, 500, LAST_SAMPLE_MS] {
                     if delay_ms != 0 {
@@ -535,7 +540,10 @@ impl App {
                                 .or(admitted.as_ref())
                                 .map(String::as_str),
                             streamed_turns: &streamed_turns,
-                            scan_for_fragment: scan_beyond_viewport && delay_ms == LAST_SAMPLE_MS,
+                            known_items: known_items.as_ref(),
+                            require_complete,
+                            scan_beyond_viewport: require_complete
+                                || (scan_beyond_viewport && delay_ms == LAST_SAMPLE_MS),
                         },
                     )
                     .await?;
@@ -561,10 +569,7 @@ impl App {
                             continue;
                         }
                     }
-                    if !exhausted
-                        && (!local_settings.transcript_mode.is_owned()
-                            || !view.has_older_history(thread_id))
-                    {
+                    if !exhausted && (require_complete || !view.has_older_history(thread_id)) {
                         // A remaining item cursor means we spent the scan budget.
                         // Starting again at the newest item would repeat the same work.
                         if view.has_older_history(thread_id) {
@@ -842,8 +847,7 @@ impl App {
         let (mut thread, mut metadata, mut seen, mut corrected) = result?;
         self.chat_widget.pending_cloud_status = None;
         let mut trimmed_complete = false;
-        if app_server.has_older_history(thread_id) && self.local_settings.transcript_mode.is_owned()
-        {
+        if app_server.has_older_history(thread_id) {
             let store = attempt.store.lock().await;
             trimmed_complete = app_server.preserve_rendered_history_boundary(
                 thread_id,
@@ -1042,7 +1046,6 @@ impl App {
         (config, local_settings): (&Config, &crate::local_settings::LocalSettings),
         thread_id: ThreadId,
         model: crate::app_server_session::ResumeModelSettings,
-        permissions: crate::resume_permissions::ResumePermissions,
     ) -> Result<(AppServerStartedThread, ThreadOpenState)> {
         let key = app_server.backend_id().thread(thread_id);
         let parked_pagination = self
@@ -1050,14 +1053,28 @@ impl App {
             .parked_stores
             .contains_key(&key)
             .then(|| app_server.history_pagination(thread_id));
-        let resume = crate::boxed_future!(app_server.resume_thread_for_navigation(
+        let resume = crate::boxed_future!(app_server.prepare_thread_for_navigation(
             local_settings,
             config.clone(),
             thread_id,
             model,
-            permissions,
+            crate::app_server_session::HistoryHydrationScope::PreparedCloud,
         ));
-        let resumed = match self.wait_for_opening_task(tui, resume).await {
+        let prepared = self.wait_for_opening_task(tui, resume).await;
+        let resumed = match prepared {
+            Ok(crate::app_server_session::PreparedNavigation::Attached(resumed)) => Ok(*resumed),
+            Ok(crate::app_server_session::PreparedNavigation::Cloud(candidate)) => {
+                // After posting the commit we must finish adopting its stream, even on Back.
+                if let Some(opening) = &mut self.agents_overview.cloud_open {
+                    opening.set_phase(super::cloud_open::Phase::Committing);
+                    tui.frame_requester().schedule_frame();
+                }
+                self.wait_for_opening_task(tui, app_server.commit_cloud_navigation(*candidate))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let resumed = match resumed {
             Ok(resumed) => resumed,
             Err(error) => {
                 let Some(mut view) = ThreadOpenState::from_error(&error, thread_id) else {
@@ -1108,38 +1125,20 @@ impl App {
             self.add_session_picker_error("This task is still being archived.".into());
             return Err(AppRunControl::Continue);
         }
-        if let Some(owner) = self.backend_registry.owner(target_session.thread_id)
-            && let Err(error) = target_session.ensure_backend(owner)
-        {
+        let key = target_session.backend_id.thread(target_session.thread_id);
+        if let Err(error) = self.check_thread_owner(key) {
             self.add_session_picker_error(error.to_string());
             return Err(AppRunControl::Continue);
         }
         let (mut resume_config, local_settings) = self
             .resume_config_for_target(tui, app_server, target_session, source)
             .await?;
-        let runtime = source.runtime_overrides(self);
-        let reviewer = match source {
-            ResumeSource::Active => self.config.approvals_reviewer,
-            ResumeSource::Backend(settings) => settings.config.approvals_reviewer,
-        };
-        if let Err(error) = self.apply_runtime_policy_overrides_from(
-            &mut resume_config,
-            RuntimePolicyOverrideScope::ExplicitOnly,
-            reviewer,
-            &runtime,
-        ) {
-            self.add_session_picker_error(format!("{error:#}"));
-            return Err(AppRunControl::Continue);
-        }
-        let permission_overrides =
-            runtime.resume_permissions(&resume_config, &self.harness_overrides);
-        let model_settings = self.resume_model_settings(&resume_config);
-
         if let Some(history_mode) = target_session.history_mode {
             app_server.remember_thread_history_mode(target_session.thread_id, history_mode);
         }
         let thread_id = target_session.thread_id;
         let live_blank = if matches!(source, ResumeSource::Backend(_))
+            && app_server.remote_cwd_override().is_none()
             && self.backend_registry.owner(thread_id) == Some(app_server.backend_id())
             && self
                 .threads
@@ -1167,14 +1166,16 @@ impl App {
                     app_server,
                     (&resume_config, &local_settings),
                     thread_id,
-                    model_settings,
-                    permission_overrides,
+                    crate::app_server_session::ResumeModelSettings::Navigate,
                 ))
                 .await
             }
         };
         let (resumed, view) = match resumed {
             Ok(opened) => opened,
+            Err(err) if err.is::<super::cloud_open::Canceled>() => {
+                return Err(AppRunControl::Continue);
+            }
             Err(err) if err.is::<thread_open::HistoryReadError>() => {
                 self.add_session_picker_error(err.to_string());
                 return Err(AppRunControl::Continue);
@@ -1192,7 +1193,7 @@ impl App {
             && needs_remote_provider_config(app_server.thread_params_mode(), provider)
         {
             // The server may have changed credentials under the same ID since the last chat.
-            // Without a current definition, this chat can only use turn-derived quota.
+            // A live thread can still override the provider returned by config/read.
             resume_config.model_providers.remove(provider);
             if let Ok(defaults) = crate::config_update::read_effective_config_with_optional_layers(
                 &app_server.request_handle(),

@@ -53,6 +53,10 @@ pub(crate) struct ApprovalStore {
 }
 
 impl ApprovalStore {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     pub fn get<K>(&self, key: &K) -> Option<ReviewDecision>
     where
         K: Serialize,
@@ -556,6 +560,7 @@ impl<'a> SandboxAttempt<'a> {
             effective_permission_profile(self.exec_server_permissions, additional_permissions);
         let request = SandboxExecRequest {
             native_program: None,
+            attached_fds: Vec::new(),
             command: argv,
             cwd,
             env,

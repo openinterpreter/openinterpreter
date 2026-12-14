@@ -37,6 +37,8 @@ struct GoalAccountingInner {
     consecutive_execution_failure_turns: u8,
     automatic_goal_turn_id: Option<String>,
     consecutive_empty_turns: u8,
+    no_progress_goal_id: Option<String>,
+    consecutive_no_progress_goal_turns: u8,
     last_accounted_descendant_token_usage: i64,
 }
 
@@ -223,6 +225,8 @@ impl GoalAccountingState {
         let mut inner = self.inner();
         inner.automatic_goal_turn_id = None;
         inner.consecutive_empty_turns = 0;
+        inner.no_progress_goal_id = None;
+        inner.consecutive_no_progress_goal_turns = 0;
     }
 
     /// Evaluated under the goal-state permit after automatic admission records its turn ID.
@@ -243,6 +247,48 @@ impl GoalAccountingState {
         }
         inner.consecutive_empty_turns = inner.consecutive_empty_turns.saturating_add(1);
         (inner.consecutive_empty_turns >= 3).then_some(goal_id)
+    }
+
+    /// Tracks automatic goal continuations with activity but no host-verified progress.
+    /// A successful tool may only have observed the same state again.
+    pub(crate) fn no_progress_spin_goal(
+        &self,
+        turn_id: &str,
+        has_progress_evidence: bool,
+    ) -> Option<String> {
+        let mut inner = self.inner();
+        let automatic = inner.automatic_goal_turn_id.as_deref() == Some(turn_id);
+        if !automatic {
+            inner.no_progress_goal_id = None;
+            inner.consecutive_no_progress_goal_turns = 0;
+            return None;
+        }
+        let Some(turn) = inner.turns.get(turn_id) else {
+            return None;
+        };
+        let Some(goal_id) = turn.active_goal_id.clone() else {
+            return None;
+        };
+        if !turn.has_activity || has_progress_evidence {
+            inner.no_progress_goal_id = None;
+            inner.consecutive_no_progress_goal_turns = 0;
+            return None;
+        }
+        if inner.no_progress_goal_id.as_deref() != Some(goal_id.as_str()) {
+            inner.no_progress_goal_id = Some(goal_id.clone());
+            inner.consecutive_no_progress_goal_turns = 0;
+        }
+        inner.consecutive_no_progress_goal_turns =
+            inner.consecutive_no_progress_goal_turns.saturating_add(1);
+        (inner.consecutive_no_progress_goal_turns >= 3).then_some(goal_id)
+    }
+
+    pub(crate) fn no_progress_spin_backoff(&self) -> Option<Duration> {
+        match self.inner().consecutive_no_progress_goal_turns {
+            0 => None,
+            1 => Some(Duration::from_secs(5)),
+            _ => Some(Duration::from_secs(60)),
+        }
     }
 
     /// Acquires the per-thread progress-accounting permit.
@@ -321,6 +367,8 @@ impl GoalAccountingState {
             if inner.current_turn_id.as_deref() == Some(turn_id) {
                 if inner.wall_clock.active_goal_id.as_deref() != Some(goal_id.as_str()) {
                     inner.consecutive_empty_turns = 0;
+                    inner.no_progress_goal_id = None;
+                    inner.consecutive_no_progress_goal_turns = 0;
                     inner.last_accounted_descendant_token_usage =
                         self.descendant_token_usage.load(Ordering::Relaxed);
                 }
@@ -350,6 +398,8 @@ impl GoalAccountingState {
             turn.reset_baseline_to_current();
             inner.automatic_goal_turn_id = None;
             inner.consecutive_empty_turns = 0;
+            inner.no_progress_goal_id = None;
+            inner.consecutive_no_progress_goal_turns = 0;
             inner.last_accounted_descendant_token_usage =
                 self.descendant_token_usage.load(Ordering::Relaxed);
         }
@@ -586,6 +636,8 @@ impl Default for GoalAccountingInner {
             consecutive_execution_failure_turns: 0,
             automatic_goal_turn_id: None,
             consecutive_empty_turns: 0,
+            no_progress_goal_id: None,
+            consecutive_no_progress_goal_turns: 0,
             last_accounted_descendant_token_usage: 0,
         }
     }

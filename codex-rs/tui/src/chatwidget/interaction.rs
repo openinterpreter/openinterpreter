@@ -80,8 +80,8 @@ impl ChatWidget {
         self.bottom_pane.prepare_composer_mouse(event)
     }
 
-    pub(crate) fn agents_navigation_key_available(&self) -> bool {
-        self.bottom_pane.agents_navigation_key_available()
+    pub(crate) fn agents_navigation_key_available(&self, key: KeyEvent) -> bool {
+        self.bottom_pane.agents_navigation_key_available(key)
     }
 
     pub(crate) fn cancel_vim_count(&mut self) {
@@ -134,6 +134,12 @@ impl ChatWidget {
         guard: crate::activation_key_guard::ActivationKeyGuard,
     ) {
         self.bottom_pane.view_transition_key_guard = Some(guard);
+    }
+
+    pub(crate) fn resume_task_input(&mut self) {
+        if let Some(guard) = &mut self.bottom_pane.view_transition_key_guard {
+            guard.resume_task_input(Instant::now());
+        }
     }
 
     pub(crate) fn protect_modal_from_held_activation_key(&mut self, now: Instant) {
@@ -223,6 +229,10 @@ impl ChatWidget {
         key_event: KeyEvent,
         activation_key: Option<crate::key_hint::KeyBinding>,
     ) -> KeyEventAction {
+        if self.cloud_connection_pending() && !self.bottom_pane.has_active_view() {
+            let mode = crate::bottom_pane::RestrictedInputMode::DraftHandoff;
+            return self.handle_restricted_key(key_event, mode);
+        }
         if self.handle_quick_dial_menu(key_event) {
             return KeyEventAction::None;
         }
@@ -363,6 +373,9 @@ impl ChatWidget {
             && (self.has_queued_follow_up_messages() || self.pending_image_submission.is_some())
             && self.bottom_pane.no_modal_or_popup_active()
         {
+            if self.block_recovered_recall() {
+                return KeyEventAction::None;
+            }
             if let Some(composer) = self.pop_latest_queued_composer_state() {
                 self.restore_composer_state(composer);
                 self.refresh_startup_recovery();
@@ -590,6 +603,13 @@ impl ChatWidget {
         self.bottom_pane.no_modal_or_popup_active()
     }
 
+    pub(crate) fn complete_deferred_mention(&mut self) {
+        if !self.is_read_only_view() {
+            self.bottom_pane.complete_deferred_mention();
+            self.request_redraw();
+        }
+    }
+
     pub(crate) fn completion_can_yield_focus(&self) -> bool {
         self.bottom_pane.completion_can_yield_focus()
     }
@@ -716,6 +736,9 @@ impl ChatWidget {
         if (self.is_read_only_view() || self.has_provider_error())
             && !self.bottom_pane.has_active_view()
         {
+            return;
+        }
+        if self.cloud_submission_freezes_composer() {
             return;
         }
         if !self.startup_submission_has_protected_input() {

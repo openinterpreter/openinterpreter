@@ -12,15 +12,19 @@ use anyhow::Context;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::sandbox::SandboxOverride;
 use codex_utils_pty::SpawnedProcess;
+use lru::LruCache;
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::io;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::Mutex;
 
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
-#[cfg(any(not(target_os = "linux"), test))]
 use codex_protocol::permissions::FileSystemSandboxPolicy;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
@@ -62,6 +66,7 @@ impl WrappedSandboxCommand {
                 sandbox_override: SandboxOverride::NoOverride,
                 command: argv,
                 native_program: None,
+                attached_fds: Vec::new(),
                 sandbox_policy_cwd: cwd.clone(),
                 cwd,
                 env,
@@ -122,6 +127,8 @@ impl WrappedSandboxCommand {
         let request = &self.request;
         let (program, _) = request.program_and_args()?;
         let mut command = Command::new(program);
+        #[cfg(unix)]
+        codex_utils_pty::attach_fds(&mut command, &request.attached_fds);
         command
             .args(&request.command[1..index])
             .arg(script)
@@ -169,6 +176,14 @@ impl WrappedSandboxCommand {
         let (program, args) = request
             .program_and_args()
             .context("missing program for process spawn")?;
+        let mut attachments;
+        let inherited_fds = if !request.attached_fds.is_empty() {
+            attachments = options.inherited_fds.as_slice().to_vec();
+            attachments.extend_from_slice(&request.attached_fds);
+            codex_utils_pty::ChildFds::Attached(&attachments)
+        } else {
+            options.inherited_fds
+        };
         spawn_process(SpawnRequest {
             program,
             args,
@@ -179,7 +194,7 @@ impl WrappedSandboxCommand {
             windows_sandbox,
             tty: options.tty,
             stdin_open: options.stdin_open,
-            inherited_fds: options.inherited_fds,
+            inherited_fds,
         })
         .await
     }
@@ -209,6 +224,8 @@ impl WrappedSandboxCommand {
         })?;
         let mut command = Command::new(program);
         #[cfg(unix)]
+        codex_utils_pty::attach_fds(&mut command, &request.attached_fds);
+        #[cfg(unix)]
         if let Some(arg0) = &request.arg0 {
             use std::os::unix::process::CommandExt;
             command.arg0(arg0);
@@ -230,7 +247,57 @@ pub(crate) enum SandboxOperation {
     InheritedTerminal {
         allow_unix_sockets: Vec<AbsolutePathBuf>,
     },
-    FileSystemHelper,
+    FileSystemHelper(Arc<Mutex<HelperPolicyCache>>),
+}
+
+type HelperPolicyCache = LruCache<HelperPolicyKey, FileSystemSandboxPolicy>;
+
+/// Only the lexical expansion is reusable. Environment binding, runtime grants,
+/// aliases and platform enforcement must see the current executor on every request.
+#[derive(Eq)]
+pub(crate) struct HelperPolicyKey {
+    source: FileSystemSandboxPolicy,
+    roots: Vec<AbsolutePathBuf>,
+}
+
+impl PartialEq for HelperPolicyKey {
+    fn eq(&self, other: &Self) -> bool {
+        // PathUri equality folds Windows case. Preserve the exact spelling for
+        // case-sensitive directories and for validation of incoming path URIs.
+        self.source == other.source
+            && self
+                .roots
+                .iter()
+                .map(|p| p.as_os_str())
+                .eq(other.roots.iter().map(|p| p.as_os_str()))
+            && self
+                .source
+                .entries
+                .iter()
+                .zip(&other.source.entries)
+                .all(|(a, b)| match (&a.path, &b.path) {
+                    (FileSystemPath::Path { path: a }, FileSystemPath::Path { path: b }) => {
+                        a.encoded_path() == b.encoded_path()
+                    }
+                    _ => true,
+                })
+    }
+}
+
+impl Hash for HelperPolicyKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.source.hash(state);
+        // Match the spelling-sensitive comparisons in PartialEq.
+        for entry in &self.source.entries {
+            if let FileSystemPath::Path { path } = &entry.path {
+                path.encoded_path().hash(state);
+            }
+        }
+        self.roots.len().hash(state);
+        for root in &self.roots {
+            root.as_os_str().hash(state);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -255,7 +322,7 @@ impl PreparedLaunchPolicy {
         operation: &SandboxOperation,
         runtime_readable_paths: &[AbsolutePathBuf],
     ) -> io::Result<Self> {
-        let is_file_system_helper = matches!(operation, SandboxOperation::FileSystemHelper);
+        let is_file_system_helper = matches!(operation, SandboxOperation::FileSystemHelper(_));
         let policy_cwd = request.sandbox_policy_cwd;
         let roots = request.workspace_roots;
         #[cfg(unix)]
@@ -310,13 +377,27 @@ impl PreparedLaunchPolicy {
             .map(|root| native_path(root, "sandbox workspace root"))
             .collect::<io::Result<Vec<_>>>()?;
         let (file_system, network) = permissions.to_runtime_permissions();
-        for entry in &file_system.entries {
-            if let FileSystemPath::Path { path } = &entry.path {
-                native_path(path, "sandbox permission path")?;
+        let expand = |policy: FileSystemSandboxPolicy| -> io::Result<FileSystemSandboxPolicy> {
+            for entry in &policy.entries {
+                if let FileSystemPath::Path { path } = &entry.path {
+                    native_path(path, "sandbox permission path")?;
+                }
             }
-        }
-        let mut file_system =
-            file_system.materialize_project_roots_with_workspace_roots(&workspace_roots);
+            Ok(policy.materialize_project_roots_with_workspace_roots(&workspace_roots))
+        };
+        let mut file_system = if let SandboxOperation::FileSystemHelper(cache) = operation {
+            let key = HelperPolicyKey {
+                source: file_system,
+                roots: workspace_roots.clone(),
+            };
+            cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .try_get_or_insert_with_key(key, |key| expand(key.source.clone()))?
+                .clone()
+        } else {
+            expand(file_system)?
+        };
         // Freeze the materialized rules before testing whether trusted helper paths need a read grant.
         let linux_binding = bind(&mut file_system.entries)?;
         let permissions = if is_file_system_helper {

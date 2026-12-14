@@ -15,6 +15,7 @@ pub use precomputed_exports::generate_types;
 pub use protocol::common::*;
 pub use protocol::event_mapping::*;
 pub use protocol::item_builders::*;
+pub use protocol::live_thread_projection::*;
 pub use protocol::thread_history::*;
 pub use protocol::thread_history_projection::*;
 pub use protocol::v1::ApplyPatchApprovalParams;
@@ -53,6 +54,7 @@ pub use schema_fixtures::write_schema_fixtures;
 pub use schema_fixtures::write_schema_fixtures_with_options;
 pub use turn_metadata_extractors::FORMAT as TURN_METADATA_FORMAT;
 pub use turn_metadata_extractors::extract as extract_turn_metadata;
+pub use turn_metadata_extractors::file_edits::FilePatch;
 
 #[cfg(not(test))]
 pub(crate) use codex_app_server_protocol_noop_macros::JsonSchema;

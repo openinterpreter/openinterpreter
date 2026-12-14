@@ -108,7 +108,9 @@ mod command_exec;
 mod config_layer;
 mod plugin_mcp_launch;
 mod startup_config;
+pub use request_processors::account_processor::LogoutOutcome;
 pub use startup_config::StartupConfigArgs;
+pub use startup_config::logout_cli_account;
 pub use startup_config::print_startup_config;
 
 mod config_manager;
@@ -146,6 +148,7 @@ mod request_serialization;
 mod server_request_error;
 mod skills_watcher;
 mod startup_warnings;
+mod thread_image_references;
 mod thread_sample;
 mod thread_state;
 mod thread_status;
@@ -603,6 +606,14 @@ pub async fn run_main_with_transport_options(
         AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false)
             .await
             .map_err(std::io::Error::other)?;
+    if config
+        .features
+        .enabled(codex_features::Feature::ChatgptAccountSwitching)
+    {
+        auth_manager
+            .saved_account_policy()
+            .set_enabled(/*enabled*/ true);
+    }
     config_manager
         .update_managed_config_loader(auth_manager.clone(), &config)
         .await;
@@ -1213,6 +1224,7 @@ pub async fn run_main_with_transport_options(
                                 let Some(session) = connections.remove(&connection_id) else {
                                     continue;
                                 };
+                                session.disconnect.cancel();
                                 let stdio_closed = session.origin == ConnectionOrigin::Stdio;
                                 session.rpc_gate.close().await;
                                 let outbound_closed = outbound_control_tx

@@ -165,9 +165,10 @@ impl ChatWidget {
         if self.has_misalignment_policy_violation() {
             return (false, None);
         }
-        self.empty_state_animation.borrow_mut().dismiss();
+        self.dismiss_turn_welcome(/*replay_kind*/ None);
         if !self.app_event_tx.view_focused()
             || self.input_queue.rate_limit_recovery_pending
+            || (self.daybreak_refresh_pending && !self.turn_lifecycle.agent_turn_running)
             || self.pending_image_submission.is_some()
             || self.safety_recourse.is_some()
         {
@@ -235,6 +236,19 @@ impl ChatWidget {
             && user_message.local_images.is_empty()
             && user_message.remote_image_urls.is_empty()
         {
+            return (false, None);
+        }
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && user_message
+                .mention_bindings
+                .iter()
+                .any(|binding| codex_core_plugins::remote::is_cloud_skill_uri(&binding.path))
+        {
+            self.add_error_message("Remove the Cloud skill or send this prompt in Cloud.".into());
+            self.restore_user_message_to_composer(user_message_for_restore(
+                user_message,
+                &history_record,
+            ));
             return (false, None);
         }
         if (!user_message.local_images.is_empty() || !user_message.remote_image_urls.is_empty())
@@ -328,6 +342,7 @@ impl ChatWidget {
             ),
             UserMessageSource::SafetyRecourse => (CloudSubmissionIntent::UseKnownTurn, source),
         };
+        let mut selected_app_ids = HashSet::new();
         if !text.is_empty() {
             let mut wire_elements = app_server_text_elements(&text_elements);
             let use_link = |binding: &MentionBinding| {
@@ -341,9 +356,14 @@ impl ChatWidget {
                     &mut wire_elements,
                     &mention_bindings,
                     |binding, _| {
-                        use_link(binding)
-                            .then(|| crate::mention_codec::format_plugin_mention_link(binding))
-                            .flatten()
+                        if !use_link(binding) {
+                            return None;
+                        }
+                        let link = crate::mention_codec::format_cloud_mention_link(binding)?;
+                        if let Some(id) = binding.path.strip_prefix("app://") {
+                            selected_app_ids.insert(id.to_string());
+                        }
+                        Some(link)
                     },
                 )
             } else {
@@ -372,7 +392,9 @@ impl ChatWidget {
         let mut selected_skill_paths = HashSet::new();
         let mut selected_plugin_ids: HashSet<String> = HashSet::new();
 
-        if let Some(skills) = self.bottom_pane.skills() {
+        if self.thread_params_mode != crate::ThreadParamsMode::Cloud
+            && let Some(skills) = self.bottom_pane.skills()
+        {
             skill_names_lower = skills
                 .iter()
                 .map(|skill| skill.name.to_ascii_lowercase())
@@ -442,7 +464,6 @@ impl ChatWidget {
             }
         }
 
-        let mut selected_app_ids: HashSet<String> = HashSet::new();
         if let Some(apps) = self.connectors_for_mentions() {
             for binding in &mention_bindings {
                 let Some(app_id) = binding
@@ -586,6 +607,9 @@ impl ChatWidget {
         self.dismiss_backend_banner_for_new_turn();
         self.note_realtime_typed_input(&submitted_message.text);
         if render_in_history {
+            // Pin the submitted selection, including a staged Cloud effort, before TurnStarted.
+            self.turn_lifecycle.persistent_turn =
+                self.selected_model_and_effort().1 == Some(ReasoningEffortConfig::Persistent);
             self.input_queue.user_turn_pending_start = true;
             self.input_queue.pending_user_message_client_id = Some(client_user_message_id.clone());
             self.input_queue.pending_user_message_history_record = Some(history_record.clone());
@@ -622,7 +646,7 @@ impl ChatWidget {
                 Some(text) => (text.as_str(), &[][..]),
                 None => (text.as_str(), elements),
             };
-            self.append_message_history_entry(encode_history_mentions_at_elements(
+            let mut entry = encode_history_mentions_at_elements(
                 text,
                 &encoded_mentions,
                 elements,
@@ -631,7 +655,14 @@ impl ChatWidget {
                 } else {
                     HistoryMentionMode::Standard
                 },
-            ));
+            );
+            // Cross-session history only stores text. Escape literal commands on recall.
+            if matches!(history_record, UserMessageHistoryRecord::UserMessageText)
+                && crate::bottom_pane::slash_commands::is_goal_prompt(text)
+            {
+                entry.insert(0, ' ');
+            }
+            self.append_message_history_entry(entry);
         }
 
         if let Some(pending_steer) = pending_steer {

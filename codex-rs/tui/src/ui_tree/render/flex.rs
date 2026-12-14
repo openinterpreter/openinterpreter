@@ -1,7 +1,7 @@
 //! Size and place flex items in terminal cells. Each wrapped band distributes its
 //! own free space. Cross-axis stretch uses intrinsic heights before viewport clipping.
 
-use super::AvailableWidth;
+use super::Constraints;
 use super::Fragment;
 use super::Height;
 use super::NodeKind;
@@ -30,7 +30,7 @@ fn vertical_space<'a>(
     end
 }
 
-fn row_background_width(width: AvailableWidth, props: &RowProps) -> usize {
+fn row_background_width(width: Constraints<'_>, props: &RowProps) -> usize {
     if width.fill_background && props.background.is_some() {
         width.cells.min(width.visible)
     } else {
@@ -42,12 +42,12 @@ pub(super) fn column<'a>(
     children: &'a [PreparedNode],
     gap: u64,
     spacers: usize,
-    width: AvailableWidth,
+    width: Constraints<'_>,
     limit: usize,
     visit: &mut Visit<'a, '_>,
 ) -> usize {
     let mut growth = Shares::new(width.height.extra(), spacers);
-    let width = AvailableWidth {
+    let width = Constraints {
         height: width.height.with_extra(/*extra*/ 0),
         ..width
     };
@@ -76,7 +76,7 @@ pub(super) fn row<'a>(
     children: &'a [PreparedNode],
     props: &RowProps,
     paint: &'a RowPaint,
-    width: AvailableWidth,
+    width: Constraints<'_>,
     limit: usize,
     visit: &mut Visit<'a, '_>,
 ) -> usize {
@@ -116,7 +116,7 @@ pub(super) fn row<'a>(
                 break;
             }
         }
-        let width = AvailableWidth {
+        let width = Constraints {
             height: width.height.with_extra(growth.take()),
             ..width
         };
@@ -167,7 +167,7 @@ impl Shares {
 
 fn layout_band<'a>(
     children: &'a [PreparedNode],
-    width: AvailableWidth,
+    width: Constraints<'_>,
     limit: usize,
     props: &RowProps,
     spare: usize,
@@ -176,46 +176,32 @@ fn layout_band<'a>(
 ) -> usize {
     let bounded = |cells: u64| cells.min((width.cells + 1) as u64) as usize;
     let gap = bounded(props.gap);
-    // Flex growth consumes free space before justification, separately on each band.
-    let spacers = children
+    let items: Vec<_> = children
         .iter()
-        .filter(|c| matches!(c.kind, NodeKind::Spacer))
-        .count();
-    let growth = if spacers > 0 { spare } else { 0 };
-    let spare = spare - growth;
+        .map(|child| child.sizing(width.cells))
+        .collect();
+    let spacers = items.iter().filter(|item| item.grow > 0).count();
+    let gaps = children.len().saturating_sub(1);
+    let slots =
+        super::allocate::allocate(&items, width.cells.saturating_sub(gap * gaps), width.cells);
+    let spare = if spacers > 0 { 0 } else { spare };
     let (leading, between) = match props.justify.unwrap_or_default() {
         RowJustify::Start => (0, 0),
         RowJustify::Center => (spare / 2, 0),
         RowJustify::End => (spare, 0),
         RowJustify::Between => (0, spare),
     };
-    let gaps = children.len().saturating_sub(1);
     let between = if gaps == 0 { 0 } else { between };
     let mut gap_shares = Shares::new(between, gaps);
-    let mut spacer_shares = Shares::new(growth, spacers);
-    let mut reserved = children
-        .iter()
-        .map(|c| bounded(c.widths.minimum))
-        .sum::<usize>()
-        + gap * gaps
-        + between;
     let mut offset = leading;
     let aligned =
         spacers == 0 && matches!(props.justify, Some(RowJustify::Center | RowJustify::End));
     let background_width = row_background_width(width, props);
     let painted_gap = background_width > 0 || paint.gap.inline_code;
     let suppress_blank = (aligned || width.in_aligned_row) && !painted_gap;
-    let placements = children.iter().map(move |child| {
-        let minimum = bounded(child.widths.minimum);
-        reserved -= minimum;
-        let available = if matches!(child.kind, NodeKind::Spacer) {
-            spacer_shares.take()
-        } else {
-            bounded(child.widths.preferred)
-                .min(width.cells.saturating_sub(offset + reserved))
-                .max(minimum)
-        };
-        let child_width = AvailableWidth {
+    let placements = children.iter().zip(&slots).map(move |(child, &available)| {
+        let child_width = Constraints {
+            pass: width.pass,
             cells: available.min(width.cells),
             visible: width.visible.saturating_sub(offset),
             in_aligned_row: width.in_aligned_row || aligned,
@@ -225,7 +211,6 @@ fn layout_band<'a>(
         let placement = (offset, available, child, child_width);
         let next_gap = gap + gap_shares.take();
         offset += available + next_gap;
-        reserved = reserved.saturating_sub(next_gap);
         placement
     });
     let intrinsic = |cap| {
@@ -257,6 +242,12 @@ fn layout_band<'a>(
     let visible_band_height = band_height.min(width.height.spacing_limit(limit));
     let mut lines = Vec::new();
     for (i, (offset, available, child, mut child_width)) in placements.enumerate() {
+        #[cfg(test)]
+        width
+            .pass
+            .trace
+            .borrow_mut()
+            .place(child, offset, available);
         let mut place = |y: usize, part: Fragment<'a>| {
             if y >= lines.len() {
                 lines.resize_with(y + 1, || (0, suppress_blank.then(Vec::new)));

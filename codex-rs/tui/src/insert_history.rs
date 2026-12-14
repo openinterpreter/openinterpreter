@@ -1074,61 +1074,86 @@ mod tests {
     }
 
     #[test]
-    fn vt100_prompt_keeps_text_element_accent_without_a_terminal_palette() {
+    fn vt100_prompt_keeps_text_element_accent_with_known_or_missing_palette() {
         use crate::history_cell::HistoryCell;
         use crate::history_cell::new_user_prompt;
         use codex_protocol::user_input::TextElement;
 
-        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
-            let message = "[Image #1] details";
-            let element = TextElement::new((0..10).into(), Some("[Image #1]".into()));
-            let lines = new_user_prompt(message.into(), vec![element], vec![], vec![])
-                .display_hyperlink_lines(/*width*/ 30);
-            for policy in [
-                HistoryLineWrapPolicy::PreWrap,
-                HistoryLineWrapPolicy::Terminal,
-            ] {
-                let (rows, _) =
-                    wrap_history_hyperlink_lines(&lines[1..2], /*wrap_width*/ 30, policy);
-                let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
-                write_history_line(&mut backend, &rows[0], /*wrap_width*/ 30).unwrap();
-                let screen = backend.vt100().screen();
-                let element = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
-                let plain = screen.cell(/*row*/ 0, /*col*/ 13).unwrap();
-                assert_ne!(element.fgcolor(), plain.fgcolor());
-                assert_eq!(element.bgcolor(), plain.bgcolor());
-            }
-        });
+        for colors in [
+            None,
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            }),
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (238, 238, 238),
+                bg: (16, 16, 16),
+            }),
+        ] {
+            crate::terminal_palette::with_test_default_colors(colors, || {
+                let message = "[Image #1] details";
+                let element = TextElement::new((0..10).into(), Some("[Image #1]".into()));
+                let lines = new_user_prompt(message.into(), vec![element], vec![], vec![])
+                    .display_hyperlink_lines(/*width*/ 30);
+                for policy in [
+                    HistoryLineWrapPolicy::PreWrap,
+                    HistoryLineWrapPolicy::Terminal,
+                ] {
+                    let (rows, _) =
+                        wrap_history_hyperlink_lines(&lines[1..2], /*wrap_width*/ 30, policy);
+                    let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
+                    write_history_line(&mut backend, &rows[0], /*wrap_width*/ 30).unwrap();
+                    let screen = backend.vt100().screen();
+                    let element = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+                    let plain = screen.cell(/*row*/ 0, /*col*/ 13).unwrap();
+                    assert_ne!(element.fgcolor(), plain.fgcolor());
+                    assert_eq!(element.bgcolor(), plain.bgcolor());
+                }
+            });
+        }
     }
 
     #[test]
-    fn vt100_async_reply_keeps_inline_code_color_without_a_terminal_palette() {
+    fn vt100_async_reply_keeps_inline_code_color_with_known_or_missing_palette() {
         use crate::async_question_reply::AsyncQuestionReply;
         use crate::history_cell::HistoryCell;
         use crate::history_cell::new_user_prompt;
 
-        crate::terminal_palette::with_test_default_colors(/*colors*/ None, || {
-            let answer = "Use `main`";
-            let reply = AsyncQuestionReply {
-                question_item_id: "ask".into(),
-                question: "Which branch?".into(),
-                answer: answer.into(),
-            };
-            let lines = new_user_prompt(answer.into(), vec![], vec![], vec![])
-                .with_async_replies(vec![reply], std::path::Path::new("."))
-                .display_hyperlink_lines(/*width*/ 30);
-            let row = lines
-                .iter()
-                .find(|row| row.line.to_string().contains("Use main"))
-                .unwrap();
-            let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
-            write_history_line(&mut backend, row, /*wrap_width*/ 30).unwrap();
-            let screen = backend.vt100().screen();
-            let plain = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
-            let code = screen.cell(/*row*/ 0, /*col*/ 6).unwrap();
-            assert_eq!(plain.fgcolor(), vt100::Color::Rgb(238, 238, 238));
-            assert_ne!(code.fgcolor(), plain.fgcolor());
-        });
+        for colors in [
+            None,
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            }),
+            Some(crate::terminal_probe::DefaultColors {
+                fg: (238, 238, 238),
+                bg: (16, 16, 16),
+            }),
+        ] {
+            crate::terminal_palette::with_test_default_colors(colors, || {
+                let answer = "Use `main`";
+                let reply = AsyncQuestionReply {
+                    question_item_id: "ask".into(),
+                    question: "Which branch?".into(),
+                    answer: answer.into(),
+                };
+                let lines = new_user_prompt(answer.into(), vec![], vec![], vec![])
+                    .with_async_replies(vec![reply], std::path::Path::new("."))
+                    .display_hyperlink_lines(/*width*/ 30);
+                let row = lines
+                    .iter()
+                    .find(|row| row.line.to_string().contains("Use main"))
+                    .unwrap();
+                let mut backend = VT100Backend::new(/*width*/ 30, /*height*/ 1);
+                write_history_line(&mut backend, row, /*wrap_width*/ 30).unwrap();
+                let screen = backend.vt100().screen();
+                let plain = screen.cell(/*row*/ 0, /*col*/ 2).unwrap();
+                let code = screen.cell(/*row*/ 0, /*col*/ 6).unwrap();
+                let (r, g, b) = colors.map_or((238, 238, 238), |colors| colors.fg);
+                assert_eq!(plain.fgcolor(), vt100::Color::Rgb(r, g, b));
+                assert_ne!(code.fgcolor(), plain.fgcolor());
+            });
+        }
     }
 
     #[test]
@@ -1147,10 +1172,16 @@ mod tests {
             StreamController::new(Some(usize::from(width) - 2), cwd, HistoryRenderMode::Rich);
         stream.push("افتح `--file.rs` ثم ش");
         stream.push("غل Codex 123 (مَرْحَبًا)");
-        let preview = stream.current_tail_lines();
-        let tail = StreamingAgentTailCell::new(preview, stream.tail_starts_stream());
-        let mut live = tail.display_hyperlink_lines(width);
-        bidi::paint_rows(&mut live, width.into());
+        let live_last_line = |stream: &StreamController| {
+            let preview = stream.current_tail_lines();
+            let tail = StreamingAgentTailCell::new(preview, stream.tail_starts_stream());
+            let mut live = tail.display_hyperlink_lines(width);
+            bidi::paint_rows(&mut live, width.into());
+            live.last().unwrap().line.to_string()
+        };
+        let live_paragraph = live_last_line(&stream);
+        stream.push("\n\n### اكتب شرح Google Gemini هنا");
+        let live_heading = live_last_line(&stream);
         let (committed, source) = stream.finalize();
         let finalized = AgentMarkdownCell::new(source.unwrap(), cwd);
         let question = "مرحبا https://example.org/?a=1&b=2#help";
@@ -1180,10 +1211,10 @@ mod tests {
             .rows(/*start*/ 0, width)
             .filter(|row| !row.trim().is_empty())
             .collect::<Vec<_>>();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[1], rows[2]);
-        assert_eq!(live[0].line.to_string(), rows[1]);
-        insta::assert_snapshot!(rows[..2].join("\n"));
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[1..3], rows[3..]);
+        assert_eq!([live_paragraph, live_heading], rows[1..3]);
+        insta::assert_snapshot!(rows[..3].join("\n"));
     }
 
     #[test]

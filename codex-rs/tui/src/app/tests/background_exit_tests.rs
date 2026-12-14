@@ -146,27 +146,40 @@ async fn external_writer_view_preserves_draft_from_keys_and_paste() -> Result<()
 }
 
 #[tokio::test]
-async fn external_writer_view_opens_agents_with_left() -> Result<()> {
-    for offline in [false, true] {
+async fn external_writer_view_opens_agents_with_left_and_vim_h() -> Result<()> {
+    for (offline, key) in [
+        (false, KeyCode::Left),
+        (true, KeyCode::Left),
+        (false, KeyCode::Char('h')),
+        (true, KeyCode::Char('h')),
+    ] {
         let (mut app, _, _) = make_test_app_with_channels().await;
         app.app_server_target = AppServerTarget::Remote {
             endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
         };
         app.chat_widget.insert_str("Retained draft");
+        if key == KeyCode::Char('h') {
+            app.chat_widget.toggle_vim_mode_and_notify();
+            // Fresh Vim widgets start in Insert, even when attachment disables the composer.
+            app.chat_widget.handle_key_event(KeyCode::Char('i').into());
+        }
         app.chat_widget.show_external_writer_thread();
         app.reconnect.offline = offline;
         let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.set_owned_screen(/*owned*/ true)?;
 
-        app.handle_tui_event(
-            &mut tui,
-            &mut app_server,
-            TuiEvent::Key(KeyCode::Left.into()),
-        )
-        .await?;
+        app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(key.into()))
+            .await?;
 
         assert!(app.agents_overview_has_focus());
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Press] {
+            let held = KeyEvent::new_with_kind(key, KeyModifiers::NONE, kind);
+            assert_eq!(
+                app.chat_widget.consume_view_transition_key_event(held),
+                key == KeyCode::Char('h')
+            );
+        }
         assert_eq!(
             app.chat_widget.composer_text_with_pending(),
             "Retained draft"
@@ -180,7 +193,7 @@ async fn external_writer_view_opens_agents_with_left() -> Result<()> {
 #[tokio::test]
 async fn external_writer_view_respects_remapped_left() -> Result<()> {
     let config: codex_config::types::TuiKeymap = toml::from_str(
-        "[global]\nopen_transcript = 'left'\n[editor]\nmove_left = 'ctrl-b'\n[list]\nmove_left = 'ctrl-h'\n",
+        "[global]\nopen_transcript = 'left'\n[editor]\nmove_left = 'ctrl-b'\n[list]\nmove_left = 'ctrl-h'\n[vim_normal]\nmove_left = ['q', 'r', 'f', 'h']\nfind_forward = []\nreplace_char = []\n",
     )?;
     let keymap = RuntimeKeymap::from_config(&config).map_err(|err| color_eyre::eyre::eyre!(err))?;
     for (offline, vim) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -198,6 +211,14 @@ async fn external_writer_view_respects_remapped_left() -> Result<()> {
         let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
 
+        let allowed = |ch| {
+            app.chat_widget
+                .blocked_thread_command_center_key_pressed(KeyCode::Char(ch).into())
+        };
+        assert_eq!(
+            ['q', 'r', 'f', 'h'].map(allowed),
+            [false, false, false, vim]
+        );
         if !offline && vim {
             insta::assert_snapshot!(render_bottom_popup(&app.chat_widget, /*width*/ 96));
         }
@@ -221,12 +242,12 @@ async fn daemon_disconnect_exit_summary_before_and_after_turn_completion() -> Re
     app.keymap.agents.stop = vec![crate::key_hint::plain(KeyCode::F(10))];
     app.chat_widget.insert_str("Hello");
     app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    let pending = app.exit_info(ExitReason::UserRequested);
+    let pending = app.exit_info(ExitReason::UserRequested).await;
     app.chat_widget.handle_server_notification(
         turn_started_notification(thread_id, "turn-1"),
         /*replay_kind*/ None,
     );
-    let mut exit_info = app.exit_info(ExitReason::UserRequested);
+    let mut exit_info = app.exit_info(ExitReason::UserRequested).await;
     assert_eq!(
         pending.format_exit_messages(/*color_enabled*/ false),
         exit_info
@@ -271,6 +292,7 @@ async fn daemon_disconnect_exit_summary_before_and_after_turn_completion() -> Re
     );
     let output = app
         .exit_info(ExitReason::UserRequested)
+        .await
         .format_exit_messages(/*color_enabled*/ false)
         .join("\n")
         .replace(&thread_id.to_string(), "THREAD_ID");
@@ -286,6 +308,7 @@ async fn daemon_disconnect_exit_summary_before_and_after_turn_completion() -> Re
         .await?;
     let lines = app
         .exit_info(ExitReason::UserRequested)
+        .await
         .format_exit_messages(/*color_enabled*/ false);
     assert!(
         lines
@@ -310,7 +333,9 @@ async fn remote_disconnect_exit_summary_does_not_require_a_local_rollout_or_prin
         thread_id,
         test_path_buf("/tmp/project"),
     ));
-    let exit_info = app.exit_info(ExitReason::Fatal("connection lost".to_string()));
+    let exit_info = app
+        .exit_info(ExitReason::Fatal("connection lost".to_string()))
+        .await;
     let lines = exit_info.format_exit_messages(/*color_enabled*/ false);
     let command = shlex::split(&lines[2]).unwrap();
     assert_eq!(
@@ -328,7 +353,7 @@ async fn embedded_exit_keeps_the_session_summary() {
     let (mut app, _, _) = make_test_app_with_channels().await;
     let thread_id = prepare_local_daemon_thread(&mut app).unwrap();
     app.app_server_target = AppServerTarget::Embedded;
-    let mut exit_info = app.exit_info(ExitReason::UserRequested);
+    let mut exit_info = app.exit_info(ExitReason::UserRequested).await;
     exit_info.token_usage = TokenUsage {
         output_tokens: 2,
         total_tokens: 2,
@@ -624,6 +649,7 @@ async fn exit_interrupts_before_requesting_shutdown() -> Result<()> {
     assert_matches!(reason, ExitReason::TurnInterrupted);
     let output = app
         .exit_info(reason)
+        .await
         .format_exit_messages(/*color_enabled*/ false)
         .join("\n")
         .replace(&thread_id.to_string(), "THREAD_ID");
@@ -639,7 +665,7 @@ async fn daemon_ctrl_c_closes_running_side_thread_and_returns_to_parent() -> Res
         prepare_background_exit_test(&app, &mut app_event_rx, &mut op_rx).await?;
     let started = app_server.start_thread(&app.config).await?;
     let parent_thread_id = started.session.thread_id;
-    app.primary_thread_id = Some(parent_thread_id);
+    app.bind_task_root(parent_thread_id);
     app.threads
         .side_threads
         .insert(side_thread_id, SideThreadState::new(parent_thread_id));

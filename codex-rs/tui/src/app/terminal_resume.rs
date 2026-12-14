@@ -152,10 +152,11 @@ impl Reporter {
         self.eligible = false;
     }
 
-    pub(super) fn update_from_app(&mut self, app: &super::App, writer: &mut impl Write) {
+    pub(super) async fn update_from_app(&mut self, app: &super::App, writer: &mut impl Write) {
         let mut grants = Vec::new();
-        let parent = app.terminal_resume_candidate().and_then(|parent| {
-            grants.push(WriteAccess::for_session(parent)?);
+        let candidate = app.terminal_resume_candidate().await;
+        let parent = candidate.and_then(|(parent, mut running)| {
+            grants.push(WriteAccess::for_session(&parent)?);
             // A side chat can have wider write access than its parent.
             for id in app.threads.side_threads.keys() {
                 let channel = app.threads.thread_event_channels.get(id)?;
@@ -163,7 +164,14 @@ impl Reporter {
                     return None;
                 }
                 let store = channel.store.try_lock().ok()?;
+                running |= store.active_turn_id().is_some();
                 grants.push(WriteAccess::for_session(store.session.as_ref()?)?);
+            }
+            // A running turn can still write to roots removed from the next turn.
+            // Only keep an existing registration with unchanged grants.
+            let registered = self.reported.as_ref().map(|(id, _)| *id);
+            if running && (self.grants != grants || registered != Some(parent.thread_id)) {
+                return None;
             }
             Some(parent)
         });
@@ -171,7 +179,11 @@ impl Reporter {
             self.grants = grants;
             self.invalidate();
         }
-        self.update(parent, app.chat_widget.has_persistable_activity(), writer);
+        self.update(
+            parent.as_deref(),
+            app.chat_widget.has_persistable_activity(),
+            writer,
+        );
     }
 
     fn update(

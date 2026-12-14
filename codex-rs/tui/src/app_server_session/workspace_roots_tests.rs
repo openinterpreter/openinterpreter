@@ -36,7 +36,7 @@ async fn thread_start_preserves_foreign_workspace_and_writable_roots() -> Result
         "sandbox": { "type": "workspaceWrite", "writableRoots": [writable] }
     }))?;
     let path_uri = |text: &str| PathUri::try_from(LegacyAppPathString::from_string(text));
-    let started = started_thread_from_start_response(
+    let (started, _) = started_thread_from_start_response(
         response,
         &crate::test_support::client_settings(&config),
         &config,
@@ -118,7 +118,13 @@ stream_max_retries = 0
                     })
                     .build()
                     .await?;
+                let requirements = client_home.path().join("requirements.toml");
+                std::fs::write(&requirements, r#"auto_review.ignore_rules = ["gpt-5.2"]"#)?;
                 let client_config = ConfigBuilder::default()
+                    .loader_overrides(codex_config::LoaderOverrides {
+                        system_requirements_path: Some(requirements),
+                        ..codex_config::LoaderOverrides::without_managed_config_for_tests()
+                    })
                     .codex_home(client_home.path().to_path_buf())
                     .harness_overrides(ConfigOverrides {
                         cwd: Some(client_home.path().to_path_buf()),
@@ -199,6 +205,11 @@ stream_max_retries = 0
                     .await?;
                 assert_eq!(forked.session.runtime_workspace_roots, expected_uris);
 
+                let error = app_server.fork_thread_with_permission_mode(
+                    &local_settings, client_config.clone(), thread_id, ForkPermissionMode::Launch(Default::default())
+                ).await.expect_err("server honors prefix rules for the protected model");
+                assert!(error.to_string().contains("did not confirm"));
+
                 // Existing tasks may retain roots that are no longer in the server defaults.
                 let config_path = server_home.path().join("config.toml");
                 let updated_config = std::fs::read_to_string(&config_path)?.replace(
@@ -207,13 +218,28 @@ stream_max_retries = 0
                 );
                 std::fs::write(config_path, updated_config)?;
                 let mut session_config = chat.config_ref().clone();
+                // Navigation has left a launch directory that belongs to a different thread.
+                app_server.remote_cwd_override = Some(client_home.path().to_path_buf());
+                let error = app_server
+                    .fork_thread_with_permission_mode(
+                        &local_settings,
+                        client_config.clone(),
+                        thread_id,
+                        ForkPermissionMode::Launch(Default::default()),
+                    )
+                    .await
+                    .expect_err("CLI fork cannot verify a different destination");
+                insta::assert_snapshot!(
+                    error.to_string(),
+                    @"Cannot verify saved permissions when forking into another directory."
+                );
                 // A foreign session has no host-local workspace roots.
                 session_config.workspace_roots.clear();
                 let forked = app_server
                     .fork_thread_at(
                         &local_settings,
                         session_config.clone(),
-                        Some(chat.session_workspace_roots()),
+                        chat.fork_parent_permissions().as_ref(),
                         thread_id,
                         /*last_turn_id*/ None,
                         /*before_turn_id*/ None,
@@ -222,17 +248,19 @@ stream_max_retries = 0
                     )
                     .await?;
                 assert_eq!(forked.session.runtime_workspace_roots, expected_uris);
+                assert_eq!(forked.session.cwd, PathUri::from_abs_path(&remote_cwd));
                 let side = app_server
                     .fork_side_thread(
                         &local_settings,
                         session_config,
-                        Some(chat.session_workspace_roots()),
+                        chat.fork_parent_permissions().as_ref(),
                         thread_id,
                         /*selected_profile*/ None,
                         crate::app_server_session::SideChatStorage::Temporary,
                     )
                     .await?;
                 assert_eq!(side.session.runtime_workspace_roots, expected_uris);
+                assert_eq!(side.session.cwd, PathUri::from_abs_path(&remote_cwd));
 
                 app_server.remote_cwd_override = None;
                 let started = app_server.start_thread(&client_config).await?;
@@ -248,7 +276,7 @@ stream_max_retries = 0
                 let added = client_config.cwd.join(if cfg!(unix) { "shared\tfiles" } else { "shared files" });
                 std::fs::create_dir(added.as_path())?;
                 choices.additional_dirs = vec![added.to_path_buf()];
-                let selected = app_server.start_thread_with_environment(
+                let (selected, _) = app_server.start_thread_with_environment(
                     crate::session_start::SessionStartConfig {
                         local_settings: &local_settings,
                         config: &server_config,
@@ -279,17 +307,40 @@ stream_max_retries = 0
 }
 
 #[tokio::test]
-async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Result<()> {
+async fn embedded_lifecycle_requests_preserve_constrained_profile_and_workspace_roots() -> Result<()>
+{
     let home = tempfile::tempdir()?;
+    let requirements = home.path().join("requirements.toml");
+    std::fs::write(
+        &requirements,
+        r#"allowed_sandbox_modes = ["read-only", "workspace-write"]"#,
+    )?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+default_permissions = "dev"
+approval_policy = "on-request"
+[permissions.dev.filesystem]
+":root" = "write"
+":workspace_roots" = "deny"
+"#,
+    )?;
+    let overrides = ConfigOverrides {
+        default_permissions: Some("dev".into()),
+        additional_writable_roots: vec![home.path().to_path_buf()],
+        ..Default::default()
+    };
     let config = ConfigBuilder::default()
         .codex_home(home.path().to_path_buf())
-        .harness_overrides(ConfigOverrides {
-            additional_writable_roots: vec![home.path().to_path_buf()],
-            ..Default::default()
+        .loader_overrides(codex_config::LoaderOverrides {
+            system_requirements_path: Some(requirements),
+            ..codex_config::LoaderOverrides::without_managed_config_for_tests()
         })
+        .harness_overrides(overrides.clone())
         .build()
         .await?;
     let expected = Some(LegacyAppPathString::from_abs_paths(&config.workspace_roots));
+    assert_eq!(config.permissions.active_permission_profile(), None);
     let thread_id = ThreadId::new();
     let start = thread_start_params_from_config(
         crate::app_server_session::LaunchOverrides::for_session(
@@ -311,7 +362,7 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,
         ResumeModelSettings::RestoreFromThread,
-        crate::resume_permissions::ResumePermissions::CURRENT_CONFIG,
+        crate::resume_permissions::ResumePermissions::from_overrides(&config, &overrides),
     );
     let fork = thread_fork_params_from_config(
         crate::app_server_session::LaunchOverrides::for_session(
@@ -323,13 +374,20 @@ async fn embedded_lifecycle_requests_preserve_explicit_workspace_roots() -> Resu
         ThreadParamsMode::Embedded,
         /*remote_cwd_override*/ None,
     );
+    for (sandbox, permissions) in [
+        (start.sandbox, start.permissions),
+        (resume.sandbox, resume.permissions),
+        (fork.sandbox, fork.permissions),
+    ] {
+        assert_eq!((sandbox, permissions.as_deref()), (None, Some("dev")));
+    }
     assert_eq!(
         [
             start.runtime_workspace_roots,
             resume.runtime_workspace_roots,
             fork.runtime_workspace_roots
         ],
-        [expected.clone(), expected.clone(), expected]
+        [expected.clone(), None, expected]
     );
     Ok(())
 }

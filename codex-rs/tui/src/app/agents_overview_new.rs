@@ -20,7 +20,7 @@ impl Drop for PendingWorktree {
         if let Some(checkout) = &self.checkout {
             let result = dunce::canonicalize(&checkout.root)
                 .map_err(anyhow::Error::from)
-                .and_then(|root| self.manager.remove(&checkout.source_cwd, &root));
+                .and_then(|root| self.manager.remove(&checkout.source_root, &root));
             if let Err(error) = result {
                 tracing::error!(path = %checkout.root.display(), %error, "Could not remove unclaimed worktree");
             }
@@ -59,6 +59,7 @@ impl App {
                     StartupDraftSessionAction::NewWhileRunning,
                 ))
             });
+        draft.command_center = self.draft_command_center(tui, /*name*/ None);
         draft.apply_settings(
             &self.local_settings,
             cwd.as_deref()
@@ -83,7 +84,11 @@ impl App {
             self.chat_widget.restore_startup_draft(draft.take_draft());
         } else {
             // Retain edits if setup fails so retrying `n` does not lose the draft.
+            if let Some(center) = &mut draft.command_center {
+                center.cancel_start();
+            }
             draft.flush_pending_events(tui).await?;
+            draft.command_center = None;
             self.agents_overview.new_session_draft = Some(draft);
         }
         tui.frame_requester().schedule_frame();
@@ -157,6 +162,24 @@ impl App {
             self.preferred_cloud_environment(&local_settings, app_server),
         )
         .await;
+        // Destination consent can wait for input. Recheck the source just before thread/start.
+        if let Some((_, checkout)) = &managed_worktree {
+            let reason = match self
+                .worktree_source_is_untrusted(&checkout.source_cwd)
+                .await
+            {
+                Ok(false) => None,
+                Ok(true) => Some(
+                    "Cannot continue into the new worktree because source configuration changed."
+                        .to_string(),
+                ),
+                Err(error) => Some(format!("{error:#}")),
+            };
+            if let Some(reason) = reason {
+                self.agents_overview_retained_worktree_error(checkout, /*title*/ None, reason);
+                return Ok(AppRunControl::Continue);
+            }
+        }
         let cloud_start = match &saved_environment {
             Some(environment) => {
                 crate::app_server_session::CloudThreadStart::Saved(environment.id.clone())
@@ -181,7 +204,14 @@ impl App {
             )),
         )
         .await;
-        let started = match result {
+        let result = match result {
+            Ok((started, thread)) => self
+                .accept_primary_session(app_server, Ok(started))
+                .await
+                .map(|started| (started, thread)),
+            Err(error) => Err(error),
+        };
+        let (started, thread) = match result {
             Ok(started) => started,
             Err(error) => {
                 let (title, message) = if matches!(
@@ -233,8 +263,6 @@ impl App {
                 return Ok(AppRunControl::Continue);
             }
         }
-        self.backend_registry
-            .register_started(app_server.backend_id(), &started)?;
         self.threads
             .overview
             .blank_sessions
@@ -269,7 +297,7 @@ impl App {
             }
         } else if self.agents_overview.workspace.is_open() {
             self.focus_workspace_composer(tui);
-            self.repaint_agents_overview();
+            self.show_started_task(thread_id, *thread);
         }
         Ok(control)
     }
@@ -347,7 +375,11 @@ impl App {
                     })
                     .map(|checkout| PendingWorktree {
                         manager,
-                        checkout: Some(checkout),
+                        // Recheck the same trust key as before Git canonicalized the source.
+                        checkout: Some(codex_worktree::ManagedWorktree {
+                            source_cwd: config.cwd.into_path_buf(),
+                            ..checkout
+                        }),
                     })
                     .map_err(|error| error.to_string())
             })

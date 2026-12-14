@@ -1,7 +1,9 @@
+use codex_api::SEARCH_MCP_CONNECTOR_ID;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::ModelProviderError;
 use codex_app_server_protocol::SandboxPolicy;
 use codex_arg0::Arg0DispatchPaths;
+use codex_cloud_config::configured_discovery_url;
 use codex_cloud_config::managed_config_bundle_loader;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::ConfigLayerStack;
@@ -14,6 +16,8 @@ use codex_config::apply_default_gcp_auth;
 use codex_config::config_toml::ConfigToml;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::load_managed_requirements_state;
+use codex_connectors::AppToolPolicyEvaluator;
+use codex_connectors::AppToolPolicyInput;
 use codex_core::GuardianPolicyLoader;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
@@ -23,6 +27,7 @@ use codex_exec_server::LOCAL_FS;
 use codex_features::feature_for_key;
 use codex_login::AuthManager;
 use codex_login::default_client::set_default_client_residency_requirement;
+use codex_model_provider::DEFAULT_CHATGPT_BASE_URL;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
 use codex_model_provider_info::GCP_PROVIDER_ID;
@@ -30,6 +35,7 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_model_provider_info::built_in_model_providers;
 use codex_model_provider_info::merge_configured_model_providers;
+use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
@@ -43,6 +49,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use toml::Value as TomlValue;
@@ -58,8 +66,12 @@ pub(crate) struct ConfigManager {
     codex_home: PathBuf,
     cli_overrides: Arc<RwLock<Vec<(String, TomlValue)>>>,
     runtime_feature_enablement: Arc<RwLock<BTreeMap<String, bool>>>,
+    user_config_reload: Arc<Mutex<UserConfigReload>>,
+    /// Serialize policy publication and its retry decision across config and account changes.
+    pub(crate) guardian_refresh: Arc<tokio::sync::Semaphore>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
+    device_url: Arc<OnceLock<Option<String>>>,
     cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
     arg0_paths: Arg0DispatchPaths,
     mcp_launch_cwds: Arc<McpLaunchCwds>,
@@ -70,6 +82,16 @@ pub(crate) struct ConfigManager {
     network_policy_snapshot: Arc<RwLock<Option<Arc<ApplicationPolicySnapshot>>>>,
     /// Captured before config loading so a reload also revokes pending startups.
     mcp_ema_cancellation: Arc<Mutex<EmaCancellationRoots>>,
+}
+
+/// Progress of the latest user config reload on the global config queue.
+#[derive(Default)]
+pub(crate) struct UserConfigReload {
+    /// Advance before a full reload so in-flight starts retain the previous generation.
+    pub(crate) generation: u64,
+    /// A cancelled reload must be retried even if all threads have already published.
+    pub(crate) completed: bool,
+    pub(crate) guardian_refresh_pending: bool,
 }
 
 #[derive(Default)]
@@ -86,6 +108,7 @@ pub(crate) struct StartupConfig {
 
 /// Local auth authority and the cloud-backed configuration loaded with it.
 pub(crate) struct CloudStartupConfig {
+    pub(crate) auth: Arc<AuthManager>,
     pub(crate) bootstrap: Config,
     pub(crate) config: std::io::Result<Config>,
 }
@@ -118,8 +141,11 @@ impl ConfigManager {
             codex_home,
             cli_overrides: Arc::new(RwLock::new(cli_overrides)),
             runtime_feature_enablement: Arc::new(RwLock::new(BTreeMap::new())),
+            user_config_reload: Arc::default(),
+            guardian_refresh: Arc::new(tokio::sync::Semaphore::new(/*permits*/ 1)),
             loader_overrides,
             strict_config,
+            device_url: Arc::default(),
             cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
             arg0_paths,
             mcp_launch_cwds: Arc::default(),
@@ -214,14 +240,23 @@ impl ConfigManager {
             .unwrap_or_default()
     }
 
-    pub(crate) fn extend_runtime_feature_enablement<I>(&self, enablement: I) -> Result<(), ()>
+    pub(crate) fn user_config_reload(&self) -> MutexGuard<'_, UserConfigReload> {
+        self.user_config_reload
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn extend_runtime_feature_enablement<I>(&self, enablement: I) -> Result<bool, ()>
     where
         I: IntoIterator<Item = (String, bool)>,
     {
         let mut runtime_feature_enablement =
             self.runtime_feature_enablement.write().map_err(|_| ())?;
-        runtime_feature_enablement.extend(enablement);
-        Ok(())
+        let mut changed = false;
+        for (name, enabled) in enablement {
+            changed |= runtime_feature_enablement.insert(name, enabled) != Some(enabled);
+        }
+        Ok(changed)
     }
 
     pub(crate) async fn update_managed_config_loader(
@@ -255,7 +290,7 @@ impl ConfigManager {
         }
         let loader = managed_config_bundle_loader(
             auth_manager,
-            config.chatgpt_base_url.clone(),
+            self.device_discovery_url(config),
             self.codex_home.clone(),
             config
                 .http_client_factory()
@@ -271,6 +306,12 @@ impl ConfigManager {
             warn!("failed to update cloud config bundle loader");
         }
         self.revoke_mcp_ema();
+    }
+
+    fn device_discovery_url(&self, config: &Config) -> Option<String> {
+        self.device_url
+            .get_or_init(|| configured_discovery_url(&config.config_layer_stack).map(str::to_owned))
+            .clone()
     }
 
     pub(crate) fn clear_chatgpt_config_loader(&self) {
@@ -313,6 +354,47 @@ impl ConfigManager {
         .await
     }
 
+    /// Resolve the selected user's enterprise credential without changing the active policy.
+    pub(crate) async fn load_account_logout_config(
+        &self,
+        manager: &Arc<AuthManager>,
+        inactive: Option<codex_login::CodexAuth>,
+        config: &Config,
+    ) -> std::io::Result<Config> {
+        let Some(auth) = inactive else {
+            self.update_managed_config_loader(Arc::clone(manager), config)
+                .await;
+            return self.load_latest_config(/*fallback_cwd*/ None).await;
+        };
+        let current = self.current_managed_config_loader();
+        let loader = if current.config_server().is_some() {
+            current
+        } else {
+            codex_cloud_config::saved_account_config_bundle_loader(
+                auth,
+                self.device_discovery_url(config),
+                config
+                    .http_client_factory()
+                    .with_network_policy(self.local_network_policy.policy()),
+            )
+        };
+        self.non_project_config_builder()
+            .cloud_config_bundle(loader)
+            .build()
+            .await
+    }
+
+    fn non_project_config_builder(&self) -> ConfigBuilder {
+        ConfigBuilder::default()
+            .codex_home(self.codex_home.clone())
+            .cli_overrides(self.current_cli_overrides())
+            .loader_overrides(self.loader_overrides.clone())
+            .strict_config(self.strict_config)
+            .fallback_cwd(Some(self.codex_home.clone()))
+            .thread_config_loader(Arc::clone(&self.thread_config_loader))
+            .without_project_context()
+    }
+
     /// Loads system, user, and runtime settings without discovering a project
     /// from the app-server process's working directory.
     pub(crate) async fn load_non_project_config(&self) -> std::io::Result<Config> {
@@ -325,17 +407,12 @@ impl ConfigManager {
         &self,
         provider_id: Option<&str>,
     ) -> std::io::Result<Config> {
+        let generation = self.user_config_reload().generation;
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let policy_load = self.refresh_application_network_policy().await?;
-        let mut config = ConfigBuilder::default()
-            .codex_home(self.codex_home.clone())
-            .cli_overrides(self.current_cli_overrides())
-            .loader_overrides(self.loader_overrides.clone())
-            .strict_config(self.strict_config)
-            .fallback_cwd(Some(self.codex_home.clone()))
+        let mut config = self
+            .non_project_config_builder()
             .cloud_config_bundle(policy_load.cloud_config.clone())
-            .thread_config_loader(Arc::clone(&self.thread_config_loader))
-            .without_project_context()
             .harness_overrides(ConfigOverrides {
                 model_provider: provider_id.map(str::to_owned),
                 ..Default::default()
@@ -350,7 +427,7 @@ impl ConfigManager {
         self.check_application_policy_load(&policy_load)?;
         self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_process_settings(&mut config);
+        self.apply_process_settings(&mut config, generation);
         config.config_layer_stack = config
             .config_layer_stack
             .with_mcp_ema_cancellation(mcp_ema_cancellation);
@@ -362,6 +439,7 @@ impl ConfigManager {
         session_layers: &ConfigLayerStack,
         cwd: &Path,
     ) -> std::io::Result<Config> {
+        let generation = self.user_config_reload().generation;
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let codex_home = AbsolutePathBuf::from_absolute_path(&self.codex_home)?;
         let layers = self
@@ -376,7 +454,7 @@ impl ConfigManager {
         .await?;
         self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_process_settings(&mut config);
+        self.apply_process_settings(&mut config, generation);
         config.config_layer_stack = config
             .config_layer_stack
             .with_mcp_ema_cancellation(mcp_ema_cancellation);
@@ -389,6 +467,7 @@ impl ConfigManager {
         session_layers: &ConfigLayerStack,
         cwd: &Path,
     ) -> std::io::Result<Config> {
+        let generation = self.user_config_reload().generation;
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let mut manager = self.clone();
         manager.thread_config_loader = Arc::new(codex_config::NoopThreadConfigLoader);
@@ -405,7 +484,7 @@ impl ConfigManager {
         .await?;
         self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_process_settings(&mut config);
+        self.apply_process_settings(&mut config, generation);
         config.config_layer_stack = config
             .config_layer_stack
             .with_mcp_ema_cancellation(mcp_ema_cancellation);
@@ -523,10 +602,31 @@ impl ConfigManager {
             AuthManager::shared_from_config(&bootstrap, /*enable_codex_api_key_env*/ false)
                 .await
                 .map_err(std::io::Error::other)?;
-        self.update_managed_config_loader_with_resolution(auth, &bootstrap, previous)
+        self.update_managed_config_loader_with_resolution(Arc::clone(&auth), &bootstrap, previous)
             .await;
         let config = self.load_latest_config(cwd).await;
-        Ok(CloudStartupConfig { bootstrap, config })
+        Ok(CloudStartupConfig {
+            bootstrap,
+            config,
+            auth,
+        })
+    }
+
+    /// Keep workspace-defined providers available during startup. Only the discovery
+    /// URL needs to come from the device's own settings.
+    pub(crate) async fn load_embedded_startup_config(
+        &self,
+        cwd: &AbsolutePathBuf,
+    ) -> std::io::Result<Config> {
+        let startup = self.load_startup_config(Some(cwd.to_path_buf())).await?;
+        let loader = self.current_managed_config_loader();
+        if !startup.used_defaults && loader.config_server().is_none() {
+            let probe = self.startup_probe();
+            let local = probe.load_config_layers(Some(cwd.clone())).await?;
+            self.device_url
+                .get_or_init(|| configured_discovery_url(&local).map(str::to_owned));
+        }
+        Ok(startup.config)
     }
 
     /// Installs local policy before cloud access; failed policy loads block traffic while
@@ -557,6 +657,7 @@ impl ConfigManager {
     }
 
     pub(crate) async fn load_default_config(&self) -> std::io::Result<Config> {
+        let generation = self.user_config_reload().generation;
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let mut loader_overrides = self.loader_overrides.clone();
         loader_overrides.ignore_user_config = true;
@@ -573,7 +674,7 @@ impl ConfigManager {
             .await?;
         self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_process_settings(&mut config);
+        self.apply_process_settings(&mut config, generation);
         config.config_layer_stack = config
             .config_layer_stack
             .with_mcp_ema_cancellation(mcp_ema_cancellation);
@@ -794,6 +895,7 @@ impl ConfigManager {
             &ConfigLayerStack,
         ) -> std::io::Result<()>,
     ) -> std::io::Result<Config> {
+        let generation = self.user_config_reload().generation;
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
         let policy_load = self.refresh_application_network_policy().await?;
         let mut request_overrides = request_overrides.unwrap_or_default();
@@ -829,10 +931,13 @@ impl ConfigManager {
         self.check_application_policy_load(&policy_load)?;
         self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
-        self.apply_process_settings(&mut config);
+        self.apply_process_settings(&mut config, generation);
         config.config_layer_stack = config
             .config_layer_stack
             .with_mcp_ema_cancellation(mcp_ema_cancellation);
+        if config.use_search_mcp == Some(true) && !supports_search_mcp(&config) {
+            config.use_search_mcp = Some(false);
+        }
         Ok(config)
     }
 
@@ -866,7 +971,7 @@ impl ConfigManager {
         Ok(layers)
     }
 
-    fn apply_runtime_feature_enablement(&self, config: &mut Config) {
+    pub(crate) fn apply_runtime_feature_enablement(&self, config: &mut Config) {
         apply_runtime_feature_enablement(config, &self.current_runtime_feature_enablement());
     }
 
@@ -893,7 +998,8 @@ impl ConfigManager {
         );
     }
 
-    fn apply_process_settings(&self, config: &mut Config) {
+    fn apply_process_settings(&self, config: &mut Config, generation: u64) {
+        config.config_layer_stack.user_config_generation = generation;
         config.codex_self_exe = self.arg0_paths.codex_self_exe.clone();
         config.codex_linux_sandbox_exe = self.arg0_paths.codex_linux_sandbox_exe.clone();
         config.mcp_launch_cwds = Arc::clone(&self.mcp_launch_cwds);
@@ -926,6 +1032,36 @@ impl ConfigManager {
             CloudConfigBundleLoader::default(),
         )
     }
+}
+
+/// Use the resolved thread settings for start, resume and fork. Core still
+/// checks Apps availability and search policy on each turn.
+fn supports_search_mcp(config: &Config) -> bool {
+    if config.model_provider_id != OPENAI_PROVIDER_ID
+        || config.chatgpt_base_url.trim_end_matches('/')
+            != DEFAULT_CHATGPT_BASE_URL.trim_end_matches('/')
+        || config.web_search_mode.value() == WebSearchMode::Disabled
+    {
+        return false;
+    }
+
+    // MCP carries domain filters, but cannot represent these native options.
+    if config.web_search_config.as_ref().is_some_and(|search| {
+        search.user_location.is_some() || search.search_context_size.is_some()
+    }) {
+        return false;
+    }
+
+    AppToolPolicyEvaluator::new(&config.config_layer_stack)
+        .policy(AppToolPolicyInput {
+            connector_id: Some(SEARCH_MCP_CONNECTOR_ID),
+            tool_name: "search_service.web_run",
+            tool_title: Some("web_run"),
+            link_id: None,
+            destructive_hint: Some(false),
+            open_world_hint: Some(true),
+        })
+        .enabled
 }
 
 impl GuardianPolicyLoader for ConfigManager {

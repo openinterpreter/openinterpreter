@@ -235,6 +235,19 @@ fn bundled_chat_entries_do_not_replace_openai_or_responses_defaults() {
 }
 
 #[test]
+fn bundled_local_provider_retains_saved_model_selections() {
+    let providers = built_in_model_providers(None);
+    let local = &providers["local"];
+    assert_eq!(local.wire_api, WireApi::Chat);
+    assert_eq!(local.base_url.as_deref(), Some("http://127.0.0.1:17654/v1"));
+    assert!(!local.requires_openai_auth);
+    assert!(local.validate().is_ok());
+    let entry = local.bundled_compat_catalog().expect("local metadata");
+    assert_eq!(entry.id, "local");
+    assert_eq!(entry.models.len(), 5);
+}
+
+#[test]
 fn bundled_messages_selects_messages_and_direct_key_header_only_on_the_exact_origin() {
     let providers = built_in_model_providers(None);
     let anthropic = &providers["anthropic"];
@@ -297,6 +310,62 @@ fn explicitly_configured_chat_endpoint_takes_precedence_over_bundled_default() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn compat_endpoints_are_checked_at_config_and_before_send() {
+    for wire_api in [WireApi::Chat, WireApi::Messages] {
+        for (url, allowed) in [
+            ("https://gateway.example.test/v1", true),
+            ("http://localhost:8000/v1", true),
+            ("http://127.0.0.1:8000/v1", true),
+            ("http://[::1]:8000/v1", true),
+            ("http://192.168.1.20:8000/v1", false),
+            ("http://vllm:8000/v1", false),
+            ("http://gateway.example.test/v1", false),
+            ("https://user:secret@gateway.example.test/v1", false),
+            ("https://gateway.example.test/v1#frag", false),
+            ("https://gateway.example.test/v1?key=secret", false),
+            ("http://localhost:8000/v1?key=secret", false),
+        ] {
+            let provider = ModelProviderInfo {
+                name: "Test gateway".to_string(),
+                base_url: Some(url.to_string()),
+                wire_api,
+                ..ModelProviderInfo::default()
+            };
+            for result in [provider.validate(), validate_compat_base_url(url)] {
+                assert_eq!(result.is_ok(), allowed, "{wire_api}: {url}");
+                if let Err(message) = result {
+                    assert!(!message.contains("secret"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn bundled_id_responses_override_cannot_request_ambient_openai_auth() {
+    let mut gateway = ModelProviderInfo {
+        name: "Responses gateway".to_string(),
+        base_url: Some("https://gateway.example.test/v1".to_string()),
+        requires_openai_auth: true,
+        ..ModelProviderInfo::default()
+    };
+    assert_eq!(gateway.wire_api, WireApi::Responses);
+    let merge = |provider| {
+        merge_configured_model_providers(
+            built_in_model_providers(None),
+            HashMap::from([("openrouter".to_string(), provider)]),
+        )
+    };
+    assert_eq!(
+        merge(gateway.clone()).unwrap_err(),
+        "model_providers.openrouter must use its own provider credentials"
+    );
+    gateway.requires_openai_auth = false;
+    gateway.env_key = Some("TEST_GATEWAY_KEY".to_string());
+    assert_eq!(merge(gateway.clone()).unwrap()["openrouter"], gateway);
 }
 
 #[test]
@@ -1199,5 +1268,60 @@ fn cyber_access_program_capability_uses_provider_identity_and_explicit_overrides
                 toml::from_str(&toml::to_string(&provider).unwrap()).unwrap();
             assert_eq!(round_trip, provider);
         }
+    }
+}
+
+#[test]
+fn openai_provider_version_header_uses_compatibility_profile() {
+    let expected = codex_product_info::parse_package_compatibility_version(
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    for (base_url, auth_mode) in [
+        (None, None),
+        (None, Some(AuthMode::Chatgpt)),
+        (Some("https://api.openai.com/v1"), None),
+        (Some("https://chatgpt.com/backend-api/codex"), None),
+    ] {
+        let info = ModelProviderInfo::create_openai_provider(base_url.map(str::to_owned));
+        let mut provider = info.to_api_provider(auth_mode).unwrap();
+        assert!(!provider.headers.contains_key("version"));
+        info.apply_default_openai_compatibility_version(&provider.base_url, &mut provider.headers);
+        assert_eq!(provider.headers["version"], expected.as_str());
+    }
+    let parts: Vec<u64> = expected
+        .split('.')
+        .map(|part| part.parse::<u64>().expect("numeric version component"))
+        .collect();
+    assert!(parts >= vec![0, 177, 1]);
+}
+
+#[test]
+fn openai_provider_version_header_is_not_forwarded_to_custom_base() {
+    for base_url in [
+        "https://inference.example/v1",
+        "https://api.openai.com.example/v1",
+        "https://api.openai.com:8443/v1",
+        "http://api.openai.com/v1",
+        "https://api.openai.com@inference.example/v1",
+        "https://chatgpt.com/unrelated",
+    ] {
+        let info = ModelProviderInfo::create_openai_provider(Some(base_url.to_owned()));
+        let mut provider = info.to_api_provider(Some(AuthMode::Chatgpt)).unwrap();
+        info.apply_default_openai_compatibility_version(&provider.base_url, &mut provider.headers);
+        assert_eq!(provider.base_url, base_url);
+        assert!(!provider.headers.contains_key("version"), "{base_url}");
+    }
+}
+
+#[test]
+fn openai_provider_version_header_preserves_explicit_configuration() {
+    for base_url in ["https://inference.example/v1", "https://api.openai.com/v1"] {
+        let mut info = ModelProviderInfo::create_openai_provider(Some(base_url.to_owned()));
+        info.http_headers = Some([("Version".to_owned(), "explicit".into())].into());
+        let mut provider = info.to_api_provider(None).unwrap();
+        info.apply_default_openai_compatibility_version(&provider.base_url, &mut provider.headers);
+        assert_eq!(provider.headers["version"], "explicit");
     }
 }

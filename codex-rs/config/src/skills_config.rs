@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 
 use crate::ConfigLayerSource;
 use crate::ConfigLayerStack;
+pub use codex_protocol::openai_models::SkillCatalogLayout;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use schemars::JsonSchema;
@@ -39,6 +40,10 @@ pub struct ScopedSkillsConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SkillsConfig {
+    /// Override the model's skills catalog layout. Defaults to legacy if neither specifies a layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_layout: Option<SkillCatalogLayout>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundled: Option<BundledSkillsConfig>,
 

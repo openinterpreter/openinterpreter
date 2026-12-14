@@ -3,6 +3,7 @@
 use super::*;
 use crate::app_server_session::ResumeModelSettings;
 use crate::backend_id::BackendId;
+use crate::backend_id::ThreadKey;
 use crate::chatwidget::ReadOnlyThread;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadStatus;
@@ -16,8 +17,8 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub(super) fn key(self) -> (BackendId, ThreadId) {
-        (self.backend_id, self.child)
+    pub(super) fn key(self) -> ThreadKey {
+        self.backend_id.thread(self.child)
     }
 }
 
@@ -40,8 +41,7 @@ pub(super) enum SelectionMode {
 
 pub(super) struct Selection {
     pub(super) mode: SelectionMode,
-    pub(super) cached_session: Option<ThreadSessionState>,
-    pub(super) pending_profile_on_unavailable_thread: bool,
+    pub(super) reattaching: bool,
 }
 
 #[derive(Debug)]
@@ -314,7 +314,7 @@ impl App {
         let live = self
             .install_thread_attachment(server, child, attachment, ChannelMode::Reuse(updates))
             .await;
-        if self.threads.agent_navigation.get(&child).is_none() {
+        if self.agents().get(&child).is_none() {
             self.upsert_agent_picker_thread(
                 child, /*agent_nickname*/ None, /*agent_role*/ None, is_closed,
             );
@@ -332,8 +332,7 @@ impl App {
                 } else {
                     SelectionMode::ReplayOnly
                 },
-                cached_session: None,
-                pending_profile_on_unavailable_thread: false,
+                reattaching: live,
             },
         )
         .await
