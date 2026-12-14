@@ -19,9 +19,12 @@ use codex_api::anthropic::AnthropicOutputConfig;
 use codex_api::anthropic::AnthropicOutputFormat;
 use codex_api::anthropic::AnthropicTextBlock;
 use codex_api::anthropic::AnthropicTool;
+use codex_api::anthropic::AnthropicToolResultBlock;
 use codex_api::anthropic::AnthropicToolResultContent;
 use codex_client::HttpTransport;
 use codex_client::RequestTelemetry;
+use codex_protocol::models::FunctionCallOutputContentItem;
+use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
 use serde_json::Value;
 use serde_json::json;
@@ -117,14 +120,17 @@ fn messages_request(
                 let id = message
                     .tool_call_id
                     .ok_or_else(|| invalid("Messages tool result lacks a call ID"))?;
-                let text = match message.content {
-                    None => String::new(),
-                    Some(Value::String(text)) => text,
-                    Some(value) => value.to_string(),
+                let content = match message.tool_output_items {
+                    Some(items) => tool_result_blocks(items),
+                    None => AnthropicToolResultContent::Text(match message.content {
+                        None => String::new(),
+                        Some(Value::String(text)) => text,
+                        Some(value) => value.to_string(),
+                    }),
                 };
                 blocks.push(AnthropicContentBlock::ToolResult {
                     tool_use_id: id,
-                    content: AnthropicToolResultContent::Text(text),
+                    content,
                     is_error: None,
                     cache_control: None,
                 });
@@ -248,24 +254,12 @@ fn append_content(
                         push_text(blocks, text.to_string());
                     }
                     Some("image_url") => {
-                        let (media, data) = part
+                        let source = part
                             .pointer("/image_url/url")
                             .and_then(Value::as_str)
-                            .and_then(|url| url.strip_prefix("data:"))
-                            .and_then(|url| url.split_once(";base64,"))
-                            .filter(|(media, data)| {
-                                matches!(
-                                    *media,
-                                    "image/jpeg" | "image/png" | "image/gif" | "image/webp"
-                                ) && !data.is_empty()
-                            })
+                            .and_then(inline_image_source)
                             .ok_or_else(|| invalid("Messages requires an inline base64 image"))?;
-                        blocks.push(AnthropicContentBlock::Image {
-                            source: AnthropicImageSource::base64(
-                                media.to_string(),
-                                data.to_string(),
-                            ),
-                        });
+                        blocks.push(AnthropicContentBlock::Image { source });
                     }
                     _ => return Err(invalid("unsupported Messages attachment type")),
                 }
@@ -274,6 +268,55 @@ fn append_content(
         Some(_) => return Err(invalid("unsupported Messages content")),
     }
     Ok(())
+}
+
+/// Structured tool output becomes Messages tool-result blocks: text stays text
+/// and inline images become `image` blocks with a base64 source, never JSON text.
+fn tool_result_blocks(items: Vec<FunctionCallOutputContentItem>) -> AnthropicToolResultContent {
+    let blocks: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| match item {
+            FunctionCallOutputContentItem::InputText { text } => {
+                Some(AnthropicToolResultBlock::Text {
+                    text,
+                    cache_control: None,
+                })
+            }
+            FunctionCallOutputContentItem::InputImage { image, .. } => Some(
+                match image {
+                    ImageReference::Inline { image_url } => inline_image_source(&image_url),
+                    ImageReference::File { .. } => None,
+                }
+                .map(|source| AnthropicToolResultBlock::Image { source })
+                .unwrap_or_else(|| AnthropicToolResultBlock::Text {
+                    text: "[image omitted: not an inline JPEG, PNG, GIF or WebP image]".to_string(),
+                    cache_control: None,
+                }),
+            ),
+            FunctionCallOutputContentItem::InputAudio { .. } => {
+                Some(AnthropicToolResultBlock::Text {
+                    text: "[audio omitted: not supported by this provider]".to_string(),
+                    cache_control: None,
+                })
+            }
+            // Provider-encrypted content is only readable by the provider that produced it.
+            FunctionCallOutputContentItem::EncryptedContent { .. } => None,
+        })
+        .collect();
+    if blocks.is_empty() {
+        AnthropicToolResultContent::Text(String::new())
+    } else {
+        AnthropicToolResultContent::Blocks(blocks)
+    }
+}
+
+fn inline_image_source(url: &str) -> Option<AnthropicImageSource> {
+    let (media, data) = url.strip_prefix("data:")?.split_once(";base64,")?;
+    (matches!(
+        media,
+        "image/jpeg" | "image/png" | "image/gif" | "image/webp"
+    ) && !data.is_empty())
+    .then(|| AnthropicImageSource::base64(media.to_string(), data.to_string()))
 }
 
 fn decode_tool_arguments(arguments: &str) -> Result<Value, ApiError> {
@@ -352,6 +395,7 @@ mod tests {
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            tool_output_items: None,
         }
     }
 
@@ -434,6 +478,63 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn tool_output_images_become_image_blocks_not_json_text() {
+        let items = vec![
+            FunctionCallOutputContentItem::InputText {
+                text: "screenshot".to_string(),
+            },
+            FunctionCallOutputContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,iVBORw0KGgo=".to_string(),
+                },
+                detail: None,
+            },
+            FunctionCallOutputContentItem::InputImage {
+                image: ImageReference::File {
+                    file_id: "file_other_provider".to_string(),
+                },
+                detail: None,
+            },
+        ];
+        let mut assistant = message("assistant", None);
+        assistant.tool_calls = Some(vec![ChatToolCall {
+            id: "toolu_1".to_string(),
+            type_: "function".to_string(),
+            function: ChatFunctionCall {
+                name: "tools__lookup".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]);
+        let mut result = message("tool", Some(json!("[{\"type\":\"input_text\"}]")));
+        result.tool_call_id = Some("toolu_1".to_string());
+        result.tool_output_items = Some(items);
+        let body = messages_request(
+            request(vec![
+                message("user", Some(json!("look"))),
+                assistant,
+                result,
+            ]),
+            "",
+            32_000,
+        )
+        .expect("valid Messages request");
+        let body = serde_json::to_value(body).expect("serializable request");
+        let tool_result = &body["messages"][2]["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(
+            tool_result["content"],
+            json!([
+                {"type": "text", "text": "screenshot"},
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="
+                }},
+                {"type": "text", "text": "[image omitted: not an inline JPEG, PNG, GIF or WebP image]"},
+            ])
+        );
+        assert!(!body.to_string().contains("input_image"));
     }
 
     #[test]

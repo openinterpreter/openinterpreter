@@ -33,3 +33,24 @@ fn capability_overrides_preserve_unspecified_provider_defaults() {
         );
     }
 }
+
+#[test]
+fn compatibility_wires_do_not_offer_hosted_tools() {
+    for wire_api in [WireApi::Chat, WireApi::Messages] {
+        let provider = create_model_provider(
+            ModelProviderInfo {
+                name: "Compat".to_string(),
+                base_url: Some("http://vllm:8000/v1".to_string()),
+                wire_api,
+                ..Default::default()
+            },
+            /*auth_manager*/ None,
+        );
+        let capabilities = provider.capabilities();
+        assert!(!capabilities.web_search, "{wire_api}");
+        assert!(!capabilities.image_generation, "{wire_api}");
+    }
+    let responses = create_model_provider(ModelProviderInfo::default(), /*auth_manager*/ None);
+    assert!(responses.capabilities().web_search);
+    assert!(responses.capabilities().image_generation);
+}

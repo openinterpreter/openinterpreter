@@ -5,6 +5,7 @@ use codex_api::TextControls;
 use codex_api::TextFormat;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::LocalShellAction;
@@ -80,6 +81,10 @@ pub(crate) struct ChatMessage {
     pub(crate) tool_calls: Option<Vec<ChatToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_call_id: Option<String>,
+    /// Structured tool output (text and images) for wires that can carry it.
+    /// Chat never serializes it: Chat tool messages keep the JSON text in `content`.
+    #[serde(skip)]
+    pub(crate) tool_output_items: Option<Vec<FunctionCallOutputContentItem>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,6 +158,7 @@ pub(crate) fn convert_request(
                     reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: None,
+                    tool_output_items: None,
                 };
                 if pending_tool_call_ids.is_empty() {
                     flush_pending_assistant(
@@ -269,6 +275,7 @@ pub(crate) fn convert_request(
                     &mut pending_tool_call_ids,
                     call_id.as_deref(),
                     tool_output_text(output),
+                    tool_output_items(output),
                 );
             }
             ResponseItem::CustomToolCallOutput {
@@ -286,6 +293,7 @@ pub(crate) fn convert_request(
                     &mut pending_tool_call_ids,
                     call_id,
                     tool_output_text(output),
+                    tool_output_items(output),
                 );
             }
             ResponseItem::ToolSearchOutput {
@@ -308,6 +316,7 @@ pub(crate) fn convert_request(
                     &mut pending_tool_call_ids,
                     &call_id,
                     tool_search_output_text(status, execution, tools),
+                    /*items*/ None,
                 );
             }
             ResponseItem::Reasoning { content, .. } => {
@@ -342,6 +351,7 @@ pub(crate) fn convert_request(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: Some(call_id),
+            tool_output_items: None,
         });
     }
     messages.append(&mut deferred_messages);
@@ -352,6 +362,7 @@ pub(crate) fn convert_request(
             reasoning_content: Some(reasoning_content),
             tool_calls: None,
             tool_call_id: None,
+            tool_output_items: None,
         });
     }
 
@@ -384,6 +395,7 @@ fn push_tool_output(
     pending_tool_call_ids: &mut Vec<String>,
     call_id: &str,
     output: String,
+    items: Option<Vec<FunctionCallOutputContentItem>>,
 ) {
     messages.push(ChatMessage {
         role: "tool".to_string(),
@@ -391,6 +403,7 @@ fn push_tool_output(
         reasoning_content: None,
         tool_calls: None,
         tool_call_id: Some(call_id.to_string()),
+        tool_output_items: items,
     });
     pending_tool_call_ids.retain(|pending_call_id| pending_call_id != call_id);
     if pending_tool_call_ids.is_empty() {
@@ -404,6 +417,7 @@ fn push_function_call_output(
     pending_tool_call_ids: &mut Vec<String>,
     call_id: Option<&str>,
     output: String,
+    items: Option<Vec<FunctionCallOutputContentItem>>,
 ) {
     if let Some(call_id) = call_id {
         push_tool_output(
@@ -412,6 +426,7 @@ fn push_function_call_output(
             pending_tool_call_ids,
             call_id,
             output,
+            items,
         );
     } else {
         messages.push(ChatMessage {
@@ -420,6 +435,7 @@ fn push_function_call_output(
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            tool_output_items: None,
         });
     }
 }
@@ -440,6 +456,7 @@ fn flush_pending_assistant(
         reasoning_content: pending_reasoning_content.take(),
         tool_calls: (!pending_tool_calls.is_empty()).then(|| std::mem::take(pending_tool_calls)),
         tool_call_id: None,
+        tool_output_items: None,
     });
 }
 
@@ -552,6 +569,12 @@ fn tool_output_text(output: &FunctionCallOutputPayload) -> String {
         .map(str::to_string)
         .or_else(|| output.content_items().map(|items| json!(items).to_string()))
         .unwrap_or_else(|| output.to_string())
+}
+
+fn tool_output_items(
+    output: &FunctionCallOutputPayload,
+) -> Option<Vec<FunctionCallOutputContentItem>> {
+    output.content_items().map(<[_]>::to_vec)
 }
 
 fn tool_search_output_text(status: &str, execution: &str, tools: &[Value]) -> String {
@@ -922,6 +945,7 @@ mod tests {
             &mut pending_tool_call_ids,
             None,
             "untracked external context".to_string(),
+            /*items*/ None,
         );
 
         assert_eq!(messages.len(), 1);
@@ -1071,6 +1095,77 @@ mod tests {
         assert_eq!(chat.messages.len(), 1);
         assert_eq!(chat.messages[0].role, "user");
         assert_eq!(chat.messages[0].content, Some(json!("keep going")));
+    }
+
+    #[test]
+    fn chat_tool_output_with_image_keeps_json_text_and_structured_items_stay_off_the_wire() {
+        let items = vec![
+            FunctionCallOutputContentItem::InputText {
+                text: "shot".to_string(),
+            },
+            FunctionCallOutputContentItem::InputImage {
+                image: ImageReference::Inline {
+                    image_url: "data:image/png;base64,AA==".to_string(),
+                },
+                detail: None,
+            },
+        ];
+        let request = ResponsesApiRequest {
+            model: "vision-model".to_string(),
+            input: vec![
+                ResponseItem::FunctionCall {
+                    encrypted_content: None,
+                    status: None,
+                    id: None,
+                    name: "view_image".to_string(),
+                    namespace: None,
+                    arguments: "{}".to_string(),
+                    call_id: "call-img".to_string(),
+                    encrypted_function_args: None,
+                    internal_chat_message_metadata_passthrough: None,
+                },
+                ResponseItem::FunctionCallOutput {
+                    id: None,
+                    call_id: Some("call-img".to_string()),
+                    name: None,
+                    namespace: None,
+                    output: FunctionCallOutputPayload::from_content_items(items.clone()),
+                    internal_chat_message_metadata_passthrough: None,
+                },
+            ],
+            tools: Some(responses_api_tools(vec![json!({
+                "type": "function",
+                "name": "view_image",
+                "description": "View an image",
+                "parameters": { "type": "object" }
+            })])),
+            tool_choice: "auto".to_string(),
+            parallel_tool_calls: true,
+            reasoning: None,
+            store: false,
+            stream: true,
+            stream_options: None,
+            include: Vec::new(),
+            service_tier: None,
+            prompt_cache_key: None,
+            prompt_cache_options: None,
+            client_metadata: None,
+            access_programs: None,
+            request_country: Default::default(),
+            text: None,
+        };
+
+        let (chat, _) = convert_request(&request).expect("request should convert");
+        let tool = chat
+            .messages
+            .iter()
+            .find(|message| message.role == "tool")
+            .expect("tool message");
+        // Chat keeps the previous fork's behaviour: the content items as JSON text.
+        assert_eq!(tool.content, Some(json!(json!(items).to_string())));
+        assert_eq!(tool.tool_output_items.as_ref(), Some(&items));
+        let wire = serde_json::to_value(tool).expect("serializable message");
+        assert!(wire.get("tool_output_items").is_none());
     }
 
     #[test]

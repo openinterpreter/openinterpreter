@@ -1,5 +1,11 @@
 //! Compatibility advertised to model discovery, independent of package branding and versioning.
 
+mod identity;
+
+pub use identity::OPEN_INTERPRETER_BRAND_ENV_VAR;
+pub use identity::Product;
+pub use identity::is_open_interpreter_argv0;
+
 // Use the Codex CLI 0.177.1 discovery profile for the Astra-capable catalog.
 // Development builds still have package version 0.0.0; newer release versions
 // must never be downgraded to the floor.

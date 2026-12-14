@@ -4922,6 +4922,10 @@ dependencies = [
 [[package]]
 name = "codex-product-info"
 version = "0.0.72"
+dependencies = [
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "codex-prompts"
@@ -5865,6 +5869,7 @@ dependencies = [
 name = "codex-utils-home-dir"
 version = "0.0.72"
 dependencies = [
+ "codex-product-info",
  "codex-utils-absolute-path",
  "dirs",
  "pretty_assertions",

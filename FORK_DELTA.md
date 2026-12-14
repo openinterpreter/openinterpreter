@@ -72,7 +72,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/codex-api/src/sse/mod.rs` | Register the additive Messages event decoder. |
 | `codex-rs/core/Cargo.toml` | Link the Chat Completions adapter and use the shared encoded-body observer type. |
 | `codex-rs/core/config.schema.json` | Document Chat and Messages and the legacy code-mode yield ceiling. |
-| `codex-rs/core/src/client.rs` | Dispatch Chat and Messages through existing request and authorization gates without using first-party workspace routing or metadata. |
+| `codex-rs/core/src/client.rs` | Dispatch Chat and Messages through existing request and authorization gates without using first-party workspace routing or metadata; apply the compatibility endpoint rule and the Messages output limit. |
 | `codex-rs/core/src/client_tests.rs` | Verify Chat and Messages HTTP dispatch and the absence of Responses-only metadata. |
 | `codex-rs/core/src/config/mod.rs` | Preserve the configured code-mode yield ceiling. |
 | `codex-rs/core/src/config/runtime_settings_tests.rs` | Load a host-shaped config with both a Chat provider and a code-mode maximum yield. |
@@ -94,7 +94,9 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/login/src/auth/default_client_tests.rs` | Verify that the Codex User-Agent advertises the compatibility profile. |
 | `codex-rs/model-provider-info/Cargo.toml` | Link the bundled provider catalogue and product compatibility profile. |
 | `codex-rs/model-provider-info/src/lib.rs` | Register Chat and Messages providers without replacing upstream defaults; scope bundled metadata and direct Messages auth to their matching endpoints; advertise the product compatibility version header. |
-| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, OpenAI provider compatibility version header, direct Messages origin and unchanged upstream defaults. |
+| `codex-rs/model-provider-info/src/model_provider_info_tests.rs` | Cover compatibility wire configuration, HTTPS or loopback-only endpoints, bundled provider credentials and local metadata, OpenAI provider compatibility version header, direct Messages origin and unchanged upstream defaults. |
+| `codex-rs/model-provider/src/capabilities.rs` | Do not offer Responses-hosted tools to Chat and Messages providers. |
+| `codex-rs/model-provider/src/capabilities_tests.rs` | Cover hosted-tool capabilities per wire. |
 | `codex-rs/model-provider/src/auth.rs` | Send explicit API keys to the direct Messages API as a sensitive x-api-key header. |
 | `codex-rs/model-provider/src/auth_tests.rs` | Test direct Messages key header precedence and sensitivity. |
 | `codex-rs/model-provider/src/models_endpoint.rs` | Apply the automatic OpenAI compatibility version only after resolving the model catalog URL. |
@@ -107,7 +109,8 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
 | `codex-rs/tui/Cargo.toml` | Link the build-time brand constants. |
 | `codex-rs/tui/src/cli.rs` | Take the product name in interactive help from the brand crate. |
-| `codex-rs/utils/home-dir/src/lib.rs` | Honor explicit INTERPRETER_HOME on retained hosts while preserving upstream default and validation. |
+| `codex-rs/utils/home-dir/Cargo.toml` | Link the product identity used for home resolution. |
+| `codex-rs/utils/home-dir/src/lib.rs` | Honor INTERPRETER_HOME; Open Interpreter defaults to ~/.openinterpreter and ignores CODEX_HOME, other builds keep upstream resolution. |
 | `scripts/codex_package/layout.py` | Stage the Open Interpreter entrypoint alias as a regular byte copy; leave upstream variants unchanged. |
 | `scripts/codex_package/targets.py` | Assemble the Open Interpreter release layout without changing either upstream variant. |
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |

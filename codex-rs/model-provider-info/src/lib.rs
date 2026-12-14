@@ -39,10 +39,12 @@ use std::sync::RwLock;
 use std::time::Duration;
 
 mod capabilities;
+mod compat_endpoint;
 mod gateway_oauth;
 mod oauth_session;
 pub use capabilities::ModelProviderCapabilities;
 pub use capabilities::RemoteCompactionSupport;
+pub use compat_endpoint::validate_compat_base_url;
 pub use gateway_oauth::GatewayOAuthConfig;
 pub use gateway_oauth::GatewayOAuthDelivery;
 pub use gateway_oauth::GatewayOAuthSettings;
@@ -428,15 +430,8 @@ other non-default provider fields are not supported"
                     self.wire_api
                 ));
             };
-            if codex_http_client::validate_endpoint_url(url, "base_url")?
-                .query()
-                .is_some()
-            {
-                return Err(format!(
-                    "{} base_url must not contain a query",
-                    self.wire_api
-                ));
-            }
+            validate_compat_base_url(url)
+                .map_err(|message| format!("{} {message}", self.wire_api))?;
             if self.requires_openai_auth
                 || self.supports_websockets
                 || self.aws.is_some()
