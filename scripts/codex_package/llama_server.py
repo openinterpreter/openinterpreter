@@ -8,15 +8,23 @@ import struct
 from .targets import TargetSpec
 
 
+# Only a separate review of promoted assets can set this. Never use a PR checksum.
+RELEASE_MANIFEST_SHA256 = None
 LLAMA_CPP_NOTICES = ("LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors")
 MUSL_NOTICE_NAME = "LICENSE-musl"
 # Zig 0.14.0 (5ad91a646a753cc3eecd8751e61cf458dadd9ac4), bundled musl 1.2.5.
 MUSL_NOTICE_SHA256 = "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+# Same Zig revision: root LICENSE and the ordered libcxx, libcxxabi, libunwind
+# LICENSE.TXT inventory emitted by the Linux producer.
+TOOLCHAIN_NOTICES = {
+    "LICENSE-zig": "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177",
+    "LICENSE-llvm": "8a5e4a6738a4cf5f0f37429ced084a0e96594e8faddb9c9b235772e2ecb8dcf0",
+}
 
 
 def llama_cpp_notices(spec: TargetSpec) -> tuple[str, ...]:
     if spec.target.endswith("-linux-musl"):
-        return (*LLAMA_CPP_NOTICES, MUSL_NOTICE_NAME)
+        return (*LLAMA_CPP_NOTICES, MUSL_NOTICE_NAME, *TOOLCHAIN_NOTICES)
     return LLAMA_CPP_NOTICES
 
 
@@ -29,6 +37,8 @@ def llama_cpp_notice_digest(path: Path) -> str:
     digest = hashlib.sha256(content).hexdigest()
     if path.name == MUSL_NOTICE_NAME and digest != MUSL_NOTICE_SHA256:
         raise RuntimeError("Pinned musl copyright SHA-256 mismatch")
+    if path.name in TOOLCHAIN_NOTICES and digest != TOOLCHAIN_NOTICES[path.name]:
+        raise RuntimeError(f"Pinned {path.name} SHA-256 mismatch")
     return digest
 
 

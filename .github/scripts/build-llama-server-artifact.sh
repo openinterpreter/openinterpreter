@@ -27,7 +27,10 @@ cmake_args=(
 case "$TARGET" in
   x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
     arch="${TARGET%%-*}"
+    export LLAMA_LINK_DIR="$build_dir"
+    link_launcher="python3;${GITHUB_WORKSPACE}/.github/scripts/llama_linux_link.py"
     cmake_args+=(
+      "-DCMAKE_CXX_LINKER_LAUNCHER=$link_launcher"
       -DCMAKE_C_COMPILER=zig -DCMAKE_C_COMPILER_ARG1=cc
       -DCMAKE_CXX_COMPILER=zig -DCMAKE_CXX_COMPILER_ARG1=c++
       -DCMAKE_C_FLAGS="-target ${arch}-linux-musl"
@@ -57,6 +60,8 @@ if ! command -v python3 >/dev/null 2>&1; then python_command=python; fi
 if [[ "$TARGET" == *-linux-musl ]]; then
   "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" collect-musl-notice \
     "${artifact_dir}/LICENSE-musl"
+  "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_server_artifacts.py" toolchain-notices \
+    "${GITHUB_WORKSPACE}/zig-notices" "$artifact_dir"
 fi
 cmake "${cmake_args[@]}"
 if [[ "$TARGET" == aarch64-pc-windows-msvc ]]; then
@@ -82,9 +87,13 @@ case "$TARGET" in
   *windows*)
     command -v llvm-strip >/dev/null || { echo 'llvm-strip is required' >&2; exit 1; }
     llvm-strip --strip-debug "$binary" ;;
-  *) strip --strip-unneeded "$binary" ;;
+  *linux-musl) ;; # Check the final link identity before stripping the staged file.
 esac
 cp "$binary" "${artifact_dir}/llama-server-${TARGET}${suffix}"
+if [[ "$TARGET" == *-linux-musl ]]; then
+  "$python_command" "${GITHUB_WORKSPACE}/.github/scripts/llama_linux_link.py" finish \
+    "${artifact_dir}/llama-server-${TARGET}"
+fi
 cp "${source_dir}/LICENSE" "${artifact_dir}/LICENSE-llama.cpp"
 cp "${source_dir}/licenses/LICENSE-jsonhpp" "${artifact_dir}/LICENSE-jsonhpp"
 cp "${source_dir}/vendor/cpp-httplib/LICENSE" "${artifact_dir}/LICENSE-httplib"

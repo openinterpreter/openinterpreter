@@ -7,11 +7,25 @@ on:
       - .github/scripts/build-llama-server-artifact.sh
       - .github/scripts/check-llama-arm64-baseline.sh
       - .github/scripts/llama_server_artifacts.py
+      - .github/scripts/llama_linux_link.py
+      - .github/actions/linux-code-sign/action.yml
       - .github/licenses/llama-server/**
       - scripts/codex_package/llama_server.py
       - scripts/codex_package/targets.py
       - scripts/codex_package/test_llama_server_artifacts.py
   workflow_dispatch:
+    inputs:
+      source:
+        description: Exact protected main commit
+        required: true
+        type: string
+      version:
+        description: Pinned upstream engine version
+        required: true
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,6 +33,12 @@ concurrency:
 
 jobs:
   build:
+    if: >-
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.repository == 'openinterpreter/openinterpreter' &&
+       github.ref == 'refs/heads/main' && github.ref_protected &&
+       inputs.source == github.sha && inputs.version == 'b12774')
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +63,20 @@ jobs:
           ref: 171527522610996f5f0acf12334e185156ca8f44 # b12774
           path: llama.cpp
           persist-credentials: false
+      - name: Check out pinned Zig and LLVM notices
+        if: runner.os == 'Linux'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: ziglang/zig
+          ref: 5ad91a646a753cc3eecd8751e61cf458dadd9ac4
+          path: zig-notices
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /LICENSE
+            /lib/libcxx/LICENSE.TXT
+            /lib/libcxxabi/LICENSE.TXT
+            /lib/libunwind/LICENSE.TXT
       - name: Prepare Linux C++ musl toolchain
         if: runner.os == 'Linux'
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -55,12 +89,15 @@ jobs:
         run: bash .github/scripts/build-llama-server-artifact.sh
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          name: llama-server-${{ matrix.target }}
+          name: attempt-${{ github.run_attempt }}-llama-server-${{ matrix.target }}
           path: dist/llama-server/${{ matrix.target }}/*
           if-no-files-found: error
 
   verify:
     needs: build
+    outputs:
+      candidate: ${{ steps.candidate.outputs.artifact-id }}
+      attempt: ${{ steps.attempt.outputs.number }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -76,29 +113,71 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: dist/llama-server
-      - name: Assemble verified six-target manifest and notices
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          find dist/llama-server -type f -name 'llama-server-*' -exec cp {} release/ \;
-          for target_dir in dist/llama-server/llama-server-*; do
-            cmp "$target_dir/LICENSE-llama.cpp" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-llama.cpp
-            cmp "$target_dir/LICENSE-jsonhpp" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp
-            cmp "$target_dir/LICENSE-httplib" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib
-            cmp "$target_dir/LICENSE-vendors" dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors
-          done
-          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-llama.cpp release/
-          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-jsonhpp release/
-          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-httplib release/
-          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-vendors release/
-          cmp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-musl \
-            dist/llama-server/llama-server-aarch64-unknown-linux-musl/LICENSE-musl
-          cp dist/llama-server/llama-server-x86_64-unknown-linux-musl/LICENSE-musl release/
-          python3 .github/scripts/llama_server_artifacts.py create release release/manifest.json
-          cd release
-          sha256sum llama-server-* LICENSE-* manifest.json > SHA256SUMS
+          pattern: attempt-${{ github.run_attempt }}-llama-server-*
+      - name: Assemble verified six-target manifest, linkage and notices
+        run: python3 .github/scripts/llama_server_artifacts.py assemble dist/llama-server release --attempt "$GITHUB_RUN_ATTEMPT"
+      - id: attempt
+        run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        id: candidate
         with:
-          name: llama-server-release-candidate
+          name: llama-server-release-candidate-${{ github.run_attempt }}
           path: release/*
           if-no-files-found: error
+
+  sign:
+    needs: verify
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      needs.verify.outputs.attempt == github.run_attempt &&
+      github.repository == 'openinterpreter/openinterpreter' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      inputs.source == github.sha && inputs.version == 'b12774'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.verify.outputs.candidate }}
+          merge-multiple: true
+          path: release
+      - name: Reconstruct and verify exact inventory before signing
+        env:
+          SOURCE: ${{ inputs.source }}
+          VERSION: ${{ inputs.version }}
+          CANDIDATE: ${{ needs.verify.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" == "$GITHUB_SHA" && "$VERSION" == b12774 ]]
+          [[ "$CANDIDATE" =~ ^[0-9]+$ ]]
+          python3 .github/scripts/llama_server_artifacts.py verify-set release
+      - uses: ./.github/actions/linux-code-sign
+        with:
+          target: manifest
+          artifacts-dir: ${{ github.workspace }}/release
+          binaries: manifest.json
+      - name: Verify manifest signature and final file set
+        run: |
+          set -euo pipefail
+          cosign verify-blob --bundle release/manifest.json.sigstore \
+            --certificate-identity 'https://github.com/openinterpreter/openinterpreter/.github/workflows/rust-release-llama-server.yml@refs/heads/main' \
+            --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' release/manifest.json
+          python3 .github/scripts/llama_server_artifacts.py verify-set release --signed
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: release/*
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: llama-server-b12774-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/*
+          if-no-files-found: error
+          compression-level: 0

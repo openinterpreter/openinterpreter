@@ -111,8 +111,14 @@ class LlamaServerArtifactTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "llama-server"
             path.write_bytes(macho("/usr/lib/libSystem.B.dylib"))
-            self.assertEqual(artifacts.macos_dependencies(path), {"/usr/lib/libSystem.B.dylib"})
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("unbounded read")):
+                self.assertEqual(artifacts.macos_dependencies(path), {"/usr/lib/libSystem.B.dylib"})
             artifacts.check_closure(path, "aarch64-apple-darwin")
+            oversized = bytearray(path.read_bytes())
+            struct.pack_into("<I", oversized, 20, 0xFFFFFFFF)
+            path.write_bytes(oversized)
+            with self.assertRaisesRegex(ValueError, "load-command table"):
+                artifacts.macos_dependencies(path)
             path.write_bytes(macho("@rpath/libggml.dylib"))
             with self.assertRaisesRegex(ValueError, "non-system dylib"):
                 artifacts.check_closure(path, "aarch64-apple-darwin")
@@ -176,13 +182,20 @@ class LlamaServerArtifactTest(unittest.TestCase):
             manifest_path = Path(directory) / "manifest.json"
             good = {"sourceTag": artifacts.SOURCE_TAG, "sourceCommit": artifacts.SOURCE_COMMIT,
                     "releaseTag": artifacts.RELEASE_TAG, "sha256": {target: "a" * 64 for target in artifacts.TARGETS},
+                    "linkage": dict.fromkeys(artifacts.linkage.LINUX, "c" * 64),
                     "notices": {**dict.fromkeys(artifacts.NOTICE_FILES, "b" * 64),
+                                **artifacts.TOOLCHAIN_NOTICES,
                                 artifacts.MUSL_NOTICE_NAME: artifacts.MUSL_NOTICE_SHA256}}
             manifest_path.write_text(json.dumps(good), encoding="utf-8")
             self.assertEqual(artifacts.load_manifest(manifest_path), good)
             for changed in (
                 {"sourceCommit": "0" * 40},
                 {"sha256": {}},
+                {"linkage": {}},
+                {"linkage": dict.fromkeys(artifacts.TARGETS, "c" * 64)},
+                {"notices": {**good["notices"], "LICENSE-zig": "0" * 64}},
+                {"notices": {**good["notices"], "LICENSE-llvm": "0" * 64}},
+                {"other": True},
                 {"notices": dict.fromkeys(artifacts.NOTICE_FILES, "b" * 64)},
                 {"notices": {**good["notices"], artifacts.MUSL_NOTICE_NAME: "0" * 64}},
             ):
@@ -349,17 +362,114 @@ class LlamaServerArtifactTest(unittest.TestCase):
                         path, hashlib.sha256(binary).hexdigest(), artifacts.TARGET_SPECS[target]
                     )
 
+    @staticmethod
+    def record(target: str) -> dict:
+        inputs = ["libc++.a(cxx.o)", "libc.a(c.o)", "libcompiler_rt.a(runtime.o)"]
+        return {
+            "target": target, "zigVersion": "0.14.0", "zigCommit": artifacts.linkage.ZIG_COMMIT,
+            "inputs": inputs, "components": artifacts.linkage.components(inputs),
+            "mapSha256": "b" * 64, "unstrippedSha256": "c" * 64,
+            "binarySha256": hashlib.sha256(target.encode()).hexdigest(),
+        }
+
+    def test_live_link_inputs_ignore_zero_size_and_discarded_sections(self) -> None:
+        header = "VMA LMA Size Align Out In Symbol"
+        rows = [
+            header,
+            "  110 110 1a 16    /cache/libc.a(c.o):(.text)",
+            "  120 120 10 16    ../libc++.a(cxx.o):(.rodata)",
+            "    0   0 10 16    libcompiler_rt.a(rt.o):(.debug_info)",
+            "  140 140  0 16    libcompiler_rt.a(rt.o):(.text)",
+        ]
+        names = artifacts.linkage.live_inputs(rows)
+        self.assertEqual(names, ["libc++.a(cxx.o)", "libc.a(c.o)"])
+        self.assertFalse(artifacts.linkage.components(names)["compiler_rt"])
+        rows.append("  140 140 a0 16    /cache/libcompiler_rt.a(rt.o):(.text)")
+        self.assertTrue(artifacts.linkage.components(artifacts.linkage.live_inputs(rows))["compiler_rt"])
+        for invalid in (rows[1:], rows + [header], rows[:2]):
+            with self.assertRaises(ValueError):
+                artifacts.linkage.components(artifacts.linkage.live_inputs(invalid))
+
+    def test_staged_map_and_server_must_match_before_strip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            artifacts.linkage.subprocess, "run"
+        ) as strip:
+            root = Path(directory)
+            target = artifacts.linkage.LINUX[0]
+            record = self.record(target)
+            del record["binarySha256"]
+            binary = root / artifacts.binary_name(target)
+            binary.write_bytes(b"substituted server")
+            link_map = root / "llama-server.map"
+            link_map.write_bytes(b"substituted map")
+            (root / "link.json").write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "map changed"):
+                artifacts.linkage.finish(root, binary, target)
+            record["mapSha256"] = artifacts.digest(link_map)
+            (root / "link.json").write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "server changed"):
+                artifacts.linkage.finish(root, binary, target)
+            strip.assert_not_called()
+
+    def test_verify_exact_set_and_final_binary_linkage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(artifacts, "check_binary"), patch.object(
+            artifacts, "llama_cpp_notice_digest", side_effect=artifacts.digest
+        ):
+            root = Path(directory)
+            for target in artifacts.TARGETS:
+                source = root / "incoming" / f"attempt-2-llama-server-{target}"
+                source.mkdir(parents=True)
+                (source / artifacts.binary_name(target)).write_bytes(target.encode())
+                for name in artifacts.llama_cpp_notices(artifacts.TARGET_SPECS[target]):
+                    (source / name).write_bytes(name.encode())
+                if target in artifacts.linkage.LINUX:
+                    (source / f"linux-linkage-{target}.json").write_text(json.dumps(self.record(target)))
+            output = root / "release"
+            with self.assertRaisesRegex(ValueError, "same attempt"):
+                artifacts.assemble(root / "incoming", output, 1)
+            artifacts.assemble(root / "incoming", output, 2)
+            artifacts.verify_set(output, signed=False)
+            sums = (output / "SHA256SUMS").read_bytes()
+            self.assertEqual(len(sums.splitlines()), 16)
+            self.assertEqual([line[66:].decode() for line in sums.splitlines()], sorted(artifacts.checksum_names()))
+            with self.assertRaises(ValueError):
+                artifacts.verify_set(output, signed=True)
+            (output / "manifest.json.sigstore").write_bytes(b"structural fixture only")
+            artifacts.verify_set(output, signed=True)
+            self.assertEqual(len(list(output.iterdir())), 18)
+            target = artifacts.linkage.LINUX[0]
+            path = output / f"linux-linkage-{target}.json"
+            original = path.read_bytes()
+            for change in ({"target": artifacts.linkage.LINUX[1]}, {"mapSha256": "invalid"},
+                           {"components": {}}, {"binarySha256": "0" * 64}, {"zigVersion": "0.13.0"}):
+                path.write_text(json.dumps(self.record(target) | change))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    artifacts.inventory(output)
+            path.write_bytes(original)
+            for name in ("SHA256SUMS", "manifest.json", "LICENSE-vendors", "unexpected"):
+                file = output / name
+                previous = file.read_bytes() if file.exists() else None
+                file.write_bytes(b"substitution")
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    artifacts.verify_set(output, signed=True)
+                if previous is not None:
+                    file.write_bytes(previous)
+
     def test_create_requires_each_binary_and_verified_notices(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for target in artifacts.TARGETS:
                 (root / artifacts.binary_name(target)).write_bytes(target.encode())
+            for target in artifacts.linkage.LINUX:
+                (root / f"linux-linkage-{target}.json").write_text(json.dumps(self.record(target)))
             for name in artifacts.NOTICE_FILES:
                 (root / name).write_text("MIT license", encoding="utf-8")
             manifest = root / "manifest.json"
             musl = root / artifacts.MUSL_NOTICE_NAME
             with (
                 patch.object(artifacts, "check_binary") as check,
+                patch.dict(artifacts.TOOLCHAIN_NOTICES, dict.fromkeys(
+                    artifacts.TOOLCHAIN_NOTICES, hashlib.sha256(b"test notice").hexdigest())),
                 patch.object(artifacts, "MUSL_NOTICE_SHA256", hashlib.sha256(b"test notice").hexdigest()),
                 patch("codex_package.llama_server.MUSL_NOTICE_SHA256", hashlib.sha256(b"test notice").hexdigest()),
             ):
@@ -370,6 +480,13 @@ class LlamaServerArtifactTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "musl copyright SHA-256"):
                         artifacts.main()
                     musl.write_bytes(b"test notice")
+                    for name in artifacts.TOOLCHAIN_NOTICES:
+                        with self.assertRaisesRegex(RuntimeError, f"Missing llama-server notice: {name}"):
+                            artifacts.main()
+                        (root / name).write_bytes(b"changed")
+                        with self.assertRaisesRegex(RuntimeError, f"Pinned {name} SHA-256"):
+                            artifacts.main()
+                        (root / name).write_bytes(b"test notice")
                     check.reset_mock()
                     artifacts.main()
                     self.assertEqual(check.call_count, 6)
@@ -407,12 +524,15 @@ class LlamaServerArtifactTest(unittest.TestCase):
         common_notice = b"Common notice"
         musl_notice = b"Bundled musl copyright"
         musl_digest = hashlib.sha256(musl_notice).hexdigest()
+        tools = dict.fromkeys(artifacts.TOOLCHAIN_NOTICES, hashlib.sha256(common_notice).hexdigest())
         manifest = json.dumps({
             "sourceTag": artifacts.SOURCE_TAG,
             "sourceCommit": artifacts.SOURCE_COMMIT,
             "releaseTag": artifacts.RELEASE_TAG,
             "sha256": dict.fromkeys(artifacts.TARGETS, "a" * 64),
+            "linkage": dict.fromkeys(artifacts.linkage.LINUX, "c" * 64),
             "notices": {
+                **tools,
                 **dict.fromkeys(artifacts.NOTICE_FILES, hashlib.sha256(common_notice).hexdigest()),
                 artifacts.MUSL_NOTICE_NAME: musl_digest,
             },
@@ -437,6 +557,10 @@ class LlamaServerArtifactTest(unittest.TestCase):
                     (dest / "manifest.json").write_bytes(manifest)
                     for name in artifacts.NOTICE_FILES:
                         (dest / name).write_bytes(common_notice)
+                    for name in tools:
+                        self.assertEqual(name in command, target in artifacts.linkage.LINUX)
+                        if name in command:
+                            (dest / name).write_bytes(common_notice)
                     if musl_contents is not None:
                         (dest / artifacts.MUSL_NOTICE_NAME).write_bytes(musl_contents)
 
@@ -445,6 +569,7 @@ class LlamaServerArtifactTest(unittest.TestCase):
                     patch.object(sys, "argv", [str(HELPER), "fetch", target]),
                     patch.object(artifacts, "RELEASE_MANIFEST_SHA256", hashlib.sha256(manifest).hexdigest()),
                     patch.object(artifacts, "MUSL_NOTICE_SHA256", musl_digest),
+                    patch.dict(artifacts.TOOLCHAIN_NOTICES, tools),
                     patch("codex_package.llama_server.MUSL_NOTICE_SHA256", musl_digest),
                     patch.object(artifacts, "check_binary"),
                     patch.object(artifacts.subprocess, "run", side_effect=download),

@@ -16,10 +16,14 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 os.environ.setdefault("CODEX_REPO_ROOT", str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import llama_linux_link as linkage  # noqa: E402
 from codex_package.llama_server import (  # noqa: E402
     LLAMA_CPP_NOTICES,
     MUSL_NOTICE_NAME,
     MUSL_NOTICE_SHA256,
+    RELEASE_MANIFEST_SHA256,
+    TOOLCHAIN_NOTICES,
     llama_cpp_notice_digest,
     llama_cpp_notices,
     verify_llama_server_input,
@@ -29,12 +33,9 @@ from codex_package.targets import HOST_RELEASE_TARGETS, TARGET_SPECS  # noqa: E4
 SOURCE_COMMIT = "171527522610996f5f0acf12334e185156ca8f44"
 SOURCE_TAG = "b12774"
 RELEASE_TAG = "llama-server-b12774-v1"
-# Set only in a reviewed consumer change after the protected tag run publishes
-# its actual release assets. A PR-build digest is not the release digest.
-RELEASE_MANIFEST_SHA256 = None
 TARGETS = frozenset(HOST_RELEASE_TARGETS.values())
 NOTICE_FILES = LLAMA_CPP_NOTICES
-ZIG_VERSION = "0.14.0"
+ZIG_VERSION = linkage.ZIG_VERSION
 MUSL_VERSION = "1.2.5"
 VENDOR_LICENSE_PATHS = (
     "vendor/cpp-httplib/LICENSE",
@@ -238,12 +239,16 @@ def read_windows_imports(read_at: Callable[[int, int, str], bytes], size: int) -
 
 def macos_dependencies(path: Path) -> set[str]:
     """Inspect thin Mach-O load commands even on the Linux manifest runner."""
-    data = path.read_bytes()
-    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
-        raise ValueError("expected thin 64-bit little-endian Mach-O")
-    commands, commands_size = struct.unpack_from("<II", data, 16)
-    if commands > 65536 or commands_size > len(data) - 32:
-        raise ValueError("invalid Mach-O load-command table")
+    with path.open("rb") as binary:
+        data = binary.read(32)
+        if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+            raise ValueError("expected thin 64-bit little-endian Mach-O")
+        commands, commands_size = struct.unpack_from("<II", data, 16)
+        if commands > 65536 or commands_size > 16 * 1024 * 1024:
+            raise ValueError("invalid Mach-O load-command table")
+        data += binary.read(commands_size)
+        if len(data) != 32 + commands_size:
+            raise ValueError("truncated Mach-O load-command table")
     cursor = 32
     end = cursor + commands_size
     dylib_commands = {0xC, 0x18, 0x1F, 0x20, 0x23}
@@ -316,20 +321,113 @@ def collect_musl_notice(lib_dir: Path, zig_version: str, destination: Path) -> N
     print(f"Zig {ZIG_VERSION} bundles musl {MUSL_VERSION}; COPYRIGHT SHA-256 {MUSL_NOTICE_SHA256}")
 
 
+def collect_toolchain_notices(source: Path, destination: Path) -> None:
+    # The Zig distribution doesn't reliably include these source licenses.
+    # Bound both the sparse source checkout and the exact distributed bytes.
+    revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True)
+    if revision.strip() != linkage.ZIG_COMMIT:
+        raise ValueError("unexpected Zig notice source")
+    shutil.copyfile(source / "LICENSE", destination / "LICENSE-zig")
+    with (destination / "LICENSE-llvm").open("wb") as out:
+        for name in ("libcxx", "libcxxabi", "libunwind"):
+            out.write(f"===== {name}/LICENSE.TXT =====\n".encode())
+            out.write((source / "lib" / name / "LICENSE.TXT").read_bytes() + b"\n")
+    for name in TOOLCHAIN_NOTICES:
+        llama_cpp_notice_digest(destination / name)
+
+
 def load_manifest(path: Path) -> dict:
     manifest = json.loads(path.read_text(encoding="utf-8"))
+    if set(manifest) != {"sourceTag", "sourceCommit", "releaseTag", "sha256", "notices", "linkage"}:
+        raise ValueError("unexpected manifest fields")
     if manifest.get("sourceTag") != SOURCE_TAG or manifest.get("sourceCommit") != SOURCE_COMMIT:
         raise ValueError("llama.cpp source revision differs from pinned build")
     if manifest.get("releaseTag") != RELEASE_TAG:
         raise ValueError("llama-server release tag differs from pinned build")
-    if set(manifest.get("sha256", {})) != TARGETS:
-        raise ValueError("manifest must cover exactly the six release targets")
-    notices = manifest.get("notices")
-    if not isinstance(notices, dict) or set(notices) != {*NOTICE_FILES, MUSL_NOTICE_NAME}:
-        raise ValueError("manifest must pin all common notices and the Linux musl notice")
-    if notices[MUSL_NOTICE_NAME] != MUSL_NOTICE_SHA256:
-        raise ValueError("manifest musl copyright SHA-256 mismatch")
+    for key, names in (("sha256", TARGETS), ("linkage", set(linkage.LINUX)),
+                       ("notices", {*NOTICE_FILES, MUSL_NOTICE_NAME, *TOOLCHAIN_NOTICES})):
+        values = manifest[key]
+        if not isinstance(values, dict) or set(values) != names or not all(
+            isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in values.values()
+        ):
+            raise ValueError(f"invalid manifest {key}")
+    for name, expected in {MUSL_NOTICE_NAME: MUSL_NOTICE_SHA256, **TOOLCHAIN_NOTICES}.items():
+        if manifest["notices"][name] != expected:
+            raise ValueError(f"manifest {name} SHA-256 mismatch")
     return manifest
+
+
+def inventory(directory: Path) -> dict:
+    hashes = {}
+    for target in sorted(TARGETS):
+        path = directory / binary_name(target)
+        hashes[target] = digest(path)
+        check_binary(path, target, hashes[target])
+    notices = {name: llama_cpp_notice_digest(directory / name)
+               for name in (*NOTICE_FILES, MUSL_NOTICE_NAME, *TOOLCHAIN_NOTICES)}
+    maps = {}
+    for target in linkage.LINUX:
+        path = directory / f"linux-linkage-{target}.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        linkage.check_record(record, target)
+        if record["binarySha256"] != hashes[target]:
+            raise ValueError("link inventory does not match the staged server")
+        maps[target] = digest(path)
+    return {"sourceTag": SOURCE_TAG, "sourceCommit": SOURCE_COMMIT,
+            "releaseTag": RELEASE_TAG, "sha256": hashes, "notices": notices, "linkage": maps}
+
+
+def require_files(directory: Path, names: set[str]) -> None:
+    paths = list(directory.iterdir())
+    if {p.name for p in paths} != names or any(p.is_symlink() or not p.is_file() for p in paths):
+        raise ValueError(f"unexpected file set in {directory}")
+
+
+def assemble(incoming: Path, directory: Path, attempt: int) -> None:
+    prefix = f"attempt-{attempt}-llama-server-"
+    if attempt < 1 or {p.name for p in incoming.iterdir()} != {prefix + t for t in TARGETS}:
+        raise ValueError("expected six target artifacts from the same attempt")
+    directory.mkdir()
+    for target in sorted(TARGETS):
+        source = incoming / (prefix + target)
+        names = {binary_name(target), *llama_cpp_notices(TARGET_SPECS[target])}
+        if target in linkage.LINUX:
+            names.add(f"linux-linkage-{target}.json")
+        require_files(source, names)
+        for name in names:
+            dest = directory / name
+            if dest.exists():
+                if digest(dest) != digest(source / name):
+                    raise ValueError(f"inconsistent {name} on {target}")
+            else:
+                shutil.copyfile(source / name, dest)
+    (directory / "manifest.json").write_bytes(manifest_bytes(directory))
+    (directory / "SHA256SUMS").write_bytes(checksums(directory))
+
+
+def manifest_bytes(directory: Path) -> bytes:
+    return (json.dumps(inventory(directory), indent=2, sort_keys=True) + "\n").encode()
+
+
+def checksum_names() -> set[str]:
+    return {"manifest.json", *NOTICE_FILES, MUSL_NOTICE_NAME, *TOOLCHAIN_NOTICES,
+            *(binary_name(t) for t in TARGETS),
+            *(f"linux-linkage-{t}.json" for t in linkage.LINUX)}
+
+
+def checksums(directory: Path) -> bytes:
+    return "".join(f"{digest(directory / n)}  {n}\n" for n in sorted(checksum_names())).encode()
+
+
+def verify_set(directory: Path, signed: bool) -> None:
+    names = checksum_names() | {"SHA256SUMS"}
+    if signed:
+        names.add("manifest.json.sigstore")
+    require_files(directory, names)
+    if (directory / "manifest.json").read_bytes() != manifest_bytes(directory):
+        raise ValueError("manifest does not match engine inputs")
+    if (directory / "SHA256SUMS").read_bytes() != checksums(directory):
+        raise ValueError("checksum set does not match engine inputs")
 
 
 def main() -> None:
@@ -338,6 +436,15 @@ def main() -> None:
     create = sub.add_parser("create")
     create.add_argument("directory", type=Path)
     create.add_argument("manifest", type=Path)
+    for command in ("assemble", "toolchain-notices"):
+        producer = sub.add_parser(command)
+        producer.add_argument("source", type=Path)
+        producer.add_argument("directory", type=Path)
+        if command == "assemble":
+            producer.add_argument("--attempt", required=True, type=int)
+    bundle = sub.add_parser("verify-set")
+    bundle.add_argument("directory", type=Path)
+    bundle.add_argument("--signed", action="store_true")
     verify = sub.add_parser("verify")
     verify.add_argument("manifest", type=Path)
     verify.add_argument("target", choices=sorted(TARGETS))
@@ -352,8 +459,8 @@ def main() -> None:
     vendor = sub.add_parser("vendor-notices")
     vendor.add_argument("source", type=Path)
     vendor.add_argument("destination", type=Path)
-    linkage = sub.add_parser("symbol-linkage")
-    linkage.add_argument("binary", type=Path)
+    symbols = sub.add_parser("symbol-linkage")
+    symbols.add_argument("binary", type=Path)
     musl_notice = sub.add_parser("collect-musl-notice")
     musl_notice.add_argument("destination", type=Path)
     args = parser.parse_args()
@@ -368,18 +475,14 @@ def main() -> None:
         check_zig_version(zig_version)
         environment = json.loads(subprocess.check_output(["zig", "env"], text=True))
         collect_musl_notice(Path(environment["lib_dir"]), zig_version, args.destination)
+    elif args.operation == "toolchain-notices":
+        collect_toolchain_notices(args.source, args.directory)
+    elif args.operation == "assemble":
+        assemble(args.source, args.directory, args.attempt)
+    elif args.operation == "verify-set":
+        verify_set(args.directory, args.signed)
     elif args.operation == "create":
-        hashes = {}
-        for target in sorted(TARGETS):
-            path = args.directory / binary_name(target)
-            sha256 = digest(path)
-            check_binary(path, target, sha256)
-            hashes[target] = sha256
-        manifest = {"sourceTag": SOURCE_TAG, "sourceCommit": SOURCE_COMMIT,
-                    "releaseTag": RELEASE_TAG, "sha256": hashes,
-                    "notices": {name: llama_cpp_notice_digest(args.directory / name)
-                                for name in (*NOTICE_FILES, MUSL_NOTICE_NAME)}}
-        args.manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        args.manifest.write_bytes(manifest_bytes(args.directory))
     elif args.operation == "check":
         sha256 = digest(args.binary)
         check_binary(args.binary, args.target, sha256)
