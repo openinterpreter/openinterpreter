@@ -50,8 +50,6 @@ def build_package_dir(
         bin_dir / entrypoint_name,
         is_windows=spec.is_windows,
     )
-    if (alias_name := variant.alias_name(spec)) is not None:
-        shutil.copy(bin_dir / entrypoint_name, bin_dir / alias_name)
     copy_executable(
         inputs.code_mode_host_bin,
         bin_dir / f"codex-code-mode-host{spec.exe_suffix}",
@@ -92,6 +90,15 @@ def build_package_dir(
         "pathDir": "codex-path",
     }
     write_json(package_dir / "codex-package.json", metadata)
+
+
+def copy_entrypoint_alias(
+    package_dir: Path, variant: PackageVariant, spec: TargetSpec
+) -> None:
+    """Copy the completed primary after all pre-sign binary transforms."""
+    if (alias_name := variant.alias_name(spec)) is not None:
+        bin_dir = package_dir / "bin"
+        shutil.copy(bin_dir / variant.entrypoint_name(spec), bin_dir / alias_name)
 
 
 def validate_package_dir(
@@ -164,6 +171,24 @@ def validate_package_dir(
             path = package_dir / relative_file
             if not is_executable(path):
                 raise RuntimeError(f"Package file is not executable: {relative_file}")
+
+    if alias_name is not None:
+        primary = package_dir / "bin" / variant.entrypoint_name(spec)
+        alias = package_dir / "bin" / alias_name
+        primary_stat, alias_stat = primary.lstat(), alias.lstat()
+        if (not stat.S_ISREG(primary_stat.st_mode)
+                or not stat.S_ISREG(alias_stat.st_mode)
+                or primary.samefile(alias)):
+            raise RuntimeError("Package alias must be a distinct regular entrypoint copy")
+        if stat.S_IMODE(primary_stat.st_mode) != stat.S_IMODE(alias_stat.st_mode):
+            raise RuntimeError("Package alias mode differs from entrypoint")
+        with primary.open("rb") as primary_file, alias.open("rb") as alias_file:
+            while True:
+                block = primary_file.read(1024 * 1024)
+                if block != alias_file.read(1024 * 1024):
+                    raise RuntimeError("Package alias bytes differ from entrypoint")
+                if not block:
+                    break
 
 
 def copy_executable(src: Path, dest: Path, *, is_windows: bool) -> None:

@@ -111,7 +111,10 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/tui/src/cli.rs` | Take the product name in interactive help from the brand crate. |
 | `codex-rs/utils/home-dir/Cargo.toml` | Link the product identity used for home resolution. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor INTERPRETER_HOME; Open Interpreter defaults to ~/.openinterpreter and ignores CODEX_HOME, other builds keep upstream resolution. |
-| `scripts/codex_package/layout.py` | Stage the Open Interpreter entrypoint alias as a regular byte copy; leave upstream variants unchanged. |
+| `scripts/codex_package/cli.py` | Finalize the Open Interpreter entrypoint alias after stripping and validate the package before archiving. |
+| `scripts/codex_package/layout.py` | Stage and verify the Open Interpreter entrypoint alias as a distinct copy of the final entrypoint; leave upstream variants unchanged. |
+| `scripts/codex_package/test_cli.py` | Exercise post-strip Open Interpreter alias byte equality using a local ELF fixture. |
+| `scripts/codex_package/test_layout.py` | Exercise finalized entrypoint layout in package archive fixtures. |
 | `scripts/codex_package/targets.py` | Assemble the Open Interpreter release layout without changing either upstream variant. |
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
 | `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |
