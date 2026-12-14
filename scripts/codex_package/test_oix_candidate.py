@@ -11,7 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from codex_package import oix_candidate as candidate
+from codex_package import llama_server, oix_engine
 from codex_package.archive import write_archive
+from codex_package.engine_fixture import binary_fixture, engine_release
 from codex_package.layout import build_package_dir
 from codex_package.layout import copy_entrypoint_alias
 from codex_package.layout import validate_package_dir
@@ -23,13 +25,14 @@ class OixCandidateTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.source = self.enterContext(engine_release(self.root))
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.binary = self.root / "input"
         self.binary.write_bytes(b"fixture, not a native binary")
         self.binary.chmod(0o755)
 
-    def package(self, target, variant_name="open-interpreter"):
+    def package(self, target, variant_name="open-interpreter", *, bundle=True):
         spec = TARGET_SPECS[target]
         package = self.root / target
         package.mkdir()
@@ -41,9 +44,10 @@ class OixCandidateTest(unittest.TestCase):
             binary if spec.is_windows else None,
         )
         variant = PACKAGE_VARIANTS[variant_name]
-        build_package_dir(package, "1.2.3", variant, spec, inputs)
+        engine_dir = self.source if bundle and variant == candidate.VARIANT else None
+        build_package_dir(package, "1.2.3", variant, spec, inputs, engine_dir=engine_dir)
         copy_entrypoint_alias(package, variant, spec)
-        validate_package_dir(package, variant, spec)
+        validate_package_dir(package, variant, spec, require_engine=engine_dir is not None)
         return package
 
     def make_archive(self, target, package):
@@ -139,6 +143,10 @@ class OixCandidateTest(unittest.TestCase):
             with self.subTest(variant=variant):
                 package = self.package(target, variant)
                 self.assertFalse((package / "bin" / f"i{TARGET_SPECS[target].exe_suffix}").exists())
+                self.assertFalse((package / oix_engine.RESOURCE_DIR).exists())
+                with self.assertRaisesRegex(ValueError, "only Open Interpreter"):
+                    validate_package_dir(package, PACKAGE_VARIANTS[variant], TARGET_SPECS[target],
+                                         require_engine=True)
 
     def test_alias_archive_refusals(self):
         for target in candidate.TARGETS:
@@ -199,6 +207,12 @@ class OixCandidateTest(unittest.TestCase):
         with patch("sys.argv", verify_args), patch.object(candidate, "verify_attestation") as verify:
             candidate.main()
             self.assertEqual(verify.call_count, 8)
+            extra = self.dist / "manifest.json"
+            extra.write_bytes(b"{}")
+            with self.assertRaises(SystemExit):
+                candidate.main()
+            self.assertEqual(verify.call_count, 8)
+            extra.unlink()
             second.write_bytes(first.read_bytes() + b"\n")
             with self.assertRaises(SystemExit) as error:
                 candidate.main()
@@ -214,6 +228,142 @@ class OixCandidateTest(unittest.TestCase):
                 (package / "codex-path" / TARGET_SPECS[target].rg_name).unlink()
                 with self.assertRaisesRegex(ValueError, "missing executable"):
                     candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+
+    def test_engine_claims_cannot_replace_payload(self):
+        for target in candidate.TARGETS:
+            with self.subTest(target=target):
+                package = self.package(target, bundle=False)
+                with self.assertRaisesRegex(ValueError, "missing directory"):
+                    candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+                descriptor = package / "codex-package.json"
+                data = json.loads(descriptor.read_bytes())
+                data.update(llamaServer="codex-resources/llama.cpp/llama-server"
+                            + TARGET_SPECS[target].exe_suffix,
+                            llamaServerSha256="0" * 64, llamaServerNotices={})
+                descriptor.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+
+    def test_engine_release_must_be_pinned_complete_and_unmodified(self):
+        spec = TARGET_SPECS["x86_64-apple-darwin"]
+        reviewed = oix_engine.MANIFEST
+        original = reviewed.read_bytes()
+        with patch.object(llama_server, "RELEASE_MANIFEST_SHA256", None):
+            with self.assertRaisesRegex(ValueError, "not pinned"):
+                oix_engine.reviewed_engine(spec)
+        reviewed.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(ValueError, "manifest digest"):
+            oix_engine.reviewed_engine(spec)
+        for group in ("sha256", "notices", "linkage"):
+            data = json.loads(original)
+            data[group].pop(next(iter(data[group])))
+            raw = json.dumps(data).encode()
+            reviewed.write_bytes(raw)
+            with self.subTest(group=group), patch.object(
+                llama_server, "RELEASE_MANIFEST_SHA256", hashlib.sha256(raw).hexdigest()
+            ), self.assertRaisesRegex(ValueError, group):
+                oix_engine.reviewed_engine(spec)
+
+    def test_wrong_architecture_rejected_even_if_digest_matches(self):
+        for target in candidate.TARGETS:
+            spec = TARGET_SPECS[target]
+            other = ("aarch64" if target.startswith("x86_64") else "x86_64") + target[target.index("-"):]
+            payload = binary_fixture(TARGET_SPECS[other])
+            (self.source / f"llama-server-{target}{spec.exe_suffix}").write_bytes(payload)
+            manifest = oix_engine.MANIFEST
+            data = json.loads(manifest.read_bytes())
+            data["sha256"][target] = hashlib.sha256(payload).hexdigest()
+            manifest.write_bytes(json.dumps(data).encode())
+            with self.subTest(target=target), patch.object(
+                llama_server, "RELEASE_MANIFEST_SHA256", hashlib.sha256(manifest.read_bytes()).hexdigest()
+            ), self.assertRaisesRegex(RuntimeError, "CPU architecture"):
+                self.package(target)
+
+    def test_engine_fetch_inputs_are_checked_before_staging(self):
+        target = "x86_64-unknown-linux-musl"
+        spec = TARGET_SPECS[target]
+        package = self.root / target
+        (package / "codex-resources").mkdir(parents=True)
+        for name in (f"llama-server-{target}", *oix_engine.reviewed_engine(spec).notices):
+            with self.subTest(name=name):
+                path = self.source / name
+                original = path.read_bytes()
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "missing or linked"):
+                    oix_engine.stage_engine(package, self.source, spec)
+                path.write_bytes(b"x" * len(original))
+                with self.assertRaises((ValueError, RuntimeError)):
+                    oix_engine.stage_engine(package, self.source, spec)
+                self.assertFalse((package / oix_engine.RESOURCE_DIR).exists())
+                path.write_bytes(original)
+
+    def test_exact_engine_inventory_and_digest_for_every_target(self):
+        for target in candidate.TARGETS:
+            spec = TARGET_SPECS[target]
+            package = self.package(target)
+            directory = package / oix_engine.RESOURCE_DIR
+            binary = "llama-server" + spec.exe_suffix
+            notices = {"LICENSE-llama.cpp", "LICENSE-jsonhpp", "LICENSE-httplib", "LICENSE-vendors"}
+            if spec.is_linux:
+                notices.update({"LICENSE-musl", "LICENSE-zig", "LICENSE-llvm"})
+            self.assertEqual({p.name for p in directory.iterdir()}, notices | {binary})
+            self.assertEqual((directory / binary).read_bytes(),
+                             (self.source / f"llama-server-{target}{spec.exe_suffix}").read_bytes())
+            descriptor = package / "codex-package.json"
+            original = descriptor.read_bytes()
+            for name in sorted(notices | {binary}):
+                with self.subTest(target=target, name=name):
+                    path = directory / name
+                    data = path.read_bytes()
+                    mode = path.stat().st_mode
+                    path.unlink()
+                    with self.assertRaisesRegex(ValueError, "missing"):
+                        candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+                    forged = data[:-1] + bytes([data[-1] ^ 1])
+                    path.write_bytes(forged)
+                    path.chmod(mode)
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        validate_package_dir(package, candidate.VARIANT, spec, require_engine=True)
+                    with self.assertRaisesRegex(ValueError, "engine digest mismatch"):
+                        candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+                    # Matching a forged payload to a forged descriptor must not work.
+                    claims = json.loads(original)
+                    digest = hashlib.sha256(forged).hexdigest()
+                    if name == binary:
+                        claims["llamaServerSha256"] = digest
+                    else:
+                        claims["llamaServerNotices"][name] = digest
+                    descriptor.write_text(json.dumps(claims), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        validate_package_dir(package, candidate.VARIANT, spec, require_engine=True)
+                    with self.assertRaisesRegex(ValueError, "metadata"):
+                        candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+                    descriptor.write_bytes(original)
+                    path.write_bytes(data)
+            extra = directory / (f"linux-linkage-{target}.json" if spec.is_linux else "LICENSE-musl")
+            extra.write_bytes(b"not part of this target")
+            with self.assertRaisesRegex(ValueError, "inventory"):
+                validate_package_dir(package, candidate.VARIANT, spec, require_engine=True)
+            with self.assertRaisesRegex(ValueError, "unexpected archive members"):
+                candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink and executable modes")
+    def test_engine_cannot_be_linked_or_non_executable(self):
+        target = "aarch64-apple-darwin"
+        spec = TARGET_SPECS[target]
+        package = self.package(target)
+        engine = package / oix_engine.RESOURCE_DIR / "llama-server"
+        engine.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "not executable"):
+            validate_package_dir(package, candidate.VARIANT, spec, require_engine=True)
+        with self.assertRaisesRegex(ValueError, "not executable"):
+            candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
+        engine.unlink()
+        engine.symlink_to(self.source / f"llama-server-{target}")
+        with self.assertRaisesRegex(ValueError, "linked"):
+            validate_package_dir(package, candidate.VARIANT, spec, require_engine=True)
+        with self.assertRaisesRegex(ValueError, "invalid or duplicate"):
+            candidate.validate_archive(self.make_archive(target, package), target, "1.2.3")
 
     def test_rejects_cross_target_and_nested_variant_override(self):
         target = "x86_64-apple-darwin"

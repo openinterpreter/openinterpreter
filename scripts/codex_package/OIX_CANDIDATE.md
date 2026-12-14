@@ -12,23 +12,40 @@ create a release tag. Each job requires both packaged command paths to print exa
 
 The matrix is `{aarch64,x86_64}` × `{apple-darwin,unknown-linux-musl,pc-windows-msvc}`.
 Each target emits `open-interpreter-package-<target>.tar.gz`, with the
-Open Interpreter entrypoint and the otherwise unchanged package layout:
+Open Interpreter entrypoint and the following exact package layout:
 
 - Root `codex-package.json` has `layoutVersion: 1`, `version`, `target`,
   `variant: "open-interpreter"`, `entrypoint`, `execServer`, `resourcesDir`,
-  and `pathDir`. Descriptor fields are top-level.
+  `pathDir`, `llamaServer` (slash-separated relative path), `llamaServerSha256`
+  and `llamaServerNotices` (notice basename to SHA-256). Descriptor fields
+  are top-level and cannot substitute for files.
 - `bin/`: `interpreter`, `i`, `codex-code-mode-host`, `codex-exec-server`;
   `codex-path/`: `rg`. Append `.exe` on Windows.
   The alias is a regular copy of the entrypoint. The verifier requires
   identical archived modes and compares streamed SHA-256 member digests.
 - `codex-resources/`: `bwrap` on Linux, or `codex-command-runner.exe`
-  and `codex-windows-sandbox-setup.exe` on Windows. On macOS the directory
-  may be empty.
+  and `codex-windows-sandbox-setup.exe` on Windows.
+- `codex-resources/llama.cpp/`: `llama-server` (add `.exe` on Windows),
+  `LICENSE-llama.cpp`, `LICENSE-jsonhpp`, `LICENSE-httplib` and
+  `LICENSE-vendors`. Linux additionally requires `LICENSE-musl`,
+  `LICENSE-zig` and `LICENSE-llvm`.
 - Member paths are relative, slash-separated ASCII names without dot or
   parent segments, unique even under case folding. Links and special files
   are refused. Required binaries are nonempty regular files; on POSIX their
   archived mode must have an execute bit. Any member outside the paths listed
-  above (including the three directory entries) is refused.
+  above (including the four directory entries) is refused.
+
+The candidate requires an independently verified engine release. A subsequent
+review must bind its byte-exact `manifest.json` as
+`scripts/codex_package/llama-server-manifest.json` and set the single
+`RELEASE_MANIFEST_SHA256` in `llama_server.py`. No flag or package field
+sets this pin. Until then the workflow stops before fetching or building.
+The manifest covers six binaries, seven notices and the two Linux linkage
+reports; the reports, manifest and signature are not package members.
+The builder's `--llama-server-dir` consumes the verified target fetch, never
+strips the engine, and rechecks staged bytes. The archive verifier independently
+checks each resource against the same reviewed manifest. A development package
+without an engine is not a valid candidate.
 
 `codex-package_SHA256SUMS` and `open-interpreter-package_SHA256SUMS` are
 byte-identical. Each row is the lowercase SHA-256 of the exact compressed

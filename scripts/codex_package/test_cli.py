@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from codex_package.cli import parse_package_version
 from codex_package.cli import archive_package, assemble_package, create_parser
 from codex_package.cargo import SourceBuildOutputs
+from codex_package.engine_fixture import engine_release
 from codex_package.oix_candidate import validate_archive, validate_packaged_version
 
 
@@ -60,7 +61,7 @@ class PackageVersionTest(unittest.TestCase):
 class EntrypointAliasStripTest(unittest.TestCase):
     def test_alias_matches_final_elf_in_all_strip_modes(self) -> None:
         target = "x86_64-unknown-linux-musl"
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, engine_release(Path(tmp)) as engine:
             root = Path(tmp)
             source, binary = root / "fixture.c", root / "fixture"
             source.write_text(
@@ -75,6 +76,7 @@ class EntrypointAliasStripTest(unittest.TestCase):
                     output, archive = root / case, root / f"{case}.tar.gz"
                     flags = [
                         "--target", target, "--variant", "open-interpreter",
+                        "--llama-server-dir", str(engine),
                         "--package-version", "1.2.3", "--package-dir", str(output),
                         "--archive-output", str(archive), "--cargo-profile", "release",
                         "--strip-tool", shutil.which("strip"),

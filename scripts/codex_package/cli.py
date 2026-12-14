@@ -185,6 +185,11 @@ def create_parser() -> argparse.ArgumentParser:
             "scripts/codex_package/rg."
         ),
     )
+    parser.add_argument(
+        "--llama-server-dir",
+        type=Path,
+        help="Directory of verified engine release assets for Open Interpreter only.",
+    )
     return parser
 
 
@@ -199,6 +204,9 @@ def assemble_package(args: argparse.Namespace) -> Path:
     """Build the directory before optional downstream additions and archiving."""
     spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
     variant = PACKAGE_VARIANTS[args.variant]
+    engine_dir = args.llama_server_dir
+    if engine_dir is not None and variant.name != "open-interpreter":
+        raise ValueError("only Open Interpreter packages support a bundled engine")
     package_dir_arg = getattr(args, "package_dir", None)
     package_dir = (
         package_dir_arg.resolve()
@@ -252,7 +260,8 @@ def assemble_package(args: argparse.Namespace) -> Path:
         codex_windows_sandbox_setup_bin=source_outputs.codex_windows_sandbox_setup_bin,
     )
     prepare_package_dir(package_dir, force=args.force)
-    build_package_dir(package_dir, args.package_version, variant, spec, inputs)
+    build_package_dir(package_dir, args.package_version, variant, spec, inputs,
+                      engine_dir=engine_dir)
     for filename, prebuilt in (
         (variant.entrypoint_name(spec), args.entrypoint_bin),
         (f"codex-code-mode-host{spec.exe_suffix}", args.code_mode_host_bin),
@@ -265,7 +274,7 @@ def assemble_package(args: argparse.Namespace) -> Path:
         ):
             strip_binary(package_dir / "bin" / filename, spec, tool=args.strip_tool)
     copy_entrypoint_alias(package_dir, variant, spec)
-    validate_package_dir(package_dir, variant, spec)
+    validate_package_dir(package_dir, variant, spec, require_engine=engine_dir is not None)
     return package_dir
 
 

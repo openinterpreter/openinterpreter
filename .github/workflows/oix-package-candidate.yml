@@ -53,9 +53,17 @@ jobs:
           from pathlib import Path
           from codex_package.oix_candidate import validate_source_brand
           from codex_package.oix_candidate import validate_source_version
+          from codex_package.oix_engine import reviewed_engine
+          from codex_package.targets import TARGET_SPECS
           validate_source_version(Path("codex-rs"), os.environ["PACKAGE_VERSION"])
           validate_source_brand(Path.cwd(), os.environ.get("BRAND_FILE"))
+          reviewed_engine(TARGET_SPECS[os.environ["TARGET"]])
           PY
+      - name: Fetch the pinned engine and target notices
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/llama_server_artifacts.py fetch "$TARGET"
       - name: Enable long Git paths
         if: runner.os == 'Windows'
         shell: pwsh
@@ -92,6 +100,7 @@ jobs:
           package_dir="$RUNNER_TEMP/oix-package"
           python scripts/build_codex_package.py --target "$TARGET" --variant open-interpreter \
             --package-dir "$package_dir" --package-version "$PACKAGE_VERSION" \
+            --llama-server-dir "${LLAMA_SERVER_NOTICE_DIR:?}" \
             --entrypoint-bin "$release_dir/codex$exe" \
             --code-mode-host-bin "$release_dir/codex-code-mode-host$exe" \
             --exec-server-bin "$release_dir/codex-exec-server$exe" \

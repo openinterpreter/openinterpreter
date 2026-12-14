@@ -5,6 +5,7 @@ import shutil
 import stat
 from pathlib import Path
 
+from .oix_engine import stage_engine, unique_object, validate_engine
 from .targets import PackageInputs
 from .targets import PackageVariant
 from .targets import TargetSpec
@@ -36,7 +37,11 @@ def build_package_dir(
     variant: PackageVariant,
     spec: TargetSpec,
     inputs: PackageInputs,
+    *,
+    engine_dir: Path | None = None,
 ) -> None:
+    if engine_dir is not None and variant.name != "open-interpreter":
+        raise ValueError("only Open Interpreter packages support a bundled engine")
     bin_dir = package_dir / "bin"
     resources_dir = package_dir / "codex-resources"
     path_dir = package_dir / "codex-path"
@@ -89,6 +94,8 @@ def build_package_dir(
         "resourcesDir": "codex-resources",
         "pathDir": "codex-path",
     }
+    if engine_dir is not None:
+        metadata.update(stage_engine(package_dir, engine_dir, spec))
     write_json(package_dir / "codex-package.json", metadata)
 
 
@@ -105,6 +112,8 @@ def validate_package_dir(
     package_dir: Path,
     variant: PackageVariant,
     spec: TargetSpec,
+    *,
+    require_engine: bool = False,
 ) -> None:
     required_dirs = [
         Path("bin"),
@@ -121,7 +130,7 @@ def validate_package_dir(
         raise RuntimeError("Missing package metadata: codex-package.json")
 
     with open(metadata_path, encoding="utf-8") as fh:
-        metadata = json.load(fh)
+        metadata = json.load(fh, object_pairs_hook=unique_object)
 
     expected_metadata = {
         "layoutVersion": LAYOUT_VERSION,
@@ -189,6 +198,10 @@ def validate_package_dir(
                     raise RuntimeError("Package alias bytes differ from entrypoint")
                 if not block:
                     break
+
+    if require_engine and variant.name != "open-interpreter":
+        raise ValueError("only Open Interpreter packages support a bundled engine")
+    validate_engine(package_dir, metadata, spec, required=require_engine)
 
 
 def copy_executable(src: Path, dest: Path, *, is_windows: bool) -> None:
