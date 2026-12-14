@@ -13,10 +13,9 @@ ZIG_VERSION = "0.14.0"
 LINUX = ("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
 # Ignore discarded sections, debug sections, symbol listings, and zero-sized
 # inputs. A library appearing on the command line is not a contribution.
-ROW = re.compile(
-    r"\s*([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+\d+\s+"
-    r"(.+):\(\..+\)$"
-)
+ROW = re.compile(r"\s*([\da-fA-F]+)\s+[\da-fA-F]+\s+([\da-fA-F]+)\s+\d+ (.+)")
+INPUT = re.compile(r"\s+(.+):\((\..+)\)")
+NON_RUNTIME = (".debug", ".zdebug", ".comment", ".gnu_debug", ".symtab", ".strtab", ".stab")
 MEMBER = re.compile(r"([^()]+\.a)\(([^()]+)\)")
 RUNTIME = re.compile(r"(?:lib)?compiler[_-]rt(?:\.a|\.o)|libclang_rt\.builtins[^/]*\.a")
 
@@ -26,17 +25,45 @@ def sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def live_inputs(lines) -> list[str]:
+def allocated_sections(binary: Path) -> set[tuple[str, int, int]]:
+    """Match LLD output sections against the actual unstripped ELF's SHF_ALLOC table."""
+    table = subprocess.check_output(
+        ["readelf", "-WS", str(binary)], text=True, env={**os.environ, "LC_ALL": "C"}
+    )
+    sections = set()
+    for row in table.splitlines():
+        fields = row.partition("]")[2].split()
+        # Name Type Address Offset Size EntrySize Flags Link Info Alignment
+        if len(fields) == 10 and "A" in fields[6] and not fields[0].startswith(NON_RUNTIME):
+            sections.add((fields[0], int(fields[2], 16), int(fields[4], 16)))
+    if not sections:
+        raise ValueError("no allocated sections in the server ELF")
+    return sections
+
+
+def live_inputs(lines, allocated: set[tuple[str, int, int]]) -> list[str]:
     names = set()
     headers = 0
+    bounds = None
     for line in lines:
         if line.split() == ["VMA", "LMA", "Size", "Align", "Out", "In", "Symbol"]:
             headers += 1
             continue
         match = ROW.fullmatch(line.rstrip())
-        if not match or not int(match[1], 16) or not int(match[2], 16):
+        if not match:
             continue
-        name = match[3]
+        address, size, label = int(match[1], 16), int(match[2], 16), match[3]
+        # The Out column has a single separating space after Align. In and
+        # Symbol are indented farther. Don't count a coincident debug VMA.
+        if not label[0].isspace():
+            bounds = (address, address + size) if (label, address, size) in allocated else None
+            continue
+        if not bounds or not size or not bounds[0] <= address < address + size <= bounds[1]:
+            continue
+        item = INPUT.fullmatch(label)
+        if not item or item[2].startswith(NON_RUNTIME):
+            continue
+        name = item[1]
         if name == "<internal>":
             continue
         member = MEMBER.fullmatch(name)
@@ -81,7 +108,7 @@ def launch(args: list[str]) -> None:
     with link_map.open("xb") as stream:
         subprocess.run([*args, "-Wl,--print-map"], stdout=stream, check=True)
     with link_map.open(encoding="utf-8") as stream:
-        inputs = live_inputs(stream)
+        inputs = live_inputs(stream, allocated_sections(output))
     record = {
         "target": os.environ["TARGET"],
         "zigCommit": ZIG_COMMIT,
@@ -121,6 +148,10 @@ def finish(directory: Path, binary: Path, target: str) -> None:
         raise ValueError("LLD map changed after linking")
     if record["unstrippedSha256"] != sha256(binary):
         raise ValueError("server changed after linking")
+    with (directory / "llama-server.map").open(encoding="utf-8") as stream:
+        inputs = live_inputs(stream, allocated_sections(binary))
+    if inputs != record["inputs"] or components(inputs) != record["components"]:
+        raise ValueError("link inventory differs from verified final map")
     subprocess.run(["strip", "--strip-unneeded", str(binary)], check=True)
     record["binarySha256"] = sha256(binary)
     destination = binary.parent / f"linux-linkage-{target}.json"

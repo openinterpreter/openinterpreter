@@ -374,21 +374,63 @@ class LlamaServerArtifactTest(unittest.TestCase):
 
     def test_live_link_inputs_ignore_zero_size_and_discarded_sections(self) -> None:
         header = "VMA LMA Size Align Out In Symbol"
+        allocated = {(".text", 0x100, 0x80)}
         rows = [
             header,
+            "  100 100 80 16 .text",
             "  110 110 1a 16    /cache/libc.a(c.o):(.text)",
             "  120 120 10 16    ../libc++.a(cxx.o):(.rodata)",
             "    0   0 10 16    libcompiler_rt.a(rt.o):(.debug_info)",
+            "  140 140 10 16    libcompiler_rt.a(rt.o):(.debug_info)",
             "  140 140  0 16    libcompiler_rt.a(rt.o):(.text)",
         ]
-        names = artifacts.linkage.live_inputs(rows)
+        names = artifacts.linkage.live_inputs(rows, allocated)
         self.assertEqual(names, ["libc++.a(cxx.o)", "libc.a(c.o)"])
         self.assertFalse(artifacts.linkage.components(names)["compiler_rt"])
+        for index in (2, 3):
+            debug = rows.copy()
+            debug[index] = debug[index].split(":")[0] + ":(.debug_info)"
+            with self.assertRaisesRegex(ValueError, "missing musl or libc"):
+                artifacts.linkage.components(artifacts.linkage.live_inputs(debug, allocated))
+        non_allocated = rows + ["  100 100 80 16 .other", "  140 140 10 16    libcompiler_rt.a(rt.o):(.text)"]
+        self.assertEqual(artifacts.linkage.live_inputs(non_allocated, allocated), names)
         rows.append("  140 140 a0 16    /cache/libcompiler_rt.a(rt.o):(.text)")
-        self.assertTrue(artifacts.linkage.components(artifacts.linkage.live_inputs(rows))["compiler_rt"])
-        for invalid in (rows[1:], rows + [header], rows[:2]):
+        self.assertEqual(artifacts.linkage.live_inputs(rows, allocated), names)
+        rows.append("  140 140 10 16    /cache/libcompiler_rt.a(rt.o):(.text)")
+        self.assertTrue(artifacts.linkage.components(artifacts.linkage.live_inputs(rows, allocated))["compiler_rt"])
+        for invalid in (rows[1:], rows + [header], rows[:3]):
             with self.assertRaises(ValueError):
-                artifacts.linkage.components(artifacts.linkage.live_inputs(invalid))
+                artifacts.linkage.components(artifacts.linkage.live_inputs(invalid, allocated))
+
+    def test_finish_rejects_self_consistent_substitution_before_strip(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            artifacts.linkage.subprocess, "run"
+        ) as strip:
+            root = Path(directory)
+            target = artifacts.linkage.LINUX[0]
+            binary = root / artifacts.binary_name(target)
+            binary.write_bytes(b"unmodified server")
+            link_map = root / "llama-server.map"
+            link_map.write_text(
+                "VMA LMA Size Align Out In Symbol\n"
+                " 100 100 80 16 .text\n"
+                " 110 110 10 16    libc.a(c.o):(.text)\n"
+                " 120 120 10 16    libc++.a(cxx.o):(.text)\n"
+                " 130 130 10 16    libcompiler_rt.a(runtime.o):(.text)\n"
+            )
+            record = self.record(target)
+            del record["binarySha256"]
+            record["inputs"].pop()
+            record["components"] = artifacts.linkage.components(record["inputs"])
+            record["mapSha256"] = artifacts.digest(link_map)
+            record["unstrippedSha256"] = artifacts.digest(binary)
+            (root / "link.json").write_text(json.dumps(record))
+            with patch.object(artifacts.linkage, "allocated_sections",
+                              return_value={(".text", 0x100, 0x80)}):
+                with self.assertRaisesRegex(ValueError, "inventory differs"):
+                    artifacts.linkage.finish(root, binary, target)
+            strip.assert_not_called()
+            self.assertFalse((root / f"linux-linkage-{target}.json").exists())
 
     def test_staged_map_and_server_must_match_before_strip(self) -> None:
         with tempfile.TemporaryDirectory() as directory, patch.object(
