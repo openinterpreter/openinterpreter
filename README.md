@@ -3,7 +3,7 @@
 <p align="center">A coding agent optimized for low-cost models. <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_text"><strong>Blog post ↗</strong></a></p>
 
 <p align="center">
-  <b>English</b>
+  <b>English</b> • <a href="README_AR.md">العربية</a>
 </p>
 
 <p align="center">
