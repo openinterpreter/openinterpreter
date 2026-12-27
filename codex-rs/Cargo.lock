@@ -4239,6 +4239,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-llama-server-runtime"
+version = "0.0.72"
+dependencies = [
+ "cc",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "codex-lmstudio"
 version = "0.0.72"
 dependencies = [

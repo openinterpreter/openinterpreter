@@ -1,0 +1,8 @@
+load("//:defs.bzl", "codex_rust_crate")
+
+codex_rust_crate(
+    name = "llama-server-runtime",
+    build_script_data = ["listener.c"],
+    compile_data = ["fixtures/server.rs"],
+    crate_name = "codex_llama_server_runtime",
+)
