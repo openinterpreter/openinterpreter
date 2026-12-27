@@ -59,6 +59,7 @@ mod provider_setup;
 mod provider_write;
 
 use credential_edits::CredentialProviderEdits;
+pub(crate) use model_providers::valid_endpoint;
 
 #[derive(Debug, Error)]
 pub(crate) enum ConfigManagerError {

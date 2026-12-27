@@ -41,18 +41,24 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
 | `codex-rs/Cargo.toml` | Register the additive provider catalogue, Chat Completions compatibility and build-time brand crates. |
-| `codex-rs/app-server-protocol/schema/json/ClientRequest.json` | Regenerate native Goal request schema definitions. |
-| `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.schemas.json` | Regenerate bundled Goal revision and document schemas. |
-| `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json` | Regenerate bundled v2 Goal revision and document schemas. |
+| `codex-rs/app-server-protocol/schema/json/ClientRequest.json` | Regenerate native Goal and Interpreter catalog request schemas. |
+| `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.schemas.json` | Regenerate bundled Goal revision, document and Interpreter catalog schemas. |
+| `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json` | Regenerate bundled v2 Goal revision, document and Interpreter catalog schemas. |
 | `codex-rs/app-server-protocol/schema/json/v2/ThreadGoalGetResponse.json` | Describe the required, nullable persisted Goal revision. |
-| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-experimental.json.zst` | Regenerate experimental protocol exports for native Goal documents. |
-| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-stable.json.zst` | Regenerate stable protocol exports for persisted Goal revisions. |
+| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-experimental.json.zst` | Regenerate experimental protocol exports for native Goal documents and Interpreter catalogs. |
+| `codex-rs/app-server-protocol/schema/precomputed/app-server-exports-stable.json.zst` | Regenerate stable protocol exports for persisted Goal revisions and Interpreter catalogs. |
+| `codex-rs/app-server-protocol/schema/typescript/ClientRequest.ts` | Include Interpreter provider and model lists in the generated request union. |
 | `codex-rs/app-server-protocol/schema/typescript/v2/ThreadGoalGetResponse.ts` | Expose the required, nullable Goal revision in generated types. |
-| `codex-rs/app-server-protocol/schema/typescript/v2/index.ts` | Export regenerated native Goal protocol types. |
-| `codex-rs/app-server-protocol/src/protocol/common.rs` | Register native managed Goal document requests. |
+| `codex-rs/app-server-protocol/schema/typescript/v2/index.ts` | Export regenerated native Goal and Interpreter catalog protocol types. |
+| `codex-rs/app-server-protocol/src/protocol/common.rs` | Register native managed Goal document and read-only Interpreter catalog requests. |
+| `codex-rs/app-server-protocol/src/protocol/v2/mod.rs` | Expose the read-only Interpreter catalog protocol types. |
 | `codex-rs/app-server-protocol/src/protocol/v2/thread.rs` | Define persisted Goal revision and document request and receipt types. |
-| `codex-rs/app-server/src/message_processor.rs` | Route native managed Goal document requests. |
+| `codex-rs/app-server/src/config_manager_service.rs` | Share the provider endpoint safety check with Interpreter discovery. |
+| `codex-rs/app-server/src/config_manager_service_model_providers.rs` | Reuse the same URL validation for both provider summaries. |
+| `codex-rs/app-server/src/message_processor.rs` | Route native managed Goal document and read-only Interpreter catalog requests. |
+| `codex-rs/app-server/src/request_processors/catalog_processor.rs` | Share provider selection and catalog isolation across both model list routes. |
 | `codex-rs/app-server/src/request_processors/thread_goal_processor.rs` | Return persisted revisions and enforce document integrity and conditional mutations. |
+| `codex-rs/app-server/tests/suite/v2/mod.rs` | Register the Interpreter provider and model list integration tests. |
 | `codex-rs/app-server/tests/suite/v2/thread_goal_empty_responses.rs` | Cover absent, ordinary, and managed Goals with isolated wire fixtures. |
 | `codex-rs/app-server/tests/suite/v2/thread_resume.rs` | Expect explicit absent Goal revisions on the wire. |
 | `codex-rs/cli/Cargo.toml` | Link the build-time brand constants. |
@@ -119,4 +125,4 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `scripts/install/install.ps1` | Preserve the public install entrypoint served from main. |
 | `scripts/install/install.sh` | Preserve the public install entrypoint served from main. |
 | `scripts/install/test_install_sh.py` | Preserve fixture coverage for the public install entrypoint served from main. |
-| `sdk/python/src/openai_codex/generated/v2_all.py` | Mirror required nullable Goal revisions and managed document types in the generated SDK. |
+| `sdk/python/src/openai_codex/generated/v2_all.py` | Mirror required nullable Goal revisions, managed documents and Interpreter catalog types in the generated SDK. |
