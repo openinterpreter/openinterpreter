@@ -112,6 +112,9 @@ def map_jsonrpc_error(code: int, message: str, data: Any = None) -> JsonRpcError
 def is_retryable_error(exc: BaseException) -> bool:
     """True if the exception is a transient overload-style error."""
 
+    if isinstance(exc, RetryLimitExceededError):
+        return False
+
     if isinstance(exc, ServerBusyError):
         return True
 

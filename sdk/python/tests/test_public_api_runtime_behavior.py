@@ -356,3 +356,19 @@ def test_retry_examples_compare_status_with_enum() -> None:
         source = path.read_text()
         assert '== "failed"' not in source
         assert "TurnStatus.failed" in source
+
+
+def test_retry_limit_exceeded_error_is_not_retryable() -> None:
+    from openai_codex.errors import (
+        RetryLimitExceededError,
+        ServerBusyError,
+        is_retryable_error,
+        map_jsonrpc_error,
+    )
+
+    assert is_retryable_error(ServerBusyError(-32000, "server overloaded")) is True
+
+    error = map_jsonrpc_error(-32000, "too many failed attempts", "server_overloaded")
+
+    assert isinstance(error, RetryLimitExceededError)
+    assert is_retryable_error(error) is False
