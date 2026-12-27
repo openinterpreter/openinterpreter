@@ -88,6 +88,7 @@ members = [
     "file-search",
     "file-watcher",
     "linux-sandbox",
+    "llama-server-runtime",
     "lmstudio",
     "login",
     "codex-mcp",
