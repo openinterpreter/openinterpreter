@@ -1932,7 +1932,22 @@ impl ThreadManager {
         model: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> bool {
-        self.state.local_chat.prepare(config, model, cancel).await
+        self.prepare_local_engine_with_prefix(config, model, None, cancel)
+            .await
+    }
+
+    /// A matching opt-in can prefill one fixed system message without a thread.
+    pub async fn prepare_local_engine_with_prefix(
+        &self,
+        config: &Config,
+        model: &str,
+        prefix: Option<codex_chat_wire_compat::local::LocalPrefix>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        self.state
+            .local_chat
+            .prepare(config, model, prefix, cancel)
+            .await
     }
 
     /// Tries to shut down all tracked threads concurrently within the provided timeout.

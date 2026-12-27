@@ -252,6 +252,39 @@ fn prepare_request(model: Option<&str>) -> ClientRequest {
 }
 
 #[test]
+fn coalesce_only_matching_prefix_hints_and_cancel_on_downgrade() {
+    let jobs = Preparations::default();
+    let disconnect = CancellationToken::new();
+    let id = &catalog().unwrap()[0].id;
+    let warm = serde_json::from_value(json!({
+        "method": "interpreter/local/prepare", "id": 8,
+        "params": {"model": id, "prefix": "simple-v1"}
+    }))
+    .unwrap();
+    let first = jobs.admit(&warm, &disconnect).unwrap();
+    let repeated = jobs.admit(&warm, &disconnect).unwrap();
+    assert!(Arc::ptr_eq(&first, &repeated));
+    let advanced = serde_json::from_value(json!({
+        "method": "interpreter/local/prepare", "id": 9,
+        "params": {"model": id, "prefix": "advanced-v1"}
+    }))
+    .unwrap();
+    let changed = jobs.admit(&advanced, &disconnect).unwrap();
+    assert!(first.cancel.is_cancelled());
+    assert!(Arc::ptr_eq(
+        &changed,
+        &jobs.admit(&advanced, &disconnect).unwrap()
+    ));
+    let legacy = jobs.admit(&prepare_request(Some(id)), &disconnect).unwrap();
+    assert!(changed.cancel.is_cancelled());
+    assert!(legacy.prefix.is_none());
+    let next = jobs.admit(&warm, &disconnect).unwrap();
+    assert!(legacy.cancel.is_cancelled());
+    assert!(jobs.admit(&prepare_request(None), &disconnect).is_none());
+    assert!(next.cancel.is_cancelled());
+}
+
+#[test]
 fn preparation_is_desktop_only_and_never_reserves_a_download() {
     let owner = Downloads::default();
     let disconnect = CancellationToken::new();

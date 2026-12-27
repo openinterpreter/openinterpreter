@@ -94,6 +94,20 @@ pub enum Error {
     Cancelled,
 }
 
+/// The cache identity is scoped to one model and one verified child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPrefix {
+    SimpleV1,
+    AdvancedV1,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixState {
+    Cold,
+    Pending,
+    Ready(LocalPrefix),
+}
+
 struct Server {
     child: Child,
     lock: File,
@@ -103,6 +117,7 @@ struct Server {
     generation: Arc<()>,
     selection: Option<CancellationToken>,
     used: bool,
+    prefix: PrefixState,
     context_window: u32,
 }
 
@@ -249,6 +264,70 @@ impl Runtime {
                 .await?,
         );
         Ok(())
+    }
+
+    /// Keep the preparation lease through the final byte. The caller supplies
+    /// only the fixed, non-streaming Local request, never a foreground turn.
+    pub async fn prepare_prefix(
+        &self,
+        id: &str,
+        context_window: u32,
+        chat_base_url: &str,
+        version: LocalPrefix,
+        cancel: &CancellationToken,
+        send: impl Future<Output = bool>,
+    ) -> Result<(), Error> {
+        let mut lease = self
+            .acquire_catalog(id, context_window, chat_base_url, cancel, Some(cancel))
+            .await?;
+        self.prime_once(&mut lease, version, cancel, send).await
+    }
+
+    async fn prime_once(
+        &self,
+        lease: &mut Lease,
+        version: LocalPrefix,
+        cancel: &CancellationToken,
+        send: impl Future<Output = bool>,
+    ) -> Result<(), Error> {
+        lease.check_listener().await?;
+        {
+            let mut slot = self.slot.lock().await;
+            let server = slot.as_mut().ok_or(Error::Child)?;
+            // Never displace a real conversation or repeat a completed hint.
+            if server.used || server.prefix == PrefixState::Ready(version) {
+                return Ok(());
+            }
+            server.prefix = PrefixState::Pending;
+        }
+        // A dropped future must wake the lease's withdrawal task, too.
+        let abandoned = cancel.clone().drop_guard();
+        // Keep status queries responsive. The lease excludes other writers.
+        let result = tokio::select! {
+            biased;
+            _ = self.shutdown.cancelled() => Err(Error::Cancelled),
+            _ = cancel.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep(self.timeout.min(Duration::from_secs(90))) => Err(Error::Timeout),
+            ok = send => if ok { Ok(()) } else { Err(Error::Child) },
+        };
+        let mut slot = self.slot.lock().await;
+        if result.is_ok()
+            && !cancel.is_cancelled()
+            && !self.shutdown.is_cancelled()
+            && let Some(server) = slot.as_mut()
+            && server.current(&self.state_dir)
+        {
+            server.prefix = PrefixState::Ready(version);
+            let _ = abandoned.disarm();
+            return Ok(());
+        }
+        // Closing HTTP alone does not guarantee llama.cpp has stopped decoding.
+        // Reap the owned child before permitting any waiting foreground lease.
+        if let Some(server) = slot.take() {
+            server.stop().await?;
+        }
+        result?;
+        Err(Error::Cache)
     }
 
     async fn acquire_catalog(
@@ -403,6 +482,14 @@ impl Runtime {
             if server.child.try_wait().map_err(|_| Error::Child)?.is_some() {
                 *slot = None;
             } else if server.id == id
+                // An abandoned HTTP future cannot prove that the slot is idle.
+                && server.prefix != PrefixState::Pending
+                // Withdrawal can race a new hint before the idle task runs.
+                && !(matches!(server.prefix, PrefixState::Ready(_))
+                    && server
+                        .selection
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled))
                 && server.context_window == context_window
                 && server.current(&self.state_dir)
             {
@@ -502,6 +589,7 @@ impl Runtime {
             generation: Arc::new(()),
             selection: None,
             used: false,
+            prefix: PrefixState::Cold,
             context_window,
         };
         if let Err(error) = self.ready(&mut server, &client, cancel).await {

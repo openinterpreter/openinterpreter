@@ -44,11 +44,29 @@ the full catalog. The same host, policy, gateway and file checks apply.
 
 For an explicit, downloaded built-in Local selection, the optional
 `interpreter/local/prepare` hint requires `{"model":"<exact catalog ID>"}`.
-It uses the manager's shared `LocalChat::prepare` and returns point-in-time
-`ready` status. It starts no conversation and sends no prompt. Duplicate
-hints share in-flight work. Foreground sends preempt unfinished preparation
-and use `with_turn` on the same owner. A cancelled cold start may require
-a fresh launch and full verification.
+Omitting `prefix` keeps engine-only startup. On a fresh Auto/Minimal root
+chat, opt in only when the first system message starts with the matching
+stock base. The two accepted strings identify immutable UTF-8 files.
+
+| Prefix | File | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `simple-v1` | `src/simple-v1.txt` | 4421 | `7f5cf54932a6f02f6229ddc11ffe05d83cde549949a01970c7a1eb683f91f385` |
+| `advanced-v1` | `src/advanced-v1.txt` | 11895 | `b75c6982113da7589eb627a924b3a3592870553b8b7a1ce3fcb00aeea4b050b6` |
+
+Omit the field for custom bases, delegated or resumed chats and uncertain
+configurations. Never send prompt text or tool definitions in a hint.
+On an older server rejecting the field with invalid params, retry once
+without it only if the selection is still current.
+
+Only the reviewed Qwen3 1.7B and Qwen2.5 Coder 0.5B Q4_K_M artifacts
+can prefill. The owned engine gets one system-only Chat Completions request with caching
+enabled and a one-token budget. Its entire response is discarded. Other
+models retain startup only. `ready` reports point-in-time engine readiness
+and gives no cache statistics. Hints matching both model and prefix share
+in-flight work. A completed matching prefill is skipped on the same child, as is any prefill after a
+real turn. Foreground sends preempt unfinished preparation. An interrupted,
+failed or timed-out (90 seconds) prefill retires the child before the next
+turn, which may require fresh verification and startup.
 
 Withdraw with `{"model":null}` on selection or context changes. Withdrawal
 and idle expiry act on the matching generation after lease release. Idle

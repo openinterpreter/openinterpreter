@@ -2,6 +2,9 @@
 //! checks and shares one runtime across sessions. Read-only admission can
 //! consult that same live child before doing a full independent cache check.
 
+#[path = "local_prefix.rs"]
+mod prefix;
+
 use crate::ChatCompletionsCompatClient;
 use codex_api::AuthError;
 use codex_api::AuthProvider;
@@ -11,6 +14,7 @@ use codex_api::ResponsesOptions;
 use codex_client::HttpClient;
 use codex_client::ReqwestTransport;
 use codex_llama_server_runtime as engine;
+pub use codex_llama_server_runtime::LocalPrefix;
 pub use codex_llama_server_runtime::is_engine_endpoint;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::WireApi;
@@ -20,6 +24,19 @@ use http::HeaderMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+
+/// Immutable desktop instructions. Changing either requires a new prefix version.
+pub const SIMPLE_V1: &str = include_str!("simple-v1.txt");
+pub const ADVANCED_V1: &str = include_str!("advanced-v1.txt");
+const _: () = assert!(SIMPLE_V1.len() == 4421);
+const _: () = assert!(ADVANCED_V1.len() == 11895);
+
+pub fn stock_instructions(prefix: LocalPrefix) -> &'static str {
+    match prefix {
+        LocalPrefix::SimpleV1 => SIMPLE_V1,
+        LocalPrefix::AdvancedV1 => ADVANCED_V1,
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -74,8 +91,7 @@ impl LocalChat {
         self.runtime.verified_live(home, model).await
     }
 
-    /// Preparation and a foreground turn use the very same admission and
-    /// lease. Drop this lease before a prefix owner requests a streaming turn.
+    /// Start the verified engine without sampling.
     pub async fn prepare(
         &self,
         provider_id: &str,
@@ -83,10 +99,43 @@ impl LocalChat {
         model: &str,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
+        self.prepare_with_prefix(provider_id, info, model, None, cancel)
+            .await
+    }
+
+    /// Only an explicit matching desktop hint can select the built-in prefix.
+    /// Neither the caller nor the RPC can supply text for the engine.
+    pub async fn prepare_with_prefix(
+        &self,
+        provider_id: &str,
+        info: &ModelProviderInfo,
+        model: &str,
+        hint: Option<LocalPrefix>,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
         let (id, context_window, url) = Self::selection(provider_id, info, model)?;
-        self.runtime
-            .prepare(id, context_window, url, cancel)
-            .await?;
+        if let Some(version) = hint
+            && info
+                .bundled_compat_catalog()
+                .and_then(|catalog| catalog.models.iter().find(|entry| entry.id == id))
+                .and_then(|entry| entry.gguf.as_ref())
+                .is_some_and(|artifact| prefix::supports(id, &artifact.sha256))
+        {
+            self.runtime
+                .prepare_prefix(
+                    id,
+                    context_window,
+                    url,
+                    version,
+                    cancel,
+                    prefix::send(url, id, version),
+                )
+                .await?;
+        } else {
+            self.runtime
+                .prepare(id, context_window, url, cancel)
+                .await?;
+        }
         Ok(())
     }
 

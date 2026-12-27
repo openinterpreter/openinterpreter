@@ -150,13 +150,47 @@ pub struct InterpreterLocalPrepareParams {
     )]
     #[ts(type = "string | null")]
     pub model: Option<String>,
+    // Opt in only for a matching fresh chat. Never accept prompt text.
+    #[serde(
+        default,
+        deserialize_with = "prepare_prefix",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(
+        with = "InterpreterLocalPrefix",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub prefix: Option<InterpreterLocalPrefix>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[ts(export_to = "v2/")]
+pub enum InterpreterLocalPrefix {
+    #[serde(rename = "simple-v1")]
+    #[ts(rename = "simple-v1")]
+    SimpleV1,
+    #[serde(rename = "advanced-v1")]
+    #[ts(rename = "advanced-v1")]
+    AdvancedV1,
+}
+
+// Accept only the string representation, never an externally tagged object.
+fn prepare_prefix<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<InterpreterLocalPrefix>, D::Error> {
+    match String::deserialize(d)?.as_str() {
+        "advanced-v1" => Ok(Some(InterpreterLocalPrefix::AdvancedV1)),
+        "simple-v1" => Ok(Some(InterpreterLocalPrefix::SimpleV1)),
+        _ => Err(serde::de::Error::custom("unknown Local prefix")),
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct InterpreterLocalPrepareResponse {
-    // Point-in-time engine readiness only. No inference or prefix is implied.
+    // Point-in-time engine readiness only. This never attests to a cache hit.
     pub ready: bool,
 }
 

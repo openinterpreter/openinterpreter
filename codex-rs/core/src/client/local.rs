@@ -3,9 +3,27 @@ use super::*;
 use crate::config::Config;
 use codex_chat_wire_compat::local::Error;
 use codex_chat_wire_compat::local::LocalChat;
+use codex_chat_wire_compat::local::LocalPrefix;
 use codex_chat_wire_compat::local::LocalTurn;
+use codex_chat_wire_compat::local::stock_instructions;
 use std::path::PathBuf;
 use tokio_util::sync::DropGuard;
+
+fn eligible_prefix(
+    config: &Config,
+    provider: &ModelProviderInfo,
+    model: &str,
+    prefix: LocalPrefix,
+) -> bool {
+    // Workstation supplies its fixed base at thread start. At app open the
+    // server may have no override yet. Never send a configured base as input.
+    config
+        .base_instructions
+        .as_deref()
+        .is_none_or(|base| base == stock_instructions(prefix))
+        && config.harness.resolve(model, Some(provider))
+            == codex_config::harness::HarnessMode::Minimal
+}
 
 fn failure(error: Error) -> CodexErr {
     match error {
@@ -127,6 +145,7 @@ impl SharedRuntime {
         &self,
         config: &Config,
         model: &str,
+        prefix: Option<LocalPrefix>,
         cancel: &CancellationToken,
     ) -> bool {
         if cancel.is_cancelled() {
@@ -144,7 +163,13 @@ impl SharedRuntime {
         }
         let ready = runtime
             .chat
-            .prepare("local", info, model, &cancel)
+            .prepare_with_prefix(
+                "local",
+                info,
+                model,
+                prefix.filter(|hint| eligible_prefix(config, info, model, *hint)),
+                &cancel,
+            )
             .await
             .is_ok();
         // After readiness, only selection withdrawal (or expiry) retires the
@@ -447,6 +472,41 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn only_matching_stock_desktop_hints_can_prefill() {
+        use codex_config::harness::Harness;
+
+        let mut config = crate::config::test_config().await;
+        let info = config.model_providers.get("local").unwrap().clone();
+        for model in [
+            "unsloth/Qwen3-1.7B-GGUF:Q4_K_M",
+            "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M",
+        ] {
+            for hint in [LocalPrefix::SimpleV1, LocalPrefix::AdvancedV1] {
+                for base in [None, Some(stock_instructions(hint).to_owned())] {
+                    config.base_instructions = base;
+                    for mode in [Harness::Auto, Harness::Minimal] {
+                        config.harness = mode;
+                        assert!(eligible_prefix(&config, &info, model, hint));
+                    }
+                    for mode in [Harness::Codex, Harness::Terminus] {
+                        config.harness = mode;
+                        assert!(!eligible_prefix(&config, &info, model, hint));
+                    }
+                }
+                config.harness = Harness::Auto;
+                let other = match hint {
+                    LocalPrefix::SimpleV1 => LocalPrefix::AdvancedV1,
+                    LocalPrefix::AdvancedV1 => LocalPrefix::SimpleV1,
+                };
+                config.base_instructions = Some(stock_instructions(other).to_owned());
+                assert!(!eligible_prefix(&config, &info, model, hint));
+                config.base_instructions = Some("synthetic override".to_owned());
+                assert!(!eligible_prefix(&config, &info, model, hint));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn real_turn_preempts_preparation_and_shutdown_cancels_it() -> anyhow::Result<()> {
         let config = crate::config::test_config().await;
         let shared = SharedRuntime::default();
@@ -476,9 +536,17 @@ mod tests {
         let shared = SharedRuntime::default();
         let model = "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M";
         let cancel = CancellationToken::new();
-        assert!(!shared.prepare(&config, model, &cancel).await);
+        assert!(
+            !shared
+                .prepare(&config, model, Some(LocalPrefix::AdvancedV1), &cancel)
+                .await
+        );
         cancel.cancel();
-        assert!(!shared.prepare(&config, model, &cancel).await);
+        assert!(
+            !shared
+                .prepare(&config, model, Some(LocalPrefix::AdvancedV1), &cancel)
+                .await
+        );
         shared.shutdown().await;
         assert_eq!(std::fs::read_dir(home.path())?.count(), 0);
         Ok(())

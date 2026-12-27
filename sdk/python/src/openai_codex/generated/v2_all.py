@@ -2546,12 +2546,18 @@ class InterpreterLocalModel(BaseModel):
     size_bytes: Annotated[int, Field(alias="sizeBytes", ge=0)]
 
 
+class InterpreterLocalPrefix(Enum):
+    simple_v1 = "simple-v1"
+    advanced_v1 = "advanced-v1"
+
+
 class InterpreterLocalPrepareParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         populate_by_name=True,
     )
     model: str | None
+    prefix: InterpreterLocalPrefix | None = None
 
 
 class InterpreterLocalPrepareResponse(BaseModel):

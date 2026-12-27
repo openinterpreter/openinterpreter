@@ -288,6 +288,7 @@ export type { InterpreterLocalCancelResponse } from "./InterpreterLocalCancelRes
 export type { InterpreterLocalListParams } from "./InterpreterLocalListParams";
 export type { InterpreterLocalListResponse } from "./InterpreterLocalListResponse";
 export type { InterpreterLocalModel } from "./InterpreterLocalModel";
+export type { InterpreterLocalPrefix } from "./InterpreterLocalPrefix";
 export type { InterpreterLocalPrepareParams } from "./InterpreterLocalPrepareParams";
 export type { InterpreterLocalPrepareResponse } from "./InterpreterLocalPrepareResponse";
 export type { InterpreterLocalProgressNotification } from "./InterpreterLocalProgressNotification";

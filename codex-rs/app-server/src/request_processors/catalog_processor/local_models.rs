@@ -14,12 +14,14 @@ use codex_app_server_protocol::InterpreterLocalAcquireResponse;
 use codex_app_server_protocol::InterpreterLocalCancelResponse;
 use codex_app_server_protocol::InterpreterLocalListResponse;
 use codex_app_server_protocol::InterpreterLocalModel;
+use codex_app_server_protocol::InterpreterLocalPrefix;
 use codex_app_server_protocol::InterpreterLocalPrepareResponse;
 use codex_app_server_protocol::InterpreterLocalProgressNotification;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::ServerNotification;
 use codex_config::ConfigLayerStack;
 use codex_gguf_cache::Progress;
+use codex_llama_server_runtime::LocalPrefix;
 use codex_llama_server_runtime::Runtime;
 use codex_provider_catalog::BundledProviderModelEntry;
 use codex_provider_catalog::bundled_provider_catalog_entry;
@@ -218,6 +220,7 @@ pub(crate) struct Preparations(Mutex<Option<Arc<Preparation>>>);
 #[derive(Debug)]
 pub(crate) struct Preparation {
     model: &'static str,
+    prefix: Option<InterpreterLocalPrefix>,
     cancel: CancellationToken,
     ready: tokio::sync::OnceCell<bool>,
 }
@@ -228,8 +231,10 @@ impl Preparations {
         request: &ClientRequest,
         disconnect: &CancellationToken,
     ) -> Option<Arc<Preparation>> {
-        let model = match request {
-            ClientRequest::InterpreterLocalPrepare { params, .. } => params.model.as_deref(),
+        let (model, prefix) = match request {
+            ClientRequest::InterpreterLocalPrepare { params, .. } => {
+                (params.model.as_deref(), params.prefix)
+            }
             ClientRequest::TurnStart { .. }
             | ClientRequest::TurnSteer { .. }
             | ClientRequest::ThreadSettingsUpdate { .. }
@@ -238,7 +243,7 @@ impl Preparations {
             | ClientRequest::ConfigBatchWrite { .. }
             | ClientRequest::ModelProviderConfigWrite { .. }
             | ClientRequest::AccountSessionsSwitch { .. }
-            | ClientRequest::LogoutAccount { .. } => None,
+            | ClientRequest::LogoutAccount { .. } => (None, None),
             _ => return None,
         };
         let mut slot = self
@@ -257,7 +262,11 @@ impl Preparations {
             return None;
         }
         let cancel = match slot.take() {
-            Some(old) if Some(old.model) == model && !old.cancel.is_cancelled() => {
+            Some(old)
+                if Some(old.model) == model
+                    && old.prefix == prefix
+                    && !old.cancel.is_cancelled() =>
+            {
                 if !old.ready.initialized() {
                     *slot = Some(Arc::clone(&old));
                     return Some(old);
@@ -275,6 +284,7 @@ impl Preparations {
         let entry = catalog().ok()?.iter().find(|entry| entry.id == id)?;
         let next = Arc::new(Preparation {
             model: &entry.id,
+            prefix,
             cancel,
             ready: Default::default(),
         });
@@ -396,7 +406,15 @@ impl CatalogRequestProcessor {
                         && Runtime::package_available()
                         && self
                             .thread_manager
-                            .prepare_local_engine(&self.config, job.model, &job.cancel)
+                            .prepare_local_engine_with_prefix(
+                                &self.config,
+                                job.model,
+                                job.prefix.map(|prefix| match prefix {
+                                    InterpreterLocalPrefix::SimpleV1 => LocalPrefix::SimpleV1,
+                                    InterpreterLocalPrefix::AdvancedV1 => LocalPrefix::AdvancedV1,
+                                }),
+                                &job.cancel,
+                            )
                             .await
                         && self.local_settings().await.is_ok()
                 })

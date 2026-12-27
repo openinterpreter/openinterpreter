@@ -1,12 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
+  "definitions": {
+    "InterpreterLocalPrefix": {
+      "enum": [
+        "simple-v1",
+        "advanced-v1"
+      ],
+      "type": "string"
+    }
+  },
   "properties": {
     "model": {
       "type": [
         "string",
         "null"
       ]
+    },
+    "prefix": {
+      "$ref": "#/definitions/InterpreterLocalPrefix"
     }
   },
   "required": [

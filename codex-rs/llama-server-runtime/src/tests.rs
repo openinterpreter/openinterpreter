@@ -558,3 +558,218 @@ async fn stale_withdrawal_cannot_retire_a_new_preparation() {
     .unwrap();
     f.assert_free();
 }
+
+#[tokio::test]
+async fn prefix_once_per_verified_child_and_never_after_foreground_use() {
+    let f = Fixture::new();
+    let cancel = CancellationToken::new();
+    let mut sent = 0;
+    for _ in 0..2 {
+        let mut lease = f
+            .runtime
+            .fixture_start(f.input("model"), &f.url, &cancel, Some(&cancel))
+            .await
+            .unwrap();
+        f.runtime
+            .prime_once(&mut lease, LocalPrefix::SimpleV1, &cancel, async {
+                sent += 1;
+                true
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(sent, 1);
+    let pid = f.pid();
+    drop(f.acquire("model").await.unwrap());
+    assert_eq!(pid, f.pid());
+    f.runtime.shutdown().await.unwrap();
+
+    let f = Fixture::new();
+    drop(f.acquire("model").await.unwrap());
+    let mut lease = f
+        .runtime
+        .fixture_start(f.input("model"), &f.url, &cancel, Some(&cancel))
+        .await
+        .unwrap();
+    f.runtime
+        .prime_once(&mut lease, LocalPrefix::SimpleV1, &cancel, async {
+            panic!("occupied slot")
+        })
+        .await
+        .unwrap();
+    drop(lease);
+    f.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn preempted_prefix_is_reaped_before_the_next_turn() {
+    PASSES.set(0);
+    let f = Fixture::new();
+    let cancel = CancellationToken::new();
+    let mut lease = f
+        .runtime
+        .fixture_start(f.input("model"), &f.url, &cancel, Some(&cancel))
+        .await
+        .unwrap();
+    let started = tokio::sync::Notify::new();
+    let race = async {
+        tokio::join!(
+            f.runtime
+                .prime_once(&mut lease, LocalPrefix::SimpleV1, &cancel, async {
+                    started.notify_one();
+                    std::future::pending().await
+                }),
+            async {
+                started.notified().await;
+                cancel.cancel();
+            }
+        )
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), race)
+        .await
+        .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    f.assert_free();
+    drop(lease);
+    drop(f.acquire("model").await.unwrap());
+    assert_eq!(PASSES.get(), 2);
+    f.runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_or_timed_out_prefix_leaves_no_request_or_child() {
+    for timeout in [false, true] {
+        let mut f = Fixture::new();
+        let cancel = CancellationToken::new();
+        let mut lease = f
+            .runtime
+            .fixture_start(f.input("model"), &f.url, &cancel, Some(&cancel))
+            .await
+            .unwrap();
+        f.runtime.timeout = Duration::from_millis(20);
+        let result = f
+            .runtime
+            .prime_once(&mut lease, LocalPrefix::SimpleV1, &cancel, async {
+                if timeout {
+                    std::future::pending().await
+                } else {
+                    false
+                }
+            })
+            .await;
+        assert!(matches!(
+            (timeout, result),
+            (true, Err(Error::Timeout)) | (false, Err(Error::Child))
+        ));
+        f.assert_free();
+        drop(lease);
+        f.runtime.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_an_in_flight_prefix_and_waits_for_reaping() {
+    let f = Fixture::new();
+    let cancel = CancellationToken::new();
+    let started = tokio::sync::Notify::new();
+    let mut lease = f
+        .runtime
+        .fixture_start(f.input("model"), &f.url, &cancel, Some(&cancel))
+        .await
+        .unwrap();
+    let finish = async {
+        let result = f
+            .runtime
+            .prime_once(&mut lease, LocalPrefix::SimpleV1, &cancel, async {
+                started.notify_one();
+                std::future::pending().await
+            })
+            .await;
+        drop(lease);
+        result
+    };
+    let stop = async {
+        started.notified().await;
+        f.runtime.shutdown().await
+    };
+    let (result, stopped) =
+        tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(finish, stop) })
+            .await
+            .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    stopped.unwrap();
+    f.assert_free();
+}
+
+#[tokio::test]
+async fn prefix_identity_is_scoped_to_the_child_and_active_leases_outlive_idle() {
+    let mut f = Fixture::new();
+    f.runtime.idle = Duration::from_millis(120);
+    let selection = CancellationToken::new();
+    let mut sends = 0;
+    for (id, version) in [
+        ("model", LocalPrefix::SimpleV1),
+        ("model", LocalPrefix::AdvancedV1),
+        ("model", LocalPrefix::AdvancedV1),
+        ("next", LocalPrefix::AdvancedV1),
+    ] {
+        let mut lease = f
+            .runtime
+            .fixture_start(f.input(id), &f.url, &selection, Some(&selection))
+            .await
+            .unwrap();
+        f.runtime
+            .prime_once(&mut lease, version, &selection, async {
+                sends += 1;
+                true
+            })
+            .await
+            .unwrap();
+    }
+    assert_eq!(sends, 3);
+    let pid = f.pid();
+    let mut turn = f.acquire("next").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(210)).await;
+    turn.check_listener().await.unwrap();
+    assert_eq!(f.pid(), pid);
+    selection.cancel();
+    turn.check_listener().await.unwrap();
+    drop(turn);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.runtime.slot.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.assert_free();
+}
+
+#[tokio::test]
+async fn dropping_inflight_prefix_withdraws_and_reaps_child() {
+    let f = Fixture::new();
+    let selection = CancellationToken::new();
+    let mut lease = f
+        .runtime
+        .fixture_start(f.input("model"), &f.url, &selection, Some(&selection))
+        .await
+        .unwrap();
+    let started = tokio::sync::Notify::new();
+    tokio::select! {
+        result = f.runtime.prime_once(&mut lease, LocalPrefix::AdvancedV1, &selection, async {
+            started.notify_one();
+            std::future::pending().await
+        }) => panic!("unexpected completion: {result:?}"),
+        _ = started.notified() => {}
+    }
+    assert!(selection.is_cancelled());
+    drop(lease);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while f.runtime.slot.lock().await.is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.assert_free();
+}

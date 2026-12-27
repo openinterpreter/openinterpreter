@@ -15666,6 +15666,13 @@
         ],
         "type": "object"
       },
+      "InterpreterLocalPrefix": {
+        "enum": [
+          "simple-v1",
+          "advanced-v1"
+        ],
+        "type": "string"
+      },
       "InterpreterLocalPrepareParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
@@ -15675,6 +15682,9 @@
               "string",
               "null"
             ]
+          },
+          "prefix": {
+            "$ref": "#/definitions/v2/InterpreterLocalPrefix"
           }
         },
         "required": [

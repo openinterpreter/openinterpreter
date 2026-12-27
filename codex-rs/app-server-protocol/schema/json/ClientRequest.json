@@ -2000,6 +2000,13 @@
       },
       "type": "object"
     },
+    "InterpreterLocalPrefix": {
+      "enum": [
+        "simple-v1",
+        "advanced-v1"
+      ],
+      "type": "string"
+    },
     "InterpreterLocalPrepareParams": {
       "additionalProperties": false,
       "properties": {
@@ -2008,6 +2015,9 @@
             "string",
             "null"
           ]
+        },
+        "prefix": {
+          "$ref": "#/definitions/InterpreterLocalPrefix"
         }
       },
       "required": [
