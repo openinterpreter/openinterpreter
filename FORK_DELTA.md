@@ -18,6 +18,9 @@ compatibility tests.
 Upstream workflow guidance does not add fork requirements: full-workspace
 Nextest is manual-only and remains an unproven Phase 2 item.
 
+The workspace manifest `codex-rs/Cargo.toml` also registers the verified GGUF
+cache crate. Its dependency list is recorded in `codex-rs/Cargo.lock`.
+
 | Upstream path | Reason |
 | --- | --- |
 | `.gitattributes` | Preserve exact branding and engine release manifest bytes on all candidate build hosts. |
@@ -40,7 +43,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `.github/workflows/v8-canary.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
-| `codex-rs/Cargo.toml` | Register the provider catalogue, verified GGUF cache, Chat Completions compatibility and build-time brand crates. |
+| `codex-rs/Cargo.toml` | Register the additive provider catalogue, Chat Completions compatibility and build-time brand crates. |
 | `codex-rs/app-server-protocol/schema/json/ClientRequest.json` | Regenerate native Goal request schema definitions. |
 | `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.schemas.json` | Regenerate bundled Goal revision and document schemas. |
 | `codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json` | Regenerate bundled v2 Goal revision and document schemas. |

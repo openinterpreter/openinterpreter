@@ -348,6 +348,8 @@ async fn request<F: Future<Output = Result<HttpResponse, Error>>>(
                     .and_then(|v| v.to_str().ok())
                     .ok_or(Error::Redirect)?;
                 url = url.join(location).map_err(|_| Error::Redirect)?;
+                // Regional CDN hosts documented by Hugging Face:
+                // https://huggingface.co/docs/hub/en/models-downloading#downloading-behind-a-proxy-or-firewall
                 if url.scheme() != "https"
                     || url.port().is_some()
                     || !url.username().is_empty()
@@ -355,7 +357,13 @@ async fn request<F: Future<Output = Result<HttpResponse, Error>>>(
                     || !matches!(
                         url.host_str(),
                         Some(
-                            "cas-bridge.xethub.hf.co" | "cdn-lfs.hf.co" | "cdn-lfs.huggingface.co"
+                            "cas-bridge.xethub.hf.co"
+                                | "cdn-lfs.hf.co"
+                                | "cdn-lfs.huggingface.co"
+                                | "us.gcp.cdn.hf.co"
+                                | "us.aws.cdn.hf.co"
+                                | "cdn-lfs-us-1.hf.co"
+                                | "cdn-lfs-eu-1.hf.co"
                         )
                     )
                 {

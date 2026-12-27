@@ -207,6 +207,60 @@ async fn failed_responses_never_publish_or_retain_partials() {
 }
 
 #[tokio::test]
+async fn regional_cdn_redirects_preserve_the_query_and_keep_errors_url_free() {
+    for host in [
+        "us.gcp.cdn.hf.co",
+        "us.aws.cdn.hf.co",
+        "cdn-lfs-us-1.hf.co",
+        "cdn-lfs-eu-1.hf.co",
+    ] {
+        let target = format!("https://{host}/model?Signature=synthetic");
+        let mut calls = 0;
+        let result = request(&fixture(), &mut |url| {
+            calls += 1;
+            if calls == 1 {
+                return ready(Ok(redirect(&target)));
+            }
+            assert!(url.as_str() == target);
+            ready(Ok(Response::builder().status(403).body("").unwrap().into()))
+        })
+        .await;
+        assert_eq!(calls, 2);
+        let Err(error @ Error::Status(StatusCode::FORBIDDEN)) = result else {
+            panic!("expected a CDN status error");
+        };
+        let message = format!("{error} {error:?}");
+        assert!(!message.contains(host));
+        assert!(!message.contains("synthetic"));
+    }
+}
+
+#[tokio::test]
+async fn regional_cdn_cannot_publish_a_wrong_digest() {
+    let dir = tempdir().unwrap();
+    let model = fixture();
+    let path = model.path(dir.path(), false).unwrap();
+    let mut corrupt = DATA.to_vec();
+    corrupt[12] ^= 1;
+    let mut replies = [
+        redirect("https://us.gcp.cdn.hf.co/model"),
+        Response::new(corrupt).into(),
+    ]
+    .into_iter();
+    let result = acquire(
+        dir.path(),
+        &model,
+        &CancellationToken::new(),
+        |_| {},
+        |_| ready(Ok(replies.next().unwrap())),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Digest)));
+    assert!(!path.exists());
+    assert!(!path.with_extension("gguf.partial").exists());
+}
+
+#[tokio::test]
 async fn redirects_are_bounded_and_checked_before_sending() {
     for target in [
         "http://cas-bridge.xethub.hf.co/file",
@@ -215,6 +269,14 @@ async fn redirects_are_bounded_and_checked_before_sending() {
         "https://cdn-lfs.hf.co:444/file",
         "https://127.0.0.1/file",
         "https://cdn-lfs.hf.co/loop",
+        "http://us.gcp.cdn.hf.co/file",
+        "https://user@us.aws.cdn.hf.co/file",
+        "https://:pass@cdn-lfs-us-1.hf.co/file",
+        "https://cdn-lfs-eu-1.hf.co:8443/file",
+        "https://us.gcp.cdn.hf.co.invalid/file",
+        "https://extra.us.aws.cdn.hf.co/file",
+        "https://cdn-lfs-us-2.hf.co/file",
+        "https://us.gcp.cdn.hf.co/loop",
     ] {
         let mut calls = 0;
         let result = request(&fixture(), &mut |_| {
