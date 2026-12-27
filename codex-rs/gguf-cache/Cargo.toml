@@ -1,0 +1,27 @@
+[package]
+name = "codex-gguf-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+codex-http-client = { workspace = true }
+codex-provider-catalog = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+futures = { workspace = true }
+reqwest = { workspace = true, features = ["stream"] }
