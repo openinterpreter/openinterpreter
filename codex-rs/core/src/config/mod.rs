@@ -663,6 +663,8 @@ pub struct GuardianInferenceProvider {
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// Keep automatic selection unresolved until the active step model is known.
+    pub harness: codex_config::harness::Harness,
     /// App-server-owned destination policy; other runtimes remain unmanaged.
     pub application_network_policy: codex_http_client::NetworkPolicy,
     /// Auth bootstrap routing installed by the app-server configuration owner.
@@ -4887,6 +4889,7 @@ impl Config {
         .map_err(std::io::Error::from)?;
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let mut config = Self {
+            harness: cfg.harness.unwrap_or_default(),
             plugins: cfg.plugins,
             prefer_mxc,
             model,

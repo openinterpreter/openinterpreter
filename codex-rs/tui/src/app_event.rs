@@ -730,6 +730,9 @@ pub(crate) enum AppEvent {
         log_id: u64,
     },
 
+    /// Start a fresh local chat with a one-thread harness override.
+    NewHarnessSession(codex_config::harness::Harness),
+
     /// Start a new session, optionally assigning it a name.
     NewSession {
         name: Option<String>,

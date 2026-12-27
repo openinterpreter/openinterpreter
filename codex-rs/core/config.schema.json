@@ -2736,6 +2736,14 @@
       },
       "type": "object"
     },
+    "Harness": {
+      "enum": [
+        "auto",
+        "codex",
+        "minimal"
+      ],
+      "type": "string"
+    },
     "History": {
       "additionalProperties": false,
       "description": "Settings that govern if and what will be written to `~/.codex/history.jsonl`.",
@@ -9382,6 +9390,14 @@
         }
       ],
       "description": "Goal-related settings."
+    },
+    "harness": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/Harness"
+        }
+      ],
+      "description": "Prompt and tool selection. Defaults to auto, based on the active model."
     },
     "hide_agent_reasoning": {
       "default": false,

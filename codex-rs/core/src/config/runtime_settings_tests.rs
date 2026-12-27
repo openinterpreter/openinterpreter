@@ -44,6 +44,21 @@ use tempfile::tempdir;
 use toml::Value as TomlValue;
 
 #[tokio::test]
+async fn interpreter_harness_loads_unresolved_selection() -> anyhow::Result<()> {
+    use codex_config::harness::Harness;
+    let home = tempdir()?;
+    for (text, expected) in [
+        ("model = 'vendor/coder'", Harness::Auto),
+        ("harness = 'minimal'", Harness::Minimal),
+        ("harness = 'codex'", Harness::Codex),
+    ] {
+        let config = load_base_toml(home.abs(), text).await?;
+        assert_eq!(config.harness, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_thread_unload_delay() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
     for (toml, seconds) in [

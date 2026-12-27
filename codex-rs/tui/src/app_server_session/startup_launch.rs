@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 #[derive(Clone, Default)]
 pub(crate) struct StartupLaunchChoices {
+    pub(crate) harness: Option<codex_config::harness::Harness>,
     pub(crate) server_defaults_unavailable: bool,
     pub(super) server_model_cleared: bool,
     pub(crate) service_tier: Option<Option<String>>,
@@ -120,6 +121,7 @@ impl StartupLaunchChoices {
             service_tier,
             model,
             effort,
+            harness: None,
             accepted_model_migration: false,
             persistent_available: false,
             provider: harness_overrides.model_provider.clone().or_else(|| {

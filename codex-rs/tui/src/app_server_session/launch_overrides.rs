@@ -91,6 +91,9 @@ impl LaunchOverrides {
                 overrides.insert(key.to_string(), serde_json::json!(effective[key]));
             }
         }
+        if thread_params_mode == ThreadParamsMode::Embedded && is_launch("harness") {
+            overrides.insert("harness".into(), serde_json::json!(effective["harness"]));
+        }
         if is_launch("features.concurrent_reasoning_summaries") {
             overrides
                 .entry("features".to_string())
@@ -133,11 +136,19 @@ impl LaunchOverrides {
         bypass_hook_trust: bool,
         choices: &super::StartupLaunchChoices,
     ) -> Self {
+        let mut launch = Self::capture(layers, features, mode, bypass_hook_trust);
+        if mode == ThreadParamsMode::Embedded
+            && let Some(harness) = choices.harness
+        {
+            launch
+                .overrides
+                .insert("harness".into(), serde_json::json!(harness));
+        }
         Self {
             model: choices.model.clone(),
             effort: choices.effort.clone(),
             service_tier: choices.service_tier.clone(),
-            ..Self::capture(layers, features, mode, bypass_hook_trust)
+            ..launch
         }
     }
 
@@ -169,4 +180,42 @@ pub(crate) fn launch_tier(layers: &ConfigLayerStack) -> Option<String> {
     launch_value(layers, "service_tier")?
         .as_str()
         .map(crate::service_tier_resolution::normalize_tier)
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use super::*;
+
+    #[test]
+    fn interpreter_harness_override_is_local_to_the_selected_launch() {
+        let layers = ConfigLayerStack::default()
+            .with_session_config(toml::from_str("harness = 'codex'").unwrap())
+            .unwrap();
+        let mut choices = super::super::StartupLaunchChoices::default();
+        let original = LaunchOverrides::for_launch(
+            &layers,
+            &Features::default(),
+            ThreadParamsMode::Embedded,
+            false,
+            &choices,
+        )
+        .into_request()
+        .unwrap();
+        assert_eq!(original["harness"], "codex");
+        choices.harness = Some(codex_config::harness::Harness::Minimal);
+        for mode in [
+            ThreadParamsMode::Embedded,
+            ThreadParamsMode::Remote,
+            ThreadParamsMode::Cloud,
+        ] {
+            let overrides =
+                LaunchOverrides::for_launch(&layers, &Features::default(), mode, false, &choices)
+                    .into_request()
+                    .unwrap_or_default();
+            assert_eq!(
+                overrides.get("harness"),
+                (mode == ThreadParamsMode::Embedded).then_some(&serde_json::json!("minimal"))
+            );
+        }
+    }
 }
