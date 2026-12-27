@@ -10,3 +10,47 @@ not choose a destination or credentials from chat input or request headers.
 It uses upstream request authentication, and it does not dispatch if auth
 fails or the request needs private Responses-only mechanisms. The legacy
 per-request upstream hint is intentionally not carried.
+
+## Built-in Local integration
+
+Core binds the explicit built-in `local` Chat provider after policy checks.
+The manager owns one runtime and each client session holds a turn lease
+through stream consumption and tool followups. A competing generation, including
+nested compaction, fails busy instead of waiting for its own turn to finish.
+
+- Resolve the private cache root as `config.codex_home.join("models")` for
+  listing, acquisition and inference. The cache appends
+  `huggingface/<owner>/<repo>/<filename>`. Protect the private root from
+  replacement and concurrent external writers.
+- For one selected ID, first check the manager's `local_model_live` after
+  policy admission. On a miss, use `codex_gguf_cache::open_verified`.
+  Full discovery checks every bundled entry. Keep it off the targeted send path.
+  A live result belongs only to that exact child, file, catalog ID and home.
+  Only explicit acquisition may call `codex_gguf_cache::download`. A missing
+  or invalid file terminates inference without downloading or switching routes.
+- Commit a new selection only after verified readiness. A failed replacement
+  may stop the previous process on the single port. The previous selection
+  can start again on the next turn. Keep paths and raw errors private.
+- The installed host must be in `bin/` with a reviewed native
+  `codex-resources/llama.cpp/llama-server[.exe]` under the same package root.
+  Installer provenance checks remain required. The manager shuts down the
+  engine on exit.
+
+### Preparation
+
+On initialized `codex_ui` stdio, use `interpreter/local/list` with
+`{"model":"<exact catalog ID>"}` for single-model admission. Only `{}` lists
+the full catalog. The same host, policy, gateway and file checks apply.
+
+For an explicit, downloaded built-in Local selection, the optional
+`interpreter/local/prepare` hint requires `{"model":"<exact catalog ID>"}`.
+It uses the manager's shared `LocalChat::prepare` and returns point-in-time
+`ready` status. It starts no conversation and sends no prompt. Duplicate
+hints share in-flight work. Foreground sends preempt unfinished preparation
+and use `with_turn` on the same owner. A cancelled cold start may require
+a fresh launch and full verification.
+
+Withdraw with `{"model":null}` on selection or context changes. Withdrawal
+and idle expiry act on the matching generation after lease release. Idle
+expiry is 60 seconds for a preparation-only engine and five minutes once
+used. Listing never renews the lease.

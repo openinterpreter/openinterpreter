@@ -166,6 +166,8 @@ use tracing::trace_span;
 use tracing::warn;
 use uuid::Uuid;
 
+mod terminus;
+
 const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
 
 /// Explicit MCP startup requirements retained across restarts within one user turn.
@@ -537,6 +539,7 @@ pub(crate) async fn run_turn(
     track_turn_resolved_config_analytics(&sess, &first_step_context, &input).await;
 
     let mut last_agent_message: Option<String> = None;
+    let mut terminus = terminus::State::default();
     let mut work = TurnWork::new(
         &sess.services.budget_policy,
         sess.thread_id(),
@@ -624,6 +627,9 @@ pub(crate) async fn run_turn(
         )
         .await;
 
+        if !pending_input.is_empty() {
+            terminus.interrupt();
+        }
         // Capture once so context, advertised tools, and tool calls share one request view.
         let step_context = match next_step_context.take() {
             Some(step_context) if pending_input.is_empty() => step_context,
@@ -706,6 +712,7 @@ pub(crate) async fn run_turn(
                 Arc::clone(&turn_diff_tracker),
                 &mut client_session,
                 sampling_request_input,
+                &mut terminus,
                 &mut unfinished_plan_id,
                 cancellation_token.child_token(),
             )
@@ -2217,7 +2224,11 @@ pub(crate) fn build_prompt(
                 provenance: None,
             }
         } else {
-            base_instructions
+            turn_context.harness_instructions(
+                &step_context.settings.model_info.slug,
+                base_instructions,
+                step_context.tool_router.terminus.is_some(),
+            )
         },
         output_schema: turn_context.final_output_json_schema.clone(),
         output_schema_strict: !crate::guardian::is_basic_session_source(
@@ -2261,6 +2272,7 @@ async fn run_sampling_request(
     turn_diff_tracker: SharedTurnDiffTracker,
     client_session: &mut ModelClientSession,
     input: SamplingInput,
+    terminus: &mut terminus::State,
     unfinished_plan_id: &mut Option<String>,
     cancellation_token: CancellationToken,
 ) -> CodexResult<Option<(SamplingRequestResult, Vec<String>)>> {
@@ -2417,6 +2429,7 @@ async fn run_sampling_request(
         drop(history);
         let mut draining_for_mailbox = false;
         let tool_cancellation = cancellation_token.child_token();
+        let mut terminal_response = terminus.prepare(&sampling_step_context, &mut prompt)?;
         let result = try_run_sampling_request(
             &mut sampling_request,
             tool_runtime.clone(),
@@ -2432,6 +2445,7 @@ async fn run_sampling_request(
             unfinished_plan_id,
             cancellation_token.child_token(),
             &mut draining_for_mailbox,
+            &mut terminal_response,
             &tool_cancellation,
         )
         .await;
@@ -2439,7 +2453,17 @@ async fn run_sampling_request(
             return Err(CodexErr::TurnAborted);
         }
         let err = match result {
-            Ok(output) => {
+            Ok(mut output) => {
+                if let Some(response) = terminal_response {
+                    let ctx = HandleOutputCtx {
+                        sess: Arc::clone(&sess),
+                        step_context: Arc::clone(&tool_runtime.step_context),
+                        turn_store: Arc::clone(&turn_store),
+                        tool_runtime: tool_runtime.clone(),
+                        cancellation_token: tool_cancellation.child_token(),
+                    };
+                    Box::pin(terminus.finish(response, ctx, &mut output)).await?;
+                }
                 return Ok(Some((output, notify_messages)));
             }
             Err(err) => match err.details() {
@@ -3364,6 +3388,7 @@ async fn try_run_sampling_request(
     unfinished_plan_id: &mut Option<String>,
     cancellation_token: CancellationToken,
     draining_for_mailbox: &mut bool,
+    terminal_response: &mut Option<terminus::Response>,
     tool_cancellation: &CancellationToken,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -3691,6 +3716,13 @@ async fn try_run_sampling_request(
                     .take()
                     .filter(|value| item.id().is_some_and(|id| id.as_str() == value.item_id))
                     .map(|value| value.requires_review);
+                if let Some(response) = terminal_response.as_mut()
+                    && !matches!(item, ResponseItem::Reasoning { .. })
+                {
+                    response.received(item, guardian_probe);
+                    active_item = None;
+                    continue;
+                }
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
                 if analytics_tool_call_ids.len() < MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE {
@@ -3856,6 +3888,13 @@ async fn try_run_sampling_request(
             }
             ResponseEvent::OutputItemAdded(item) => {
                 between_items = false;
+                if let Some(response) = terminal_response.as_mut()
+                    && !matches!(item, ResponseItem::Reasoning { .. })
+                {
+                    response.started(&item);
+                    active_item = Some(ActiveItem::Deferred);
+                    continue;
+                }
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
                 if !*draining_for_mailbox
@@ -4093,6 +4132,9 @@ async fn try_run_sampling_request(
                     });
                 }
                 if let Some(prompt) = retry_prompt {
+                    if let Some(response) = terminal_response.as_mut() {
+                        *response = terminus::Response::default();
+                    }
                     sampling_timing_guard.mark_resampled();
                     response_completed = false;
                     response_id_for_assessment = None;
@@ -4107,6 +4149,9 @@ async fn try_run_sampling_request(
                         Err(error) => break Err(error.into()),
                     };
                     continue;
+                }
+                if let Some(response) = terminal_response.as_mut() {
+                    response.settle(end_turn == Some(false), answer_moderation.clone());
                 }
                 if let Some(false) = end_turn {
                     needs_follow_up = true;

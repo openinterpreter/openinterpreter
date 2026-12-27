@@ -108,17 +108,15 @@ impl ConfigManager {
                 };
                 // Concurrent config loads may finish together if their actual inputs are unchanged.
                 let snapshot = match current.as_ref() {
-                    Some(snapshot) if snapshot.as_ref() == &next => Arc::clone(snapshot),
-                    _ => {
-                        let snapshot = Arc::new(next);
-                        *current = Some(Arc::clone(&snapshot));
-                        snapshot
-                    }
+                    Some(load) if load.snapshot.as_ref() == &next => Arc::clone(&load.snapshot),
+                    _ => Arc::new(next),
                 };
-                Ok(ApplicationPolicyLoad {
+                let load = ApplicationPolicyLoad {
                     cloud_config: CloudConfigBundleLoader::from_snapshot(cloud_snapshot),
                     snapshot,
-                })
+                };
+                *current = Some(load.clone());
+                Ok(load)
             }
             Err(error) => {
                 self.fail_application_policy(revision)?;
@@ -138,7 +136,7 @@ impl ConfigManager {
         if self.network_policy.policy().revision() != load.snapshot.revision
             || !current
                 .as_ref()
-                .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &load.snapshot))
+                .is_some_and(|snapshot| Arc::ptr_eq(&snapshot.snapshot, &load.snapshot))
         {
             return Err(io::Error::other(NetworkPolicyDenied::Revoked));
         }

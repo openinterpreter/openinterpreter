@@ -321,6 +321,9 @@ impl ExecCommandHandler {
                 Ok(boxed_tool_output(response))
             }
             Err(UnifiedExecError::Cancelled) => Ok(aborted()),
+            Err(UnifiedExecError::BubblewrapSetup) => Err(FunctionCallError::RespondToModel(
+                UnifiedExecError::BubblewrapSetup.to_string(),
+            )),
             Err(UnifiedExecError::SandboxDenied {
                 output,
                 original_token_count,

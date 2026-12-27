@@ -245,6 +245,17 @@ pub(crate) struct LocalAgentRuntime {
 }
 
 impl LocalAgentRuntime {
+    pub(crate) fn local_chat(
+        &self,
+        config: &crate::config::Config,
+    ) -> CodexResult<Arc<crate::client::local::Runtime>> {
+        self.manager
+            .upgrade()
+            .ok_or_else(|| CodexErr::InvalidRequest("Local runtime is unavailable".into()))?
+            .local_chat
+            .get(config)
+    }
+
     pub(super) fn new(
         manager: Weak<ThreadManagerState>,
         thread_id_generator: ThreadIdGenerator,

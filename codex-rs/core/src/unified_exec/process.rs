@@ -399,10 +399,14 @@ impl UnifiedExecProcess {
         }
         let exec_output = ExecToolCallOutput {
             exit_code,
+            timed_out: self.timed_out(),
             stderr: StreamOutput::new(text.to_string()),
             aggregated_output: StreamOutput::new(text.to_string()),
             ..Default::default()
         };
+        if crate::sandboxing::bubblewrap_setup_failure(sandbox_type, &exec_output) {
+            return Err(UnifiedExecError::BubblewrapSetup);
+        }
         let likely_sandbox_denial = is_likely_sandbox_denied(sandbox_type, &exec_output);
         if likely_sandbox_denial {
             record_filesystem_sandbox_violation(sandbox_type, &exec_output);

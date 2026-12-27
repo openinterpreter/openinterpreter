@@ -31,6 +31,7 @@ from .v2_all import GatewayOAuthChangedNotification
 from .v2_all import GuardianWarningNotification
 from .v2_all import HookCompletedNotification
 from .v2_all import HookStartedNotification
+from .v2_all import InterpreterLocalProgressNotification
 from .v2_all import ItemCompletedNotification
 from .v2_all import ItemGuardianApprovalReviewCompletedNotification
 from .v2_all import ItemGuardianApprovalReviewStartedNotification
@@ -119,6 +120,7 @@ KnownNotificationPayload: TypeAlias = (
     | GuardianWarningNotification
     | HookCompletedNotification
     | HookStartedNotification
+    | InterpreterLocalProgressNotification
     | ItemCompletedNotification
     | ItemGuardianApprovalReviewCompletedNotification
     | ItemGuardianApprovalReviewStartedNotification
@@ -202,6 +204,7 @@ NOTIFICATION_MODELS: dict[str, type[KnownNotificationPayload]] = {
     "guardianWarning": GuardianWarningNotification,
     "hook/completed": HookCompletedNotification,
     "hook/started": HookStartedNotification,
+    "interpreter/local/progress": InterpreterLocalProgressNotification,
     "item/agentMessage/delta": AgentMessageDeltaNotification,
     "item/autoApprovalReview/completed": ItemGuardianApprovalReviewCompletedNotification,
     "item/autoApprovalReview/started": ItemGuardianApprovalReviewStartedNotification,

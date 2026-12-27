@@ -4,6 +4,32 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn sandbox_setup_warning_stays_visible_in_live_and_expanded_views() {
+    let message = codex_protocol::error::SandboxErr::BubblewrapSetup.to_string();
+    let cell = new_warning_event(message.clone());
+    let visible = cell.display_lines(48);
+    assert_eq!(visible, cell.transcript_lines(48));
+    let text = visible
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(text.contains("Request blocked"));
+    assert!(text.contains("administrator"));
+    assert_eq!(cell.live_raw_lines(), cell.raw_lines());
+    assert!(!cell.live_raw_lines().is_empty());
+    assert_eq!(
+        cell.compact_hyperlink_lines(48),
+        cell.transcript_hyperlink_lines(48)
+    );
+    assert!(
+        new_warning_event(format!("other {message}"))
+            .display_lines(48)
+            .is_empty()
+    );
+}
+
+#[test]
 fn usage_warnings_render_in_both_transcripts_including_composites() {
     let message = "Only 8% of your 5h limit remains. Run /status for details.";
     let usage = new_visible_warning_event(message.into());

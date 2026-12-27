@@ -394,6 +394,19 @@ impl App {
                 if backend != app_server.backend_id()
                     || self.chat_widget.pending_plugin_mentions_refresh != Some(request_id)
                     || cwds_differ(cwd, self.config.cwd.as_path()) => {}
+            AppEvent::NewHarnessSession(harness) => {
+                if app_server.thread_params_mode() == crate::ThreadParamsMode::Embedded {
+                    crate::boxed_future!(self.start_fresh_session(
+                        tui, app_server, FreshSessionStart::Harness(harness),
+                        /*initial_user_message*/ None, /*new_thread_name*/ None,
+                    ))
+                    .await;
+                } else {
+                    self.chat_widget.add_error_message(
+                        "Harness switching requires a local session.".into(),
+                    );
+                }
+            }
             AppEvent::ChooseNewSessionCheckout { name }
                 if self.chat_widget.managed_worktree_available() =>
             {

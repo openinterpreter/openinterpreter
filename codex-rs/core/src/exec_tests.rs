@@ -35,6 +35,38 @@ fn make_exec_output(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_setup_raw_exec_discards_launcher_details() {
+    let bytes = |text: &str| StreamOutput {
+        text: text.as_bytes().to_vec(),
+        truncated_after_lines: None,
+    };
+    let stderr = bytes("bwrap: No permissions to create a new namespace, see /synthetic/private");
+    let error = finalize_exec_result(
+        Ok(RawExecToolCallOutput {
+            exit_status: ExitStatus::from_raw(1 << 8),
+            stdout: bytes(""),
+            aggregated_output: stderr.clone(),
+            stderr,
+            timed_out: false,
+        }),
+        SandboxType::LinuxSeccomp,
+        Duration::ZERO,
+        ExecCapturePolicy::ShellTool,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error.details(),
+        codex_protocol::error::CodexErrorDetails::Sandbox(SandboxErr::BubblewrapSetup)
+    ));
+    let text = error.to_string();
+    assert!(text.contains("Request blocked"));
+    assert!(text.contains("sandbox setup failure"));
+    assert!(text.contains("administrator"));
+    assert!(!text.contains("/synthetic"));
+}
+
 #[test]
 fn sandbox_detection_requires_keywords() {
     let output = make_exec_output(/*exit_code*/ 1, "", "", "");

@@ -16,6 +16,12 @@
     "models": [
       {
         "id": "yuxinlu1/gemma-4-12B-agentic-fable5-composer2.5-v2-3.5x-tau2-GGUF:Q4_K_M",
+        "gguf": {
+          "revision": "190a31365a6b80a692349be34ccdac730cad4fe4",
+          "filename": "gemma4-v2-Q4_K_M.gguf",
+          "expected_bytes": 7381381664,
+          "sha256": "0b9506cab36f7f818e34f9c0f5a3d6568d0b37100f3a3e1092e2eec3c4c96791"
+        },
         "display_name": "Gemma 4 12B Agentic Fable5 Composer",
         "description": "Best quality Local default \u2022 Public HF download \u2022 llama.cpp tool calling",
         "reasoning": false,
@@ -27,6 +33,12 @@
       },
       {
         "id": "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M",
+        "gguf": {
+          "revision": "ebb2015119c907b064c512bf053e945850b5875f",
+          "filename": "qwen2.5-coder-0.5b-instruct-q4_k_m.gguf",
+          "expected_bytes": 491400064,
+          "sha256": "1d9614638d18024d0fbb36575a15f1302a3adf044df10345688ec4f6e1c4ff32"
+        },
         "display_name": "Qwen2.5 Coder 0.5B",
         "description": "Tiny coding baseline \u2022 Public HF download \u2022 experimental",
         "reasoning": false,
@@ -38,6 +50,12 @@
       },
       {
         "id": "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF:Q4_K_M",
+        "gguf": {
+          "revision": "f86cb2c1fa58255f8052cc32aeede1b7482d4361",
+          "filename": "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf",
+          "expected_bytes": 1117320768,
+          "sha256": "cc324af070c2ecbfd324a30884d2f951a7ff756aba85cb811a6ec436933bb046"
+        },
         "display_name": "Qwen2.5 Coder 1.5B",
         "description": "Small coding model \u2022 Public HF download \u2022 experimental",
         "reasoning": false,
@@ -49,6 +67,12 @@
       },
       {
         "id": "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M",
+        "gguf": {
+          "revision": "f74adce6aa16316c625447af059dbebe4983757c",
+          "filename": "qwen2.5-coder-3b-instruct-q4_k_m.gguf",
+          "expected_bytes": 2104932800,
+          "sha256": "724fb256bec1ff062b2f65e4569e871ad2e95ab2a3989723d1769c54294730b7"
+        },
         "display_name": "Qwen2.5 Coder 3B",
         "description": "Small coding model \u2022 Public HF download \u2022 experimental",
         "reasoning": false,
@@ -60,6 +84,12 @@
       },
       {
         "id": "unsloth/Qwen3-1.7B-GGUF:Q4_K_M",
+        "gguf": {
+          "revision": "d7f544eead698dbd1f15126ef60b45a1e1933222",
+          "filename": "Qwen3-1.7B-Q4_K_M.gguf",
+          "expected_bytes": 1107409472,
+          "sha256": "b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897"
+        },
         "display_name": "Qwen3 1.7B",
         "description": "Small reasoning/tool model \u2022 Public HF download \u2022 experimental",
         "reasoning": false,

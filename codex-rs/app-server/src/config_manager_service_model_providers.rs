@@ -51,7 +51,7 @@ pub(super) fn has_external_auth(config: &TomlValue) -> bool {
             .any(|headers| !headers.is_empty())
 }
 
-pub(super) fn valid_endpoint(value: &str) -> bool {
+pub(crate) fn valid_endpoint(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.has_host()

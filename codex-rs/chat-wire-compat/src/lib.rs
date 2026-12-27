@@ -1,4 +1,5 @@
 mod client;
+pub mod local;
 mod messages;
 mod messages_output_limit;
 mod request;

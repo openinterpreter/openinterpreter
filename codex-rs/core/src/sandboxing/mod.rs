@@ -6,6 +6,12 @@ local launcher takes ownership. Remote launches retain the portable paths and
 permissions sent to the executor.
 */
 
+mod setup;
+pub(crate) use setup::LauncherPreview;
+pub(crate) use setup::bubblewrap_setup_failure;
+pub(crate) use setup::bubblewrap_setup_text;
+pub(crate) use setup::setup_failure_output;
+
 use crate::exec::ExecCapturePolicy;
 use crate::exec::ExecExpiration;
 use crate::exec::StdoutStream;

@@ -79,7 +79,7 @@ pub(crate) struct ConfigManager {
     network_policy: codex_http_client::NetworkPolicyController,
     local_network_policy: codex_http_client::NetworkPolicyController,
     network_policy_reload: Arc<tokio::sync::Semaphore>,
-    network_policy_snapshot: Arc<RwLock<Option<Arc<ApplicationPolicySnapshot>>>>,
+    network_policy_snapshot: Arc<RwLock<Option<ApplicationPolicyLoad>>>,
     /// Captured before config loading so a reload also revokes pending startups.
     mcp_ema_cancellation: Arc<Mutex<EmaCancellationRoots>>,
 }
@@ -114,6 +114,7 @@ pub(crate) struct CloudStartupConfig {
 }
 
 /// Configuration and policy must finish loading against the same account and cloud snapshot.
+#[derive(Clone)]
 pub(crate) struct ApplicationPolicyLoad {
     cloud_config: CloudConfigBundleLoader,
     snapshot: Arc<ApplicationPolicySnapshot>,
@@ -939,6 +940,46 @@ impl ConfigManager {
             config.use_search_mcp = Some(false);
         }
         Ok(config)
+    }
+
+    /// Inspect global device settings against the last delivered policy without invoking
+    /// a cloud getter, resolving auth, loading project config or fetching a thread layer.
+    /// Only the stdio host (which has a NoopThreadConfigLoader) uses this path.
+    pub(crate) async fn offline_device_layers(&self) -> std::io::Result<ConfigLayerStack> {
+        let unavailable = || std::io::Error::other("Device policy unavailable");
+        let load = self
+            .network_policy_snapshot
+            .read()
+            .map_err(|_| unavailable())?
+            .clone()
+            .ok_or_else(unavailable)?;
+        self.check_application_policy_load(&load)?;
+        let overrides = self
+            .cli_overrides
+            .read()
+            .map_err(|_| unavailable())?
+            .clone();
+        let layers = load_config_layers_state(
+            LOCAL_FS.as_ref(),
+            &self.codex_home,
+            /*cwd*/ None,
+            &overrides,
+            codex_config::ConfigLoadOptions {
+                loader_overrides: self.loader_overrides().clone(),
+                strict_config: self.strict_config,
+                cloud_config_bundle: load.cloud_config.clone(),
+            },
+            &codex_config::NoopThreadConfigLoader,
+        )
+        .await?;
+        self.check_application_policy_load(&load)?;
+        layers.ensure_config_server_applied()?;
+        if layers.cloud_config_binding().is_some_and(|binding| {
+            binding.read().status != codex_config::CloudConfigBundleBindingStatus::Current
+        }) {
+            return Err(unavailable());
+        }
+        Ok(layers)
     }
 
     pub(crate) async fn load_config_layers_for_cwd(

@@ -736,6 +736,37 @@ impl Session {
         session_source: &SessionSource,
         allow_provider_model_fallback: bool,
     ) -> CodexResult<(String, CatalogModel)> {
+        // Native inference requires the exact selected ID. Never refresh a remote
+        // catalog or substitute a default model for an invalid selection.
+        if crate::client::local::is_native(config, &config.model_provider)? {
+            let selected = config.model.as_deref();
+            let model = config
+                .model_provider
+                .bundled_compat_catalog()
+                .and_then(|entry| {
+                    entry
+                        .models
+                        .iter()
+                        .find(|m| Some(m.id.as_str()) == selected)
+                })
+                .ok_or_else(|| {
+                    CodexErr::InvalidRequest("Select an exact Local catalog model".into())
+                })?;
+            let info = models_manager
+                .get_model_info(&model.id, &config.to_models_manager_config())
+                .await;
+            // Managers can synthesize plausible metadata for an unknown slug.
+            // Only the bundled catalog can authorize a native selection.
+            if info.origin != codex_protocol::openai_models::ModelOrigin::Bundled
+                || info.slug != model.id
+                || info.resolved_context_window() != model.context_window
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "Local requires the bundled model and context window".into(),
+                ));
+            }
+            return Ok((model.id.clone(), info));
+        }
         // Child catalogs are initialized by their selector. Reading only memory here
         // preserves the loaded snapshot shared with the parent.
         let refresh_strategy = if session_source.is_non_root_agent() {

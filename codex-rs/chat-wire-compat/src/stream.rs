@@ -163,7 +163,11 @@ async fn process_chat_sse(
 
     loop {
         let start = Instant::now();
-        let response = timeout(idle_timeout, stream.next()).await;
+        let response = tokio::select! {
+            biased;
+            _ = tx_event.closed() => return,
+            response = timeout(idle_timeout, stream.next()) => response,
+        };
         if let Some(telemetry) = telemetry.as_ref() {
             telemetry.on_sse_poll(&response, start.elapsed());
         }
@@ -602,6 +606,29 @@ mod tests {
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn dropping_the_consumer_closes_even_a_stalled_chat_body() {
+        let (guard, dropped) = tokio::sync::oneshot::channel::<()>();
+        let body = futures::stream::once(async move {
+            let _guard = guard;
+            std::future::pending().await
+        });
+        let stream = spawn_chat_stream(
+            Box::pin(body),
+            Duration::from_secs(60),
+            None,
+            HashMap::new(),
+        );
+        tokio::task::yield_now().await;
+        drop(stream);
+        assert!(
+            timeout(Duration::from_secs(2), dropped)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 
     #[test]
     fn extract_text_deltas_supports_string_and_array_shapes() {

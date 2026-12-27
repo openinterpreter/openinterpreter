@@ -1,0 +1,12 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "model": {
+      "description": "Omit for discovery. When present, only this exact catalog ID is checked.",
+      "type": "string"
+    }
+  },
+  "title": "InterpreterLocalListParams",
+  "type": "object"
+}

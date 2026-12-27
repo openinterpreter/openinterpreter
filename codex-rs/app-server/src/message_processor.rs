@@ -128,8 +128,23 @@ const CONNECTION_RPC_DRAIN_TIMEOUT: Duration = Duration::from_secs(/*secs*/ 30);
 fn deserialize_client_request(request: JSONRPCRequest) -> Result<ClientRequest, JSONRPCErrorError> {
     reject_obsolete_request_fields(&request)?;
 
-    ClientRequest::try_from(request)
-        .map_err(|err| invalid_request(format!("Invalid request: {err}")))
+    // Serde errors can quote arbitrary input, including unknown field names.
+    let local = request.method.starts_with("interpreter/local/");
+    if local
+        && !request
+            .params
+            .as_ref()
+            .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(invalid_params("Expected a Local parameter object"));
+    }
+    ClientRequest::try_from(request).map_err(|err| {
+        if local {
+            invalid_params("Invalid Local request")
+        } else {
+            invalid_request(format!("Invalid request: {err}"))
+        }
+    })
 }
 
 fn reject_obsolete_request_fields(request: &JSONRPCRequest) -> Result<(), JSONRPCErrorError> {
@@ -190,12 +205,22 @@ pub(crate) struct MessageProcessor {
     request_serialization_queues: RequestSerializationQueues,
 }
 
+/// Request-specific state captured in receive order before dispatching async work.
+struct RequestReservations {
+    event_stream_ready: Option<McpEventStreamReady>,
+    search_cancel_target: Option<CancellationToken>,
+    local_download: Option<crate::request_processors::local_models::Download>,
+    local_preparation: Option<Arc<crate::request_processors::local_models::Preparation>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct ConnectionSessionState {
     pub(crate) disconnect: CancellationToken,
     pub(crate) rpc_gate: Arc<ConnectionRpcGate>,
     pub(crate) origin: crate::transport::ConnectionOrigin,
     pub(crate) mcp_event_streams: McpEventStreams,
+    local_downloads: crate::request_processors::local_models::Downloads,
+    local_preparations: crate::request_processors::local_models::Preparations,
     initialized: OnceLock<InitializedConnectionSessionState>,
     pub(crate) routing: Arc<ConnectionRouting>,
 }
@@ -225,6 +250,8 @@ impl ConnectionSessionState {
             disconnect: CancellationToken::new(),
             rpc_gate: Arc::new(rpc_gate),
             mcp_event_streams: McpEventStreams::default(),
+            local_downloads: Default::default(),
+            local_preparations: Default::default(),
             initialized: OnceLock::new(),
             routing: Arc::default(),
         }
@@ -731,21 +758,31 @@ impl MessageProcessor {
         session: Arc<ConnectionSessionState>,
     ) -> Option<ConnectionActivation> {
         let request_method = request.method.as_str();
-        tracing::trace!(
-            ?connection_id,
-            request_id = ?request.id,
-            "app-server request: {request_method}"
-        );
         let request_id = ConnectionRequestId {
             connection_id,
             request_id: request.id.clone(),
         };
-        let request_span =
-            crate::app_server_tracing::request_span(&request, transport, connection_id, &session);
-        let request_trace = request.trace.as_ref().map(|trace| W3cTraceContext {
-            traceparent: trace.traceparent.clone(),
-            tracestate: trace.tracestate.clone(),
-        });
+        // A background Local hint must not start or propagate an RPC trace.
+        let (request_span, request_trace) = if request_method == "interpreter/local/prepare" {
+            (tracing::Span::none(), None)
+        } else {
+            tracing::trace!(
+                ?connection_id,
+                request_id = ?request.id,
+                "app-server request: {request_method}"
+            );
+            let span = crate::app_server_tracing::request_span(
+                &request,
+                transport,
+                connection_id,
+                &session,
+            );
+            let trace = request.trace.as_ref().map(|trace| W3cTraceContext {
+                traceparent: trace.traceparent.clone(),
+                tracestate: trace.tracestate.clone(),
+            });
+            (span, trace)
+        };
         let request_context = RequestContext::new(
             request_id.clone(),
             request_method,
@@ -779,8 +816,16 @@ impl MessageProcessor {
             connection_id,
             request_id: request.id().clone(),
         };
-        let request_span =
-            crate::app_server_tracing::typed_request_span(&request, connection_id, &session);
+        let request_span = if matches!(&request, ClientRequest::InterpreterLocalPrepare { .. }) {
+            tracing::Span::none()
+        } else {
+            tracing::trace!(
+                ?connection_id,
+                request_id = ?request_id.request_id,
+                "app-server typed request"
+            );
+            crate::app_server_tracing::typed_request_span(&request, connection_id, &session)
+        };
         let mut request_context = RequestContext::new(
             request_id.clone(),
             request.method_name(),
@@ -788,11 +833,6 @@ impl MessageProcessor {
             /*parent_trace*/ None,
         );
         request_context.cancellation = cancellation;
-        tracing::trace!(
-            ?connection_id,
-            request_id = ?request_id.request_id,
-            "app-server typed request"
-        );
         let initialized = self
             .run_request_with_context(request_context.clone(), async {
                 let Some(activation) = self
@@ -1079,6 +1119,9 @@ impl MessageProcessor {
             | ClientRequest::TurnSettingsUpdate { .. }
             | ClientRequest::ThreadDelete { .. }
             | ClientRequest::ThreadArchive { .. } => (Some(self.turn_admission.admit()?), false),
+            ClientRequest::InterpreterLocalPrepare { params, .. } if params.model.is_some() => {
+                (Some(self.turn_admission.admit()?), true)
+            }
             ClientRequest::ThreadSample { .. }
             | ClientRequest::ThreadGuardianReview { .. }
             | ClientRequest::TurnStart { .. }
@@ -1127,6 +1170,20 @@ impl MessageProcessor {
             }
             _ => None,
         };
+        // Reserve before spawning. A cancel already buffered behind an acquire must
+        // see its ID even when the acquire task has not yet been polled.
+        let local_download = session.local_downloads.admit(
+            &codex_request,
+            connection_id,
+            session.origin,
+            session.app_server_client_name(),
+            &session.disconnect,
+        )?;
+        // Local host admission above must precede any selection change. Preserve
+        // wire order even when a subsequent withdrawal or send runs first.
+        let local_preparation = session
+            .local_preparations
+            .admit(&codex_request, &session.disconnect);
         let serialization_scope = codex_request.serialization_scope();
         let error_request_id = connection_request_id.clone();
         let rpc_gate = Arc::clone(&session.rpc_gate);
@@ -1154,8 +1211,12 @@ impl MessageProcessor {
                             codex_request,
                             request_context,
                             session,
-                            event_stream_ready,
-                            search_cancel_target,
+                            RequestReservations {
+                                event_stream_ready,
+                                search_cancel_target,
+                                local_download,
+                                local_preparation,
+                            },
                         ),
                     ))
                     .await;
@@ -1211,9 +1272,14 @@ impl MessageProcessor {
         codex_request: ClientRequest,
         request_context: RequestContext,
         session: Arc<ConnectionSessionState>,
-        event_stream_ready: Option<McpEventStreamReady>,
-        search_cancel_target: Option<tokio_util::sync::CancellationToken>,
+        reservations: RequestReservations,
     ) -> Result<(), JSONRPCErrorError> {
+        let RequestReservations {
+            event_stream_ready,
+            search_cancel_target,
+            local_download,
+            local_preparation,
+        } = reservations;
         let connection_id = connection_request_id.connection_id;
         let app_server_client_name = session.app_server_client_name().map(str::to_string);
         let client_version = session.client_version().map(str::to_string);
@@ -1876,6 +1942,33 @@ impl MessageProcessor {
             }
             ClientRequest::PluginUninstall { params, .. } => {
                 self.plugin_processor.plugin_uninstall(params).await
+            }
+            ClientRequest::InterpreterLocalList { params, .. } => {
+                Box::pin(
+                    self.catalog_processor
+                        .local_list(params.model.as_deref(), &session.disconnect),
+                )
+                .await
+            }
+            ClientRequest::InterpreterLocalPrepare { .. } => {
+                Box::pin(self.catalog_processor.local_prepare(local_preparation)).await
+            }
+            ClientRequest::InterpreterLocalAcquire { .. } => {
+                let download =
+                    local_download.ok_or_else(|| invalid_request("Local request unavailable"))?;
+                Box::pin(self.catalog_processor.local_acquire(download)).await
+            }
+            ClientRequest::InterpreterLocalCancel { params, .. } => {
+                session.local_downloads.cancel(&params.download_id)
+            }
+            ClientRequest::InterpreterProviderList { params, .. } => {
+                Box::pin(self.catalog_processor.interpreter_provider_list(params)).await
+            }
+            ClientRequest::InterpreterHarnessList { params, .. } => {
+                Box::pin(self.catalog_processor.interpreter_harness_list(params)).await
+            }
+            ClientRequest::InterpreterModelList { params, .. } => {
+                Box::pin(self.catalog_processor.interpreter_model_list(params)).await
             }
             ClientRequest::ModelList { params, .. } => {
                 self.catalog_processor.model_list(params).await

@@ -806,6 +806,9 @@ fn finalize_exec_result(
                 }));
             }
 
+            if crate::sandboxing::bubblewrap_setup_failure(sandbox_type, &exec_output) {
+                return Err(CodexErr::Sandbox(SandboxErr::BubblewrapSetup));
+            }
             if is_likely_sandbox_denied(sandbox_type, &exec_output) {
                 if capture_policy != ExecCapturePolicy::SensitiveFullBuffer {
                     record_filesystem_sandbox_violation(sandbox_type, &exec_output);

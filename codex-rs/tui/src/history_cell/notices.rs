@@ -98,7 +98,10 @@ pub(crate) fn new_warning_event(message: String) -> WarningHistoryCell {
     let style = crate::style::status_style(crate::style::StatusTone::Attention);
     WarningHistoryCell {
         server_version_notice: false,
-        visible_in_transcript: false,
+        // The warning wire format has no reason code. Match only the shared
+        // launcher error so it stays visible even for folded command groups.
+        visible_in_transcript: message
+            == codex_protocol::error::SandboxErr::BubblewrapSetup.to_string(),
         key: message.clone(),
         diagnostic: message.clone(),
         details: PrefixedWrappedHistoryCell::new(

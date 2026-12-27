@@ -2193,6 +2193,7 @@ dependencies = [
  "codex-feedback",
  "codex-file-search",
  "codex-file-watcher",
+ "codex-gguf-cache",
  "codex-git-attribution",
  "codex-git-utils",
  "codex-goal-extension",
@@ -2203,6 +2204,7 @@ dependencies = [
  "codex-hooks",
  "codex-http-client",
  "codex-image-generation-extension",
+ "codex-llama-server-runtime",
  "codex-login",
  "codex-mcp",
  "codex-mcp-extension",
@@ -2219,6 +2221,7 @@ dependencies = [
  "codex-plugin",
  "codex-prompts",
  "codex-protocol",
+ "codex-provider-catalog",
  "codex-queue-extension",
  "codex-rmcp-client",
  "codex-rollout",
@@ -2661,15 +2664,21 @@ dependencies = [
  "bytes",
  "codex-api",
  "codex-client",
+ "codex-llama-server-runtime",
+ "codex-model-provider-info",
  "codex-protocol",
  "eventsource-stream",
  "futures",
  "http 1.4.0",
  "pretty_assertions",
+ "reqwest 0.12.28",
  "schemars 0.8.22",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -3794,6 +3803,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-gguf-cache"
+version = "0.0.72"
+dependencies = [
+ "codex-http-client",
+ "codex-provider-catalog",
+ "futures",
+ "hex",
+ "http 1.4.0",
+ "reqwest 0.12.28",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "codex-git-attribution"
 version = "0.0.72"
 dependencies = [
@@ -4236,6 +4263,20 @@ dependencies = [
  "test-case",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "codex-llama-server-runtime"
+version = "0.0.72"
+dependencies = [
+ "cc",
+ "codex-gguf-cache",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

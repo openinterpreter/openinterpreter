@@ -170,6 +170,12 @@ impl Session {
             "building step world state"
         );
         let render_current_instructions = || {
+            if step_context.tool_router.terminus.is_some() {
+                return crate::harness::TERMINUS_INSTRUCTIONS.to_owned();
+            }
+            if turn_context.uses_minimal_harness(&model_info.slug) {
+                return crate::harness::MINIMAL_INSTRUCTIONS.to_owned();
+            }
             let instructions = render_model_instructions(model_info);
             if !turn_context.config.update_plan_enabled
                 && turn_context.config.model_catalog.is_none()

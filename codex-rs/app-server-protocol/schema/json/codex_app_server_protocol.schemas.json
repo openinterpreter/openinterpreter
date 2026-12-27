@@ -1820,6 +1820,174 @@
             },
             "method": {
               "enum": [
+                "interpreter/local/list"
+              ],
+              "title": "Interpreter/local/listRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterLocalListParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/local/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/local/acquire"
+              ],
+              "title": "Interpreter/local/acquireRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterLocalAcquireParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/local/acquireRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/local/cancel"
+              ],
+              "title": "Interpreter/local/cancelRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterLocalCancelParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/local/cancelRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/local/prepare"
+              ],
+              "title": "Interpreter/local/prepareRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterLocalPrepareParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/local/prepareRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/provider/list"
+              ],
+              "title": "Interpreter/provider/listRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterProviderListParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/provider/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/harness/list"
+              ],
+              "title": "Interpreter/harness/listRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterHarnessListParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/harness/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/model/list"
+              ],
+              "title": "Interpreter/model/listRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterModelListParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/model/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "model/list"
               ],
               "title": "Model/listRequestMethod",
@@ -5952,6 +6120,26 @@
             "params"
           ],
           "title": "RemoteControl/status/changedNotification",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "enum": [
+                "interpreter/local/progress"
+              ],
+              "title": "Interpreter/local/progressNotificationMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterLocalProgressNotification"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/local/progressNotification",
           "type": "object"
         },
         {
@@ -15275,6 +15463,387 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "InterpreterHarness": {
+        "properties": {
+          "configName": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/InterpreterHarnessConfigName"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present on rebuilt servers. Older discovery responses only carried id."
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isRecommended": {
+            "type": "boolean"
+          },
+          "label": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "description",
+          "isRecommended",
+          "label"
+        ],
+        "type": "object"
+      },
+      "InterpreterHarnessConfigName": {
+        "description": "Config value for an explicit selection. Auto is a policy, never a row.",
+        "enum": [
+          "codex",
+          "minimal",
+          "terminus"
+        ],
+        "type": "string"
+      },
+      "InterpreterHarnessListParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "providerId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "providerId"
+        ],
+        "title": "InterpreterHarnessListParams",
+        "type": "object"
+      },
+      "InterpreterHarnessListResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/definitions/v2/InterpreterHarness"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "InterpreterHarnessListResponse",
+        "type": "object"
+      },
+      "InterpreterLocalAcquireParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "downloadId": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "downloadId",
+          "model"
+        ],
+        "title": "InterpreterLocalAcquireParams",
+        "type": "object"
+      },
+      "InterpreterLocalAcquireResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "model",
+          "sizeBytes"
+        ],
+        "title": "InterpreterLocalAcquireResponse",
+        "type": "object"
+      },
+      "InterpreterLocalCancelParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "downloadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "downloadId"
+        ],
+        "title": "InterpreterLocalCancelParams",
+        "type": "object"
+      },
+      "InterpreterLocalCancelResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "cancelled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "cancelled"
+        ],
+        "title": "InterpreterLocalCancelResponse",
+        "type": "object"
+      },
+      "InterpreterLocalListParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "description": "Omit for discovery. When present, only this exact catalog ID is checked.",
+            "type": "string"
+          }
+        },
+        "title": "InterpreterLocalListParams",
+        "type": "object"
+      },
+      "InterpreterLocalListResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "engineAvailable": {
+            "type": "boolean"
+          },
+          "models": {
+            "items": {
+              "$ref": "#/definitions/v2/InterpreterLocalModel"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "engineAvailable",
+          "models"
+        ],
+        "title": "InterpreterLocalListResponse",
+        "type": "object"
+      },
+      "InterpreterLocalModel": {
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "downloaded": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "sizeBytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "displayName",
+          "downloaded",
+          "id",
+          "sizeBytes"
+        ],
+        "type": "object"
+      },
+      "InterpreterLocalPrepareParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "model"
+        ],
+        "title": "InterpreterLocalPrepareParams",
+        "type": "object"
+      },
+      "InterpreterLocalPrepareResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "ready": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ready"
+        ],
+        "title": "InterpreterLocalPrepareResponse",
+        "type": "object"
+      },
+      "InterpreterLocalProgressNotification": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "downloadId": {
+            "type": "string"
+          },
+          "downloadedBytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "model": {
+            "type": "string"
+          },
+          "totalBytes": {
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "downloadId",
+          "downloadedBytes",
+          "model",
+          "totalBytes"
+        ],
+        "title": "InterpreterLocalProgressNotification",
+        "type": "object"
+      },
+      "InterpreterModelListParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "includeHidden": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "modelProvider": {
+            "description": "Omit to use the active provider.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "InterpreterModelListParams",
+        "type": "object"
+      },
+      "InterpreterModelListResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/definitions/v2/Model"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "InterpreterModelListResponse",
+        "type": "object"
+      },
+      "InterpreterProvider": {
+        "properties": {
+          "baseUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "configured": {
+            "description": "Configuration state only. No authentication or connectivity check is performed.",
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "envKey": {
+            "description": "Environment variable name only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "wireApi": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/WireApiDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "description",
+          "id",
+          "isCurrent",
+          "isDefault",
+          "name"
+        ],
+        "type": "object"
+      },
+      "InterpreterProviderListParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "includeUnconfigured": {
+            "description": "Include bundled presets as well as configured providers. Defaults to true.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "title": "InterpreterProviderListParams",
+        "type": "object"
+      },
+      "InterpreterProviderListResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/definitions/v2/InterpreterProvider"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "InterpreterProviderListResponse",
         "type": "object"
       },
       "ItemCompletedNotification": {
@@ -31386,6 +31955,14 @@
         ],
         "title": "WindowsWorldWritableWarningNotification",
         "type": "object"
+      },
+      "WireApiDto": {
+        "enum": [
+          "responses",
+          "chat",
+          "messages"
+        ],
+        "type": "string"
       },
       "WorkspaceMessage": {
         "properties": {

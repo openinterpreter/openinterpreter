@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
+pub(crate) mod local;
 mod response_delivery;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
@@ -373,6 +374,7 @@ pub(crate) struct QuoteGuardianReplies;
 /// call site.
 #[derive(Debug, Clone)]
 pub struct ModelClient {
+    route: local::Route,
     quote_guardian_replies: bool,
     usage_attribution_policy: UsageAttributionPolicy,
     state: Arc<ModelClientState>,
@@ -406,6 +408,7 @@ pub struct ModelClient {
 /// the previous turn's sticky-routing token into the next turn, which violates the client/server
 /// contract and can cause routing bugs.
 pub struct ModelClientSession {
+    local_turn: Option<local::Turn>,
     client: ModelClient,
     websocket_session: WebsocketSession,
     /// Startup keeps the generation it checked out. Only a real request can adopt a newer one.
@@ -707,12 +710,16 @@ impl ModelClient {
         workspace_routing: WorkspaceRoutingContext,
         request_contributors: Vec<Arc<dyn codex_extension_api::ModelRequestContributor>>,
     ) -> Self {
-        let codex_api_key_env_enabled = model_provider
-            .auth_manager()
-            .as_ref()
-            .is_some_and(|manager| manager.codex_api_key_env_enabled());
-        let auth_env_telemetry =
-            collect_auth_env_telemetry(model_provider.info(), codex_api_key_env_enabled);
+        let route = local::Route::unbound(model_provider.info());
+        let auth_env_telemetry = if !route.is_network() {
+            AuthEnvTelemetry::default()
+        } else {
+            let codex_api_key_env_enabled = model_provider
+                .auth_manager()
+                .as_ref()
+                .is_some_and(|manager| manager.codex_api_key_env_enabled());
+            collect_auth_env_telemetry(model_provider.info(), codex_api_key_env_enabled)
+        };
         let include_attestation = model_provider.supports_attestation();
         // Fixed-effort workers use request-level effort even when managed requirements
         // pin the feature on. Share this decision with update injection and pinning.
@@ -725,6 +732,7 @@ impl ModelClient {
             && !crate::guardian::is_basic_session_source(&session_source)
             && !memory_consolidation;
         Self {
+            route,
             quote_guardian_replies: false,
             state: Arc::new(ModelClientState {
                 thread_id,
@@ -886,6 +894,7 @@ impl ModelClient {
             websocket_session.auth_owner = auth_owner;
         }
         ModelClientSession {
+            local_turn: None,
             client: self.clone(),
             websocket_session,
             websocket_generation,
@@ -894,10 +903,16 @@ impl ModelClient {
     }
 
     pub(crate) fn auth_manager(&self) -> Option<Arc<AuthManager>> {
+        if !self.route.is_network() {
+            return None;
+        }
         self.state.provider.auth_manager()
     }
 
     pub(crate) fn auth_owner(&self) -> Option<AuthOwner> {
+        if !self.route.is_network() {
+            return None;
+        }
         codex_model_provider::request_auth_owner(self.state.provider.as_ref())
     }
 
@@ -944,6 +959,7 @@ impl ModelClient {
         call_setup: Option<&CurrentClientSetup>,
     ) -> Result<CurrentClientSetup> {
         self.validate_required_cyber_access_program(/*programs*/ None)?;
+        self.require_network_provider()?;
         // Realtime uses the OpenAI-compatible API protocol independently of the inference transport.
         let mut info = ModelProviderInfo {
             name: OPENAI_PROVIDER_NAME.to_owned(),
@@ -1528,7 +1544,7 @@ impl ModelClient {
     }
 
     fn active_websocket_generation(&self) -> Option<u64> {
-        if !self.state.provider.info().supports_websockets {
+        if !self.route.is_network() || !self.state.provider.info().supports_websockets {
             return None;
         }
         let state = self.websocket_state();
@@ -1549,6 +1565,7 @@ impl ModelClient {
         routing: ClientRouting,
         provider: &SharedModelProvider,
     ) -> Result<CurrentClientSetup> {
+        self.require_network_provider()?;
         let routing = match routing {
             ClientRouting::Workspace => Some(&self.state.workspace_routing),
             ClientRouting::ConfiguredProvider => None,
@@ -1688,6 +1705,9 @@ impl ModelClient {
     }
 
     pub(crate) async fn prewarm_auth(&self) -> Result<()> {
+        if !self.route.is_network() {
+            return Ok(());
+        }
         self.current_client_setup(ClientRouting::Workspace)
             .await
             .map(|_| ())
@@ -2267,6 +2287,7 @@ impl ResponsesHttpExecutor<'_> {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        self.client.require_network_provider()?;
         let provider = self.client.state.provider.info();
         if provider.wire_api != self.wire_api {
             return Err(CodexErr::InvalidRequest(
@@ -3123,6 +3144,20 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
         inference_trace: &InferenceTraceContext,
     ) -> Result<OpenedModelResponse> {
+        if let local::Route::Native(runtime) = &self.client.route {
+            return runtime
+                .open(
+                    &self.client,
+                    &mut self.local_turn,
+                    prompt,
+                    model_info,
+                    session_telemetry,
+                    sampling,
+                    responses_metadata,
+                    inference_trace,
+                )
+                .await;
+        }
         let wire_api = self.client.state.provider.info().wire_api;
         match wire_api {
             WireApi::Chat | WireApi::Messages => {
@@ -3191,7 +3226,8 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         err: &CodexErr,
     ) -> bool {
-        if !self.client.state.provider.info().supports_websockets {
+        if !self.client.route.is_network() || !self.client.state.provider.info().supports_websockets
+        {
             return false;
         }
         let activated = {
