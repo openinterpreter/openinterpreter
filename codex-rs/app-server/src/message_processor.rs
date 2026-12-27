@@ -1877,6 +1877,12 @@ impl MessageProcessor {
             ClientRequest::PluginUninstall { params, .. } => {
                 self.plugin_processor.plugin_uninstall(params).await
             }
+            ClientRequest::InterpreterProviderList { params, .. } => {
+                Box::pin(self.catalog_processor.interpreter_provider_list(params)).await
+            }
+            ClientRequest::InterpreterModelList { params, .. } => {
+                Box::pin(self.catalog_processor.interpreter_model_list(params)).await
+            }
             ClientRequest::ModelList { params, .. } => {
                 self.catalog_processor.model_list(params).await
             }

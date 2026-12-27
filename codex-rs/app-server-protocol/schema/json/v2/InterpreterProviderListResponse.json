@@ -1,0 +1,81 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "InterpreterProvider": {
+      "properties": {
+        "baseUrl": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "configured": {
+          "description": "Configuration state only. No authentication or connectivity check is performed.",
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "envKey": {
+          "description": "Environment variable name only.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "isCurrent": {
+          "type": "boolean"
+        },
+        "isDefault": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "wireApi": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WireApiDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "configured",
+        "description",
+        "id",
+        "isCurrent",
+        "isDefault",
+        "name"
+      ],
+      "type": "object"
+    },
+    "WireApiDto": {
+      "enum": [
+        "responses",
+        "chat",
+        "messages"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "data": {
+      "items": {
+        "$ref": "#/definitions/InterpreterProvider"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "data"
+  ],
+  "title": "InterpreterProviderListResponse",
+  "type": "object"
+}

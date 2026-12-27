@@ -1820,6 +1820,54 @@
             },
             "method": {
               "enum": [
+                "interpreter/provider/list"
+              ],
+              "title": "Interpreter/provider/listRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterProviderListParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/provider/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
+                "interpreter/model/list"
+              ],
+              "title": "Interpreter/model/listRequestMethod",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/definitions/v2/InterpreterModelListParams"
+            }
+          },
+          "required": [
+            "id",
+            "method",
+            "params"
+          ],
+          "title": "Interpreter/model/listRequest",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "$ref": "#/definitions/v2/RequestId"
+            },
+            "method": {
+              "enum": [
                 "model/list"
               ],
               "title": "Model/listRequestMethod",
@@ -15275,6 +15323,127 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "InterpreterModelListParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "includeHidden": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "modelProvider": {
+            "description": "Omit to use the active provider.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "InterpreterModelListParams",
+        "type": "object"
+      },
+      "InterpreterModelListResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/definitions/v2/Model"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "InterpreterModelListResponse",
+        "type": "object"
+      },
+      "InterpreterProvider": {
+        "properties": {
+          "baseUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "configured": {
+            "description": "Configuration state only. No authentication or connectivity check is performed.",
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "envKey": {
+            "description": "Environment variable name only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          },
+          "wireApi": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/WireApiDto"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "configured",
+          "description",
+          "id",
+          "isCurrent",
+          "isDefault",
+          "name"
+        ],
+        "type": "object"
+      },
+      "InterpreterProviderListParams": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "includeUnconfigured": {
+            "description": "Include bundled presets as well as configured providers. Defaults to true.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "title": "InterpreterProviderListParams",
+        "type": "object"
+      },
+      "InterpreterProviderListResponse": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/definitions/v2/InterpreterProvider"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "InterpreterProviderListResponse",
         "type": "object"
       },
       "ItemCompletedNotification": {
@@ -31386,6 +31555,14 @@
         ],
         "title": "WindowsWorldWritableWarningNotification",
         "type": "object"
+      },
+      "WireApiDto": {
+        "enum": [
+          "responses",
+          "chat",
+          "messages"
+        ],
+        "type": "string"
       },
       "WorkspaceMessage": {
         "properties": {

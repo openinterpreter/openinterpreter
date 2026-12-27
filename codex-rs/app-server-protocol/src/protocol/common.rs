@@ -1291,6 +1291,16 @@ client_request_definitions! {
         response: v2::ReviewStartResponse,
     },
 
+    InterpreterProviderList => "interpreter/provider/list" {
+        params: v2::InterpreterProviderListParams,
+        serialization: global_shared_read("config"),
+        response: v2::InterpreterProviderListResponse,
+    },
+    InterpreterModelList => "interpreter/model/list" {
+        params: v2::InterpreterModelListParams,
+        serialization: global_shared_read("config"),
+        response: v2::InterpreterModelListResponse,
+    },
     ModelList => "model/list" {
         params: v2::ModelListParams,
         serialization: None,

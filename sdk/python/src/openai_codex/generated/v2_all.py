@@ -2477,6 +2477,29 @@ class InternalChatMessageMetadataPassthrough(BaseModel):
     turn_id: str | None = None
 
 
+class InterpreterModelListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    include_hidden: Annotated[bool | None, Field(alias="includeHidden")] = None
+    model_provider: Annotated[
+        str | None, Field(alias="modelProvider", description="Omit to use the active provider.")
+    ] = None
+
+
+class InterpreterProviderListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    include_unconfigured: Annotated[
+        bool | None,
+        Field(
+            alias="includeUnconfigured",
+            description="Include bundled presets as well as configured providers. Defaults to true.",
+        ),
+    ] = None
+
+
 class LegacyAppPathString(RootModel[str]):
     root: str
 
@@ -7840,6 +7863,12 @@ class WindowsWorldWritableWarningNotification(BaseModel):
     sample_paths: Annotated[list[str], Field(alias="samplePaths")]
 
 
+class WireApiDto(Enum):
+    responses = "responses"
+    chat = "chat"
+    messages = "messages"
+
+
 class WorkspaceMessageType(Enum):
     headline = "headline"
     announcement = "announcement"
@@ -8663,6 +8692,28 @@ class TurnInterruptRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["turn/interrupt"], Field(title="Turn/interruptRequestMethod")]
     params: TurnInterruptParams
+
+
+class InterpreterProviderListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/provider/list"], Field(title="Interpreter/provider/listRequestMethod")
+    ]
+    params: InterpreterProviderListParams
+
+
+class InterpreterModelListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/model/list"], Field(title="Interpreter/model/listRequestMethod")
+    ]
+    params: InterpreterModelListParams
 
 
 class ModelListRequest(BaseModel):
@@ -9951,6 +10002,35 @@ class ImageGenerationInputImage(BaseModel):
         str,
         Field(description="Lowercase SHA-256 of the file bytes read before image normalization."),
     ]
+
+
+class InterpreterProvider(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    base_url: Annotated[str | None, Field(alias="baseUrl")] = None
+    configured: Annotated[
+        bool,
+        Field(
+            description="Configuration state only. No authentication or connectivity check is performed."
+        ),
+    ]
+    description: str
+    env_key: Annotated[
+        str | None, Field(alias="envKey", description="Environment variable name only.")
+    ] = None
+    id: str
+    is_current: Annotated[bool, Field(alias="isCurrent")]
+    is_default: Annotated[bool, Field(alias="isDefault")]
+    name: str
+    wire_api: Annotated[WireApiDto | None, Field(alias="wireApi")] = None
+
+
+class InterpreterProviderListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[InterpreterProvider]
 
 
 class ListMcpServerStatusParams(BaseModel):
@@ -13023,6 +13103,13 @@ class HookCompletedNotification(BaseModel):
     turn_id: Annotated[str | None, Field(alias="turnId")] = None
 
 
+class InterpreterModelListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[Model]
+
+
 class ListMcpServerStatusResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -15041,6 +15128,8 @@ class ClientRequest(
         | TurnSteerRequest
         | TurnInterruptRequest
         | ReviewStartRequest
+        | InterpreterProviderListRequest
+        | InterpreterModelListRequest
         | ModelListRequest
         | AccountGatewayOAuthReadRequest
         | AccountGatewayOAuthLoginRequest
@@ -15154,6 +15243,8 @@ class ClientRequest(
         | TurnSteerRequest
         | TurnInterruptRequest
         | ReviewStartRequest
+        | InterpreterProviderListRequest
+        | InterpreterModelListRequest
         | ModelListRequest
         | AccountGatewayOAuthReadRequest
         | AccountGatewayOAuthLoginRequest
