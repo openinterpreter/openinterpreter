@@ -137,6 +137,7 @@ members = [
     "utils/audio",
     "utils/path-uri",
     "utils/cargo-bin",
+    "gguf-cache",
     "git-utils",
     "utils/cache",
     "utils/cached-str",

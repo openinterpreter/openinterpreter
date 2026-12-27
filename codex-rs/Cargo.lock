@@ -3794,6 +3794,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-gguf-cache"
+version = "0.0.72"
+dependencies = [
+ "codex-http-client",
+ "codex-provider-catalog",
+ "futures",
+ "hex",
+ "http 1.4.0",
+ "reqwest 0.12.28",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
 name = "codex-git-attribution"
 version = "0.0.72"
 dependencies = [

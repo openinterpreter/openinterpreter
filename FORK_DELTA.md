@@ -18,6 +18,9 @@ compatibility tests.
 Upstream workflow guidance does not add fork requirements: full-workspace
 Nextest is manual-only and remains an unproven Phase 2 item.
 
+The workspace manifest `codex-rs/Cargo.toml` also registers the verified GGUF
+cache crate. Its dependency list is recorded in `codex-rs/Cargo.lock`.
+
 | Upstream path | Reason |
 | --- | --- |
 | `.gitattributes` | Preserve exact branding and engine release manifest bytes on all candidate build hosts. |
