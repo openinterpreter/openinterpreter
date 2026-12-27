@@ -50,6 +50,7 @@ pub(super) enum ThreadAttachPresentation {
 }
 
 pub(super) enum FreshSessionStart {
+    Harness(codex_config::harness::Harness),
     NewConversation,
     PreserveCurrentView(Option<ThreadStartSource>),
 }
@@ -1450,8 +1451,12 @@ impl App {
         // history. If an initial message is provided, `enqueue_primary_thread_session` suppresses it
         // until the new session is configured and any replayed turns have been rendered.
         let interrupted_recovery = self.interrupt_cloud_resume_for_navigation();
+        let harness = match &start {
+            FreshSessionStart::Harness(harness) => Some(*harness),
+            _ => None,
+        };
         let (session_start_source, mut draft) = match start {
-            FreshSessionStart::NewConversation => (
+            FreshSessionStart::NewConversation | FreshSessionStart::Harness(_) => (
                 None,
                 Some(StartupDraftPump::for_new_session(
                     tui,
@@ -1466,7 +1471,7 @@ impl App {
         let prepared = StartupDraftPump::run_during_navigation(
             draft.as_mut(),
             tui,
-            Box::pin(self.prepare_fresh_session(app_server, session_start_source)),
+            Box::pin(self.prepare_fresh_session(app_server, session_start_source, harness)),
         )
         .await;
         match prepared {
@@ -1570,13 +1575,18 @@ impl App {
         &mut self,
         app_server: &mut AppServerSession,
         session_start_source: Option<ThreadStartSource>,
+        harness: Option<codex_config::harness::Harness>,
     ) -> Result<PreparedFreshSession> {
-        let (config, local_settings, choices) =
+        let (mut config, local_settings, mut choices) =
             crate::boxed_future!(self.load_new_session_config(app_server))
                 .await
                 .map_err(|err| {
                     color_eyre::eyre::eyre!("Failed to read new session defaults: {err}")
                 })?;
+        if let Some(harness) = harness {
+            config.harness = harness;
+            choices.harness = Some(harness);
+        }
         let saved_cloud_environment = self
             .preferred_cloud_environment(&local_settings, app_server)
             .await
@@ -1622,7 +1632,11 @@ impl App {
         }
         self.cancel_cloud_inventory_refresh(app_server).await;
         let prepared = match self
-            .prepare_fresh_session(app_server, Some(ThreadStartSource::Clear))
+            .prepare_fresh_session(
+                app_server,
+                Some(ThreadStartSource::Clear),
+                /*harness*/ None,
+            )
             .await
         {
             Ok(prepared) => prepared,

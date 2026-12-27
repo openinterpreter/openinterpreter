@@ -175,6 +175,8 @@ pub struct RolloutTraceToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigToml {
+    /// Prompt and tool selection. Defaults to auto, based on the active model.
+    pub harness: Option<crate::harness::Harness>,
     /// Optional override of model selection.
     pub model: Option<String>,
     /// Default Daybreak preference for new threads and non-interactive turns.

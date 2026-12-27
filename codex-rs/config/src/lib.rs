@@ -19,6 +19,7 @@ mod fingerprint;
 mod guardian;
 mod guardian_policy;
 pub use guardian_policy::GuardianPolicySnapshot;
+pub mod harness;
 mod hook_config;
 mod host_name;
 mod in_app_browser_requirements;

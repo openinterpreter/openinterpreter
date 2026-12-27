@@ -38,7 +38,7 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `.github/workflows/rusty-v8-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/sdk.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
 | `.github/workflows/v8-canary.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
+| `README.md` | Describe Interpreter Code, current harness defaults and launch options, installation and upstream attribution. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
 | `codex-rs/Cargo.toml` | Register the additive provider catalogue, Chat Completions compatibility and build-time brand crates. |
 | `codex-rs/app-server-protocol/schema/json/ClientRequest.json` | Regenerate native Goal request schema definitions. |
@@ -58,6 +58,8 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/cli/Cargo.toml` | Link the build-time brand constants. |
 | `codex-rs/cli/src/main.rs` | Take the command name, `--version` name and product name in top-level help from the brand crate. |
 | `codex-rs/cli/src/snapshots/codex__exec_server_args_tests__exec_server_help_documents_remote_options.snap` | Expect the branded command and product name in exec-server help. |
+| `codex-rs/config/src/config_toml.rs` | Accept a typed top-level harness selection. |
+| `codex-rs/config/src/lib.rs` | Share the model-based harness resolver with core and the TUI. |
 | `codex-rs/config/src/thread_config/remote.rs` | Make the Responses-only remote configuration fixture refuse unrepresentable wire protocols. |
 | `codex-rs/ext/goal/src/api.rs` | Coordinate persisted document creation and editing with native Goal mutation and runtime accounting. |
 | `codex-rs/ext/goal/src/lib.rs` | Export the native managed Goal service outcomes. |
@@ -71,14 +73,20 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/codex-api/src/endpoint/mod.rs` | Register the additive Messages HTTP endpoint. |
 | `codex-rs/codex-api/src/sse/mod.rs` | Register the additive Messages event decoder. |
 | `codex-rs/core/Cargo.toml` | Link the Chat Completions adapter and use the shared encoded-body observer type. |
-| `codex-rs/core/config.schema.json` | Document Chat and Messages and the legacy code-mode yield ceiling. |
+| `codex-rs/core/config.schema.json` | Document harness selection, Chat and Messages and the legacy code-mode yield ceiling. |
 | `codex-rs/core/src/client.rs` | Dispatch Chat and Messages through existing request and authorization gates without using first-party workspace routing or metadata; apply the compatibility endpoint rule and the Messages output limit. |
 | `codex-rs/core/src/client_tests.rs` | Verify Chat and Messages HTTP dispatch and the absence of Responses-only metadata. |
-| `codex-rs/core/src/config/mod.rs` | Preserve the configured code-mode yield ceiling. |
-| `codex-rs/core/src/config/runtime_settings_tests.rs` | Load a host-shaped config with both a Chat provider and a code-mode maximum yield. |
-| `codex-rs/core/src/lib.rs` | Expose the turn-local committed file change query to Goal accounting. |
+| `codex-rs/core/src/config/mod.rs` | Carry the unresolved harness selection and preserve the configured code-mode yield ceiling. |
+| `codex-rs/core/src/config/runtime_settings_tests.rs` | Verify unresolved harness selection, Chat provider settings and the code-mode maximum yield. |
+| `codex-rs/core/src/lib.rs` | Register the harness policy and expose the turn-local committed file change query to Goal accounting. |
+| `codex-rs/core/src/session/startup_prewarm.rs` | Retain instruction provenance when preparing the first model request. |
+| `codex-rs/core/src/session/tests.rs` | Register harness coverage and pin the upstream template test to the full harness. |
+| `codex-rs/core/src/session/turn.rs` | Apply the captured model’s harness to normal requests. |
+| `codex-rs/core/src/session/world_state.rs` | Keep incremental instructions and model switches aligned with the effective harness. |
 | `codex-rs/core/src/tools/code_mode/mod.rs` | Apply the configured yield ceiling without relaxing provider session limits. |
 | `codex-rs/core/src/tools/events.rs` | Record exact, committed file changes as turn-local progress evidence; ignore successful no-op patches. |
+| `codex-rs/core/src/tools/mod.rs` | Use direct tool calls in the minimal harness. |
+| `codex-rs/core/src/tools/spec_plan.rs` | Build the minimal registry with native shell and patch handlers behind existing policy gates. |
 | `codex-rs/exec-server-cli/Cargo.toml` | Link the build-time brand constants. |
 | `codex-rs/exec-server-cli/src/command.rs` | Take the product name in exec-server help from the brand crate. |
 | `codex-rs/exec/Cargo.toml` | Link the build-time brand constants. |
@@ -108,9 +116,20 @@ Nextest is manual-only and remains an unproven Phase 2 item.
 | `codex-rs/models-manager/src/lib.rs` | Apply the model discovery compatibility floor to requests and their cache without changing package versions. |
 | `codex-rs/models-manager/src/model_info.rs` | Reuse neutral model defaults for known provider catalog entries without emitting unknown-model warnings. |
 | `codex-rs/tui/Cargo.toml` | Link the build-time brand constants. |
+| `codex-rs/tui/src/app/event_dispatch.rs` | Route harness changes through local fresh-session startup. |
+| `codex-rs/tui/src/app/session_lifecycle.rs` | Apply the selected harness to a fresh chat without editing saved preferences. |
+| `codex-rs/tui/src/app_event.rs` | Represent an explicit new chat with a harness selection. |
+| `codex-rs/tui/src/app_server_session/launch_overrides.rs` | Project local harness overrides into the existing thread config map and test their scope. |
+| `codex-rs/tui/src/app_server_session/startup_launch.rs` | Carry an optional one-chat harness choice. |
+| `codex-rs/tui/src/chatwidget.rs` | Register the local harness picker. |
+| `codex-rs/tui/src/chatwidget/slash_dispatch.rs` | Dispatch the harness picker and pause queued input during selection. |
+| `codex-rs/tui/src/chatwidget/tests/session_model_selection_tests.rs` | Exercise harness display and selection using picker key events. |
 | `codex-rs/tui/src/cli.rs` | Take the product name in interactive help from the brand crate. |
+| `codex-rs/tui/src/slash_command.rs` | Expose the harness picker while idle. |
 | `codex-rs/utils/home-dir/Cargo.toml` | Link the product identity used for home resolution. |
 | `codex-rs/utils/home-dir/src/lib.rs` | Honor INTERPRETER_HOME; Open Interpreter defaults to ~/.openinterpreter and ignores CODEX_HOME, other builds keep upstream resolution. |
+| `docs/config.md` | Document Interpreter Code config locations and link harness settings. |
+| `docs/slash_commands.md` | Explain the local harness command and model selection. |
 | `scripts/codex_package/cli.py` | Require verified engine inputs before building Open Interpreter, finalize the alias after stripping and recheck files before archiving. |
 | `scripts/codex_package/layout.py` | Verify a distinct final entrypoint alias and stage reviewed target-specific engine bytes and notices for Open Interpreter only. |
 | `scripts/codex_package/test_cli.py` | Exercise post-strip alias byte equality and bundled engine preservation using local fixtures. |

@@ -40,6 +40,7 @@ pub enum SlashCommand {
     Init,
     Compact,
     Config,
+    Harness,
     Recap,
     Plan,
     Voice,
@@ -137,6 +138,7 @@ impl SlashCommand {
             SlashCommand::Stop => "stop all background terminals",
             SlashCommand::MemoryDrop => "DO NOT USE",
             SlashCommand::MemoryUpdate => "DO NOT USE",
+            SlashCommand::Harness => "show the active harness or choose one for a new chat",
             SlashCommand::Model => "choose what model and reasoning effort to use",
             SlashCommand::Presets => "run or save reusable prompts and slash commands",
             SlashCommand::Daybreak => "turn Daybreak on or off",
@@ -271,6 +273,7 @@ impl SlashCommand {
     pub fn available_during_task(self) -> bool {
         match self {
             SlashCommand::New
+            | SlashCommand::Harness
             | SlashCommand::Delete
             | SlashCommand::Fork
             | SlashCommand::Worktree

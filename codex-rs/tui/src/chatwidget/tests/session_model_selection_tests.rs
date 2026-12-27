@@ -297,3 +297,27 @@ async fn provider_switch_blocks_cached_choices_in_old_and_new_chats() {
         );
     }
 }
+
+#[tokio::test]
+async fn interpreter_harness_picker_shows_current_mode_and_starts_a_new_chat() {
+    let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    chat.handle_slash_command_dispatch(SlashCommand::Harness);
+    let popup = render_bottom_popup(&chat, 90);
+    assert!(popup.contains("Active harness · codex"), "{popup}");
+    assert!(popup.contains("new local chat"), "{popup}");
+    chat.handle_key_event(KeyCode::Esc.into());
+    chat.set_model("vendor/coder");
+    chat.handle_slash_command_dispatch(SlashCommand::Harness);
+    let popup = render_bottom_popup(&chat, 90);
+    assert!(popup.contains("Active harness · minimal"), "{popup}");
+    while rx.try_recv().is_ok() {}
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Down.into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::NewHarnessSession(codex_config::harness::Harness::Minimal)
+        ))
+    );
+}
