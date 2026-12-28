@@ -73,7 +73,7 @@ impl Harness {
             return HarnessMode::Minimal;
         }
         match self {
-            Self::Auto if is_openai_model(model) => HarnessMode::Codex,
+            Self::Auto if is_gpt_model(model) => HarnessMode::Codex,
             Self::Auto | Self::Minimal => HarnessMode::Minimal,
             Self::Codex => HarnessMode::Codex,
             Self::Terminus => HarnessMode::Terminus,
@@ -81,7 +81,7 @@ impl Harness {
     }
 }
 
-fn is_openai_model(model: &str) -> bool {
+fn is_gpt_model(model: &str) -> bool {
     // Match the model family, never the endpoint, wire API or a substring in
     // the router's name. Catalogs use both path and Bedrock-style dotted IDs.
     let id = model.trim().to_ascii_lowercase();
@@ -92,8 +92,7 @@ fn is_openai_model(model: &str) -> bool {
         .or_else(|| leaf.strip_prefix("openai-"))
         .unwrap_or(leaf);
     let family = leaf.split(['-', ':', '@']).next().unwrap_or_default();
-    matches!(family, "gpt" | "chatgpt" | "codex" | "o1" | "o3" | "o4")
-        || (!leaf.is_empty() && id.rsplit('/').nth(1) == Some("openai"))
+    matches!(family, "gpt" | "chatgpt")
 }
 
 #[cfg(test)]
@@ -106,19 +105,26 @@ mod tests {
         for (model, minimal) in [
             ("gpt-5.4", false),
             ("moonshotai/kimi-k3", true),
-            ("openrouter/openai/o3-mini:high", false),
+            ("openrouter/openai/o3-mini:high", true),
+            ("openai/o1", true),
+            ("openai/o4-mini", true),
+            ("openai/whisper-1", true),
+            ("openai-compatible/gpt-4.1", false),
+            ("router/openai/chatgpt-4o-latest", false),
+            ("OpenAI-GPT-5-Codex", false),
+            ("gptish", true),
             ("openai-compatible/vendor/model", true),
             ("global.openai.gpt-6.1-sol", false),
             ("accounts/fireworks/models/gpt-oss-120b", false),
             ("Qwen/Qwen2.5-Coder-GGUF:Q4_K_M", true),
-            ("OpenAI/future-model", false),
+            ("OpenAI/future-model", true),
             ("not-gpt-5", true),
             ("notopenai.gpt-5", true),
             ("openai.gpt-5", false),
             ("openai/gpt-oss-20b", false),
             ("openrouter/anthropic/claude", true),
             ("o30", true),
-            ("codex-mini-latest", false),
+            ("codex-mini-latest", true),
             ("", true),
         ] {
             let expected = if minimal {

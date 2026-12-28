@@ -34,7 +34,8 @@ async fn interpreter_harness_changes_real_prompts_and_registered_tools_on_switch
         for (slug, auto_minimal) in [
             ("openai/gpt-5", false),
             ("vendor/coder", true),
-            ("openrouter/openai/o3-mini", false),
+            ("openrouter/openai/o3-mini", true),
+            ("router/chatgpt-4o-latest", false),
         ] {
             // Switch the live step only. Reading the frozen turn model here is a bug.
             let mut settings = turn.initial_settings.as_ref().clone();

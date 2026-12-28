@@ -17,7 +17,7 @@ selects one automatically when you choose a model, including through a router.
 
 | Model | Default harness | What the model gets |
 | --- | --- | --- |
-| Recognized OpenAI models outside built-in Local | `codex` | Upstream model instructions and the configured tool set |
+| GPT and ChatGPT models outside built-in Local | `codex` | Upstream model instructions and the configured tool set |
 | Built-in Local, other models and unrecognized aliases | `minimal` | A short original prompt, shell commands, process input and patch editing |
 
 These are the two automatic choices. Codex keeps the full upstream tool set.

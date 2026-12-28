@@ -17,7 +17,7 @@ you want to keep that harness. Rejoining a live thread preserves its settings.
 
 | Selection | Behavior |
 | --- | --- |
-| `auto` (default) | Re-evaluate the model ID on each step. Use `codex` for recognized OpenAI IDs and `minimal` otherwise. |
+| `auto` (default) | Re-evaluate the model ID on each step. Use `codex` for GPT and ChatGPT IDs outside built-in Local and `minimal` otherwise. |
 | `codex` | Keep the upstream prompt and configured tool plan when you switch models. |
 | `minimal` | Keep the Simple harness when you switch models. Custom instructions take precedence. |
 | `terminus` | Work through one terminal action and observation at a time. Require a separate completion check. |
@@ -25,11 +25,11 @@ you want to keep that harness. Rejoining a live thread preserves its settings.
 There are three harnesses. The `auto` policy chooses between Codex and
 Simple. Only an explicit selection can start Terminus.
 
-For example, changing from `openrouter/openai/o3-mini` to `vendor/coder`
+For example, changing from `openrouter/openai/gpt-5` to `vendor/coder`
 in automatic mode changes the harness from `codex` to `minimal`. Switching
 back restores `codex`. The provider and wire protocol alone do not identify
-the model. The resolver recognizes OpenAI namespaces, GPT, ChatGPT, Codex
-and o1/o3/o4 families, including routed IDs like `global.openai.gpt-5.5`.
+the model. Only GPT and ChatGPT families select Codex. Standalone Codex
+and o-series IDs use `minimal`. Routed GPT IDs include `global.openai.gpt-5.5`.
 Built-in Local defaults to `minimal`, even for an OpenAI-looking saved alias.
 A custom endpoint named `local` follows the normal model rules. An opaque
 deployment alias can hide the family. Pin the harness in that case.

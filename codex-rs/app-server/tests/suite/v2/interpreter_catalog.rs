@@ -144,7 +144,7 @@ async fn harnesses_follow_model_family_without_mutating_the_active_catalog() -> 
             json!("minimal"),
         ),
         (json!({"providerId":"local"}), json!("minimal")),
-        (json!({"providerId":"deepseek"}), Value::Null),
+        (json!({"providerId":"deepseek"}), json!("minimal")),
         (
             json!({"providerId":"deepseek","model":"vendor/coder"}),
             json!("minimal"),
@@ -330,7 +330,7 @@ base_url = "https://gateway.example.test/v1"
     let gateway = list(
         &mut server,
         HARNESSES,
-        json!({"providerId":"local","model":"openai/o3-mini"}),
+        json!({"providerId":"local","model":"openai/gpt-5"}),
     )
     .await?;
     assert_eq!(gateway[0]["configName"], "codex");
