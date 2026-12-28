@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -29,13 +28,14 @@ jobs:
   fmt-build-test:
     name: fmt + build + test
     needs: linux-voice-inputs
+    # A failed prerequisite must fail the required check instead of skipping it.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     defaults:
       run:
         working-directory: codex-rs
     env:
-      RUSTC_WRAPPER: sccache
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_CI_TEST_DEBUG: "0"
@@ -43,9 +43,12 @@ jobs:
       CODEX_CI_TARGET: x86_64-unknown-linux-gnu
       # Deterministic upstream fixture, not a service credential.
       CODEX_BUNDLED_STATSIG_CLIENT_KEY: client-launch-fixture
-      SCCACHE_GHA_ENABLED: "true"
-      SCCACHE_CACHE_SIZE: 10G
     steps:
+      - name: Require successful native voice inputs
+        working-directory: .
+        env:
+          VOICE_RESULT: ${{ needs.linux-voice-inputs.result }}
+        run: test "$VOICE_RESULT" = success
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
@@ -55,15 +58,15 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libcap-dev libasound2-dev bubblewrap
       - uses: ./.github/actions/setup-ci
-      - uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: codex-rs
+          save-if: ${{ github.event_name == 'push' }}
           shared-key: codex-rs
-      - uses: taiki-e/install-action@44c6d64aa62cd779e873306675c7a58e86d6d532
+      - uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
         with:
-          tool: nextest
-          version: 0.9.103
+          tool: nextest@0.9.111
+          fallback: none
       - uses: ./third_party/voice/cargo-ci/setup
         with:
           target: x86_64-unknown-linux-gnu

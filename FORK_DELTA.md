@@ -15,29 +15,44 @@ served from main. These files are not tracked by upstream.
 The fork requires `public-ci` and `cargo-ci`, including formatting, an
 all-targets workspace build, schema validation, and scoped provider and
 compatibility tests.
-Upstream workflow guidance does not add fork requirements: full-workspace
-Nextest is manual-only and remains an unproven Phase 2 item.
+Other workflow definitions are archived outside the active workflow directory.
 
 | Upstream path | Reason |
 | --- | --- |
 | `.gitattributes` | Preserve exact branding and engine release manifest bytes on all candidate build hosts. |
 | `.github/actions/build-cargo-package-binaries/action.yml` | Allow the Open Interpreter candidate build to require the checked-in dependency lock and branding inputs. |
-| `.github/workflows/README.md` | Document required fork checks and the scope of upstream release workflows. |
-| `.github/workflows/bazel.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/blocking-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/postmerge-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/python-runtime-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/python-sdk-cli-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/python-sdk-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/r2-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/rust-ci.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/rust-ci-full.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/rust-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/rust-release-provisioned-macos.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/rust-release-windows.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/rusty-v8-release.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/sdk.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
-| `.github/workflows/v8-canary.yml` | Restrict upstream-only CI, runner, or release jobs to the official upstream repository. |
+| `.github/actions/prepare-bazel-ci/action.yml` | Prepare native voice dependencies without cloud authentication or Bazel cache saves. |
+| `.github/actions/setup-ci/action.yml` | Keep the runner kernel defaults and require the pinned just distribution. |
+| `.github/workflows/README.md` | Document the required checks and their archived predecessors. |
+| `.github/workflows/bazel.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/blob-size-policy.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/blocking-ci.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/cargo-deny.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/cargo-v8-tests.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/cla.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/close-stale-contributor-prs.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/codespell.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/issue-deduplicator.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/issue-labeler.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/issue-translator.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/postmerge-ci.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/python-runtime-build.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/python-runtime-release.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/python-sdk-build.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/python-sdk-cli-release.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/python-sdk-release.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/r2-release.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/repo-checks.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-ci-full-nextest-platform.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-ci-full.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-ci.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-release-argument-comment-lint.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-release-provisioned-macos.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-release-windows.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rust-release.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/rusty-v8-release.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/sdk.yml` | Archive the non-required workflow outside the active workflow directory. |
+| `.github/workflows/v8-canary.yml` | Archive the non-required workflow outside the active workflow directory. |
 | `README.md` | Preserve the Open Interpreter instructions for the public install entrypoint served from main. |
 | `codex-rs/Cargo.lock` | Regenerate offline for new workspace members and dependency edges without changing frozen external pins or checksums. |
 | `codex-rs/Cargo.toml` | Register the additive provider catalogue, Chat Completions compatibility and build-time brand crates. |
