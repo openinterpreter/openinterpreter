@@ -17,17 +17,17 @@ impl ChatWidget {
             .harness
             .resolve(self.current_model(), provider)
             .definition()
-            .name;
+            .label;
         let items = std::iter::once((
             Harness::Auto,
-            "auto",
+            "Auto",
             "Follow the model selected with /model",
         ))
         .chain(Harness::MODES.into_iter().map(|mode| {
             let definition = mode.definition();
             (
                 definition.selection,
-                definition.name,
+                definition.label,
                 definition.description,
             )
         }))

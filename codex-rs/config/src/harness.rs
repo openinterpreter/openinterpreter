@@ -42,8 +42,8 @@ impl HarnessMode {
             Self::Minimal => HarnessDefinition {
                 selection: Harness::Minimal,
                 name: "minimal",
-                label: "Minimal",
-                description: "Use a short prompt and shell and patch tools",
+                label: "Simple",
+                description: "Use a short default prompt with shell and patch tools",
             },
             Self::Terminus => HarnessDefinition {
                 selection: Harness::Terminus,

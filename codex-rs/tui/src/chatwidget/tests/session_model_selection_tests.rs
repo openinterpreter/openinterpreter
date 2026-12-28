@@ -303,13 +303,13 @@ async fn interpreter_harness_picker_shows_current_mode_and_starts_a_new_chat() {
     let (mut chat, mut rx, _) = make_chatwidget_manual(Some("gpt-5.5")).await;
     chat.handle_slash_command_dispatch(SlashCommand::Harness);
     let popup = render_bottom_popup(&chat, 90);
-    assert!(popup.contains("Active harness · codex"), "{popup}");
+    assert!(popup.contains("Active harness · Codex"), "{popup}");
     assert!(popup.contains("new local chat"), "{popup}");
     chat.handle_key_event(KeyCode::Esc.into());
     chat.set_model("vendor/coder");
     chat.handle_slash_command_dispatch(SlashCommand::Harness);
     let popup = render_bottom_popup(&chat, 90);
-    assert!(popup.contains("Active harness · minimal"), "{popup}");
+    assert!(popup.contains("Active harness · Simple"), "{popup}");
     while rx.try_recv().is_ok() {}
     chat.handle_key_event(KeyCode::Down.into());
     chat.handle_key_event(KeyCode::Down.into());
@@ -329,8 +329,8 @@ async fn interpreter_harness_terminus_requires_selection_and_survives_model_chan
     let (mut chat, mut rx, _) = make_chatwidget_manual(Some("vendor/coder")).await;
     chat.handle_slash_command_dispatch(SlashCommand::Harness);
     let popup = render_bottom_popup(&chat, 96);
-    assert!(popup.contains("Active harness · minimal"));
-    assert!(popup.contains("terminus"));
+    assert!(popup.contains("Active harness · Simple"));
+    assert!(popup.contains("Terminus"));
     for _ in 0..3 {
         chat.handle_key_event(KeyCode::Down.into());
     }
@@ -344,7 +344,7 @@ async fn interpreter_harness_terminus_requires_selection_and_survives_model_chan
     for model in ["openrouter/openai/gpt-5", "vendor/coder"] {
         chat.set_model(model);
         chat.handle_slash_command_dispatch(SlashCommand::Harness);
-        assert!(render_bottom_popup(&chat, 96).contains("Active harness · terminus"));
+        assert!(render_bottom_popup(&chat, 96).contains("Active harness · Terminus"));
         chat.handle_key_event(KeyCode::Esc.into());
     }
 }
@@ -353,9 +353,9 @@ async fn interpreter_harness_terminus_requires_selection_and_survives_model_chan
 async fn interpreter_harness_picker_tracks_local_and_custom_endpoints() {
     let (mut chat, _, _) = make_chatwidget_manual(Some("openai/gpt-synthetic")).await;
     for (provider, expected) in [
-        ("local", "minimal"),
-        ("openai", "codex"),
-        ("local", "minimal"),
+        ("local", "Simple"),
+        ("openai", "Codex"),
+        ("local", "Simple"),
     ] {
         chat.set_model_provider(provider);
         chat.handle_slash_command_dispatch(SlashCommand::Harness);
@@ -369,5 +369,5 @@ async fn interpreter_harness_picker_tracks_local_and_custom_endpoints() {
         .unwrap()
         .base_url = Some("https://gateway.example.test/v1".into());
     chat.handle_slash_command_dispatch(SlashCommand::Harness);
-    assert!(render_bottom_popup(&chat, 96).contains("Active harness · codex"));
+    assert!(render_bottom_popup(&chat, 96).contains("Active harness · Codex"));
 }

@@ -21,7 +21,7 @@ selects one automatically when you choose a model, including through a router.
 | Built-in Local, other models and unrecognized aliases | `minimal` | A short original prompt, shell commands, process input and patch editing |
 
 These are the two automatic choices. Codex keeps the full upstream tool set.
-Minimal leaves more context for the task by sending fewer tool definitions.
+Simple (configured as `minimal`) sends fewer native tool definitions.
 
 A third harness, **Terminus**, is opt-in. Choose it for a terminal task where
 the model should inspect each command result and double-check its final answer.

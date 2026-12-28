@@ -1,7 +1,9 @@
 # Harnesses in Interpreter Code
 
 Run `/harness` in the local terminal interface. The title names the effective
-mode. The selected row shows whether you pinned that mode or chose `auto`.
+mode. The selected row shows whether you pinned that mode or chose Auto.
+Simple is the display name for `minimal`. It is independent of the Workstation
+interface you use.
 
 Selecting a row starts a fresh local chat with the usual `/new` defaults.
 This keeps instructions and tool history from the previous chat separate.
@@ -17,18 +19,18 @@ you want to keep that harness. Rejoining a live thread preserves its settings.
 | --- | --- |
 | `auto` (default) | Re-evaluate the model ID on each step. Use `codex` for recognized OpenAI IDs and `minimal` otherwise. |
 | `codex` | Keep the upstream prompt and configured tool plan when you switch models. |
-| `minimal` | Keep the short base prompt and small tool set when you switch models. |
+| `minimal` | Keep the Simple harness when you switch models. Custom instructions take precedence. |
 | `terminus` | Work through one terminal action and observation at a time. Require a separate completion check. |
 
 There are three harnesses. The `auto` policy chooses between Codex and
-Minimal. Only an explicit selection can start Terminus.
+Simple. Only an explicit selection can start Terminus.
 
 For example, changing from `openrouter/openai/o3-mini` to `vendor/coder`
 in automatic mode changes the harness from `codex` to `minimal`. Switching
 back restores `codex`. The provider and wire protocol alone do not identify
 the model. The resolver recognizes OpenAI namespaces, GPT, ChatGPT, Codex
 and o1/o3/o4 families, including routed IDs like `global.openai.gpt-5.5`.
-Built-in Local defaults to Minimal, even for an OpenAI-looking saved alias.
+Built-in Local defaults to `minimal`, even for an OpenAI-looking saved alias.
 A custom endpoint named `local` follows the normal model rules. An opaque
 deployment alias can hide the family. Pin the harness in that case.
 
@@ -74,7 +76,7 @@ instructions remain in context. A host can restrict the tools further.
 Internal jobs, workers and host-controlled dynamic-only tool plans keep their
 own contracts.
 
-Minimal and Terminus retain client-supplied tools in mixed sessions.
+Simple and Terminus retain client-supplied tools in mixed sessions.
 Deferred tools need model support for tool search and host permission to
 use it. A client that needs a tool on every model should supply it directly. If the
 host allows only its own tools, its plan takes precedence and the Terminus
@@ -84,7 +86,7 @@ a command.
 
 ## If the Linux sandbox cannot start
 
-Codex, Minimal and Terminus share the command sandbox. If Bubblewrap reports
+Codex, Simple and Terminus share the command sandbox. If Bubblewrap reports
 a recognized namespace setup failure, Interpreter Code blocks the request and
 shows a failed command and a warning. It does not automatically retry that
 failure with more access. Switching harnesses cannot fix the host setup.
@@ -99,7 +101,7 @@ the host allows them and they do not require command execution.
 
 Choose Terminus for sequential terminal work when you want the model to
 review each observation before deciding what to do next. The extra requests
-can cost more time and tokens. Use Codex for the wider tool catalog or Minimal
+can cost more time and tokens. Use Codex for the wider tool catalog or Simple
 for direct patch editing.
 
 The model sends a single JSON action per response. Interpreter Code waits for

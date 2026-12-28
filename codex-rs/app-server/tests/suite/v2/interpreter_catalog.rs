@@ -167,6 +167,7 @@ async fn harnesses_follow_model_family_without_mutating_the_active_catalog() -> 
         assert_eq!(choices.len(), Harness::MODES.len());
         assert_eq!(choices[0].get("id"), Some(&Value::Null));
         assert_eq!(choices[1]["id"], "minimal");
+        assert_eq!(choices[1]["label"], "Simple");
         assert_eq!(
             choices
                 .iter()
