@@ -63,14 +63,18 @@ impl Harness {
     ];
 
     pub fn resolve(self, model: &str, provider: Option<&ModelProviderInfo>) -> HarnessMode {
-        // A gateway can reuse the id "local". Only the exact bundled endpoint
-        // is Local, even when a saved model happens to look like an OpenAI id.
-        if self == Self::Auto
-            && provider
+        if self == Self::Auto {
+            let catalog_id = provider
                 .and_then(ModelProviderInfo::bundled_compat_catalog)
-                .is_some_and(|entry| entry.id == "local")
-        {
-            return HarnessMode::Minimal;
+                .map(|entry| entry.id.as_str());
+            match (catalog_id, model) {
+                // A gateway can reuse the id "local". Only the bundled route is Local.
+                (Some("local"), _) => return HarnessMode::Minimal,
+                // These catalog aliases do not start with the model family.
+                (Some("nano-gpt"), "azure-gpt-4o" | "azure-gpt-4o-mini")
+                | (Some("xpersona"), "xpersona-gpt-5.5") => return HarnessMode::Codex,
+                _ => {}
+            }
         }
         match self {
             Self::Auto if is_gpt_model(model) => HarnessMode::Codex,
@@ -168,6 +172,41 @@ mod tests {
         }
         for name in ["native", "claude-code", "terminus-2", ""] {
             assert!(toml::from_str::<ConfigToml>(&format!("harness = '{name}'")).is_err());
+        }
+    }
+
+    #[test]
+    fn interpreter_harness_gpt_aliases_require_the_exact_catalog_route() {
+        let providers = codex_model_provider_info::built_in_model_providers(None);
+        for (id, alias) in [
+            ("nano-gpt", "azure-gpt-4o"),
+            ("nano-gpt", "azure-gpt-4o-mini"),
+            ("xpersona", "xpersona-gpt-5.5"),
+        ] {
+            let provider = &providers[id];
+            let catalog = provider.bundled_compat_catalog().unwrap();
+            assert!(catalog.models.iter().any(|entry| entry.id == alias));
+            assert_eq!(
+                Harness::Auto.resolve(alias, Some(provider)),
+                HarnessMode::Codex
+            );
+            for mode in Harness::MODES {
+                assert_eq!(
+                    mode.definition().selection.resolve(alias, Some(provider)),
+                    mode
+                );
+            }
+            let mut gateway = provider.clone();
+            gateway.base_url = Some("https://gateway.example.test/v1".into());
+            for other in [None, Some(&gateway), Some(&providers["local"])] {
+                assert_eq!(Harness::Auto.resolve(alias, other), HarnessMode::Minimal);
+            }
+            for model in [format!("router/{alias}"), format!("{alias}-other")] {
+                assert_eq!(
+                    Harness::Auto.resolve(&model, Some(provider)),
+                    HarnessMode::Minimal
+                );
+            }
         }
     }
 
