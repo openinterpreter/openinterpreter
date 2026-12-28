@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -87,6 +86,7 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
         with:
           workspaces: codex-rs
+          save-if: ${{ github.event_name == 'push' }}
       - uses: ./.github/actions/setup-rusty-v8
         with:
           target: ${{ matrix.target }}
