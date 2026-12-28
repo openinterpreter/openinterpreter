@@ -28,6 +28,39 @@ use tokio_util::sync::CancellationToken;
 const PORT: u16 = 17654;
 const PROBE_LIMIT: usize = 64 * 1024;
 
+fn engine_command(binary: &Path) -> Result<Command, Error> {
+    let mut command = Command::new(binary);
+    command.env_clear();
+    // Windows needs SystemRoot for loopback startup. Never inherit a caller's value.
+    #[cfg(windows)]
+    command.env("SystemRoot", system_windows_directory()?);
+    Ok(command)
+}
+
+#[cfg(windows)]
+fn system_windows_directory() -> Result<PathBuf, Error> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the buffer is writable for the supplied number of UTF-16 code units.
+    let len =
+        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if len == 0 || len >= buffer.len() {
+        return Err(Error::Child);
+    }
+    let root = PathBuf::from(OsString::from_wide(&buffer[..len]));
+    if !root.is_absolute() {
+        return Err(Error::Child);
+    }
+    Ok(root)
+}
+
 /// Reserve this listener even when a caller changes the provider name, path
 /// or wire format. It must never receive ordinary gateway credentials.
 pub fn is_engine_endpoint(base_url: &str) -> bool {
@@ -530,6 +563,7 @@ impl Runtime {
         }
         // b12774 accepts distinct generation and prompt-evaluation budgets.
         let (threads, batch) = cpu::threads();
+        let mut command = engine_command(&binary)?;
         // Validate the replacement before stopping our previous child. Retain
         // the same interprocess lock across a switch, including the bind gap.
         if cancel.is_cancelled() || self.shutdown.is_cancelled() {
@@ -559,8 +593,7 @@ impl Runtime {
         if !binding.current(&self.state_dir, id) {
             return Err(Error::Cache);
         }
-        let child = Command::new(&binary)
-            .env_clear()
+        let child = command
             .current_dir(binary.parent().ok_or(Error::Package)?)
             .stdin(Stdio::from(input))
             .stdout(Stdio::null())

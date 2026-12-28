@@ -3,6 +3,19 @@ use std::fs;
 use std::sync::OnceLock;
 use tempfile::TempDir;
 
+#[test]
+fn engine_environment_is_platform_minimal() {
+    let command = engine_command(Path::new("synthetic-server")).unwrap();
+    let mut vars = command.as_std().get_envs();
+    #[cfg(windows)]
+    {
+        let root = system_windows_directory().unwrap();
+        assert!(root.is_absolute());
+        assert!(vars.next() == Some(("SystemRoot".as_ref(), Some(root.as_os_str()))));
+    }
+    assert!(vars.next().is_none());
+}
+
 // Only the synthetic startup tests can inject a non-catalog binding.
 struct VerifiedModel<'a> {
     id: &'a str,
@@ -362,8 +375,8 @@ async fn matching_foreign_child_winning_bind_race_is_never_adopted_or_killed() {
         while !f.model.with_extension("pid").exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        Command::new(&f.binary)
-            .env_clear()
+        engine_command(&f.binary)
+            .unwrap()
             .kill_on_drop(true)
             .args([
                 "--model",

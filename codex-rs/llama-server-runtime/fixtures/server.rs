@@ -19,7 +19,9 @@ fn main() {
         let batch = arg("--threads-batch").parse::<usize>().unwrap();
         assert!((threads..=512).contains(&batch));
     }
-    assert!(env::var_os("PATH").is_none() && env::var_os("CARGO").is_none());
+    #[cfg(windows)]
+    assert!(env::var_os("SystemRoot").is_some_and(|root| Path::new(&root).is_absolute()));
+    assert!(env::vars_os().all(|(key, _)| cfg!(windows) && key.eq_ignore_ascii_case("SystemRoot")));
     let id = arg("--alias").as_str();
     if id == "exit" {
         return;
