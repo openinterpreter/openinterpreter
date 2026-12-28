@@ -1,6 +1,6 @@
 <h1 align="center">Open Interpreter</h1>
 
-<p align="center">A coding agent optimized for low-cost models. <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_text"><strong>Blog post ↗</strong></a></p>
+<p align="center">Use Open Interpreter on your desktop or in your terminal. <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_text"><strong>Blog post ↗</strong></a></p>
 
 <p align="center">
   <b>English</b>
@@ -12,21 +12,16 @@
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-white?style=flat-square" /></a>
 </p>
 
-> [!NOTE]
-> **Today: Kimi K3 is here.** We have reimplemented the provider-recommended
-> [Kimi Code](https://www.kimi.com/coding/en) harness in Rust, giving you
-> maximum K3 performance with a Codex-like interface.
-> [**Kimi Docs →**](https://www.openinterpreter.com/docs/terminal/kimi-k3?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=kimi_k3_note)
+## Desktop
 
-<br>
+[Download the desktop app](https://www.openinterpreter.com/) for macOS, Windows, or Linux.
+Run a supported model locally with Ollama or LM Studio, or connect to a provider such as OpenRouter.
 
-<p align="center">
-  <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_image">
-    <img alt="Open Interpreter running in a terminal" src="docs-site/assets/open-interpreter-terminal-hero.png" width="100%" />
-  </a>
-</p>
+[Model setup guide](https://www.openinterpreter.com/docs/desktop/models) | [Workstation source code](https://github.com/openinterpreter/interpreter-workstation)
 
-## Installation
+## Terminal
+
+<a name="installation"></a>
 
 macOS and Linux:
 
@@ -41,6 +36,9 @@ irm https://www.openinterpreter.com/install.ps1 | iex
 ```
 
 Then type `i` or `interpreter` in your terminal to start a session.
+
+To use Kimi K3 with the [Kimi Code](https://www.kimi.com/coding/en) harness, follow the
+[setup guide](https://www.openinterpreter.com/docs/terminal/kimi-k3?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=kimi_k3_note).
 
 ## Harness Emulation
 
