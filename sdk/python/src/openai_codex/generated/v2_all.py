@@ -2477,6 +2477,129 @@ class InternalChatMessageMetadataPassthrough(BaseModel):
     turn_id: str | None = None
 
 
+class InterpreterHarnessConfigName(Enum):
+    codex = "codex"
+    minimal = "minimal"
+    terminus = "terminus"
+
+
+class InterpreterHarnessListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    model: str | None = None
+    provider_id: Annotated[str, Field(alias="providerId")]
+
+
+class InterpreterLocalAcquireParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    download_id: Annotated[str, Field(alias="downloadId")]
+    model: str
+
+
+class InterpreterLocalAcquireResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    model: str
+    size_bytes: Annotated[int, Field(alias="sizeBytes", ge=0)]
+
+
+class InterpreterLocalCancelParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    download_id: Annotated[str, Field(alias="downloadId")]
+
+
+class InterpreterLocalCancelResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cancelled: bool
+
+
+class InterpreterLocalListParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    model: Annotated[
+        str | None,
+        Field(
+            description="Omit for discovery. When present, only this exact catalog ID is checked."
+        ),
+    ] = None
+
+
+class InterpreterLocalModel(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    display_name: Annotated[str, Field(alias="displayName")]
+    downloaded: bool
+    id: str
+    size_bytes: Annotated[int, Field(alias="sizeBytes", ge=0)]
+
+
+class InterpreterLocalPrefix(Enum):
+    simple_v1 = "simple-v1"
+    advanced_v1 = "advanced-v1"
+
+
+class InterpreterLocalPrepareParams(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        populate_by_name=True,
+    )
+    model: str | None
+    prefix: InterpreterLocalPrefix | None = None
+
+
+class InterpreterLocalPrepareResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    ready: bool
+
+
+class InterpreterLocalProgressNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    download_id: Annotated[str, Field(alias="downloadId")]
+    downloaded_bytes: Annotated[int, Field(alias="downloadedBytes", ge=0)]
+    model: str
+    total_bytes: Annotated[int, Field(alias="totalBytes", ge=0)]
+
+
+class InterpreterModelListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    include_hidden: Annotated[bool | None, Field(alias="includeHidden")] = None
+    model_provider: Annotated[
+        str | None, Field(alias="modelProvider", description="Omit to use the active provider.")
+    ] = None
+
+
+class InterpreterProviderListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    include_unconfigured: Annotated[
+        bool | None,
+        Field(
+            alias="includeUnconfigured",
+            description="Include bundled presets as well as configured providers. Defaults to true.",
+        ),
+    ] = None
+
+
 class LegacyAppPathString(RootModel[str]):
     root: str
 
@@ -5104,6 +5227,24 @@ class RemoteControlStatusChangedServerNotification(BaseModel):
         Field(title="RemoteControl/status/changedNotificationMethod"),
     ]
     params: RemoteControlStatusChangedNotification
+
+
+class InterpreterLocalProgressServerNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    emitted_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="emittedAtMs",
+            description="Unix timestamp (in milliseconds) when app-server emitted this notification.",
+        ),
+    ] = None
+    method: Annotated[
+        Literal["interpreter/local/progress"],
+        Field(title="Interpreter/local/progressNotificationMethod"),
+    ]
+    params: InterpreterLocalProgressNotification
 
 
 class FsChangedServerNotification(BaseModel):
@@ -7840,6 +7981,12 @@ class WindowsWorldWritableWarningNotification(BaseModel):
     sample_paths: Annotated[list[str], Field(alias="samplePaths")]
 
 
+class WireApiDto(Enum):
+    responses = "responses"
+    chat = "chat"
+    messages = "messages"
+
+
 class WorkspaceMessageType(Enum):
     headline = "headline"
     announcement = "announcement"
@@ -8663,6 +8810,83 @@ class TurnInterruptRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["turn/interrupt"], Field(title="Turn/interruptRequestMethod")]
     params: TurnInterruptParams
+
+
+class InterpreterLocalListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/local/list"], Field(title="Interpreter/local/listRequestMethod")
+    ]
+    params: InterpreterLocalListParams
+
+
+class InterpreterLocalAcquireRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/local/acquire"], Field(title="Interpreter/local/acquireRequestMethod")
+    ]
+    params: InterpreterLocalAcquireParams
+
+
+class InterpreterLocalCancelRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/local/cancel"], Field(title="Interpreter/local/cancelRequestMethod")
+    ]
+    params: InterpreterLocalCancelParams
+
+
+class InterpreterLocalPrepareRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/local/prepare"], Field(title="Interpreter/local/prepareRequestMethod")
+    ]
+    params: InterpreterLocalPrepareParams
+
+
+class InterpreterProviderListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/provider/list"], Field(title="Interpreter/provider/listRequestMethod")
+    ]
+    params: InterpreterProviderListParams
+
+
+class InterpreterHarnessListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/harness/list"], Field(title="Interpreter/harness/listRequestMethod")
+    ]
+    params: InterpreterHarnessListParams
+
+
+class InterpreterModelListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["interpreter/model/list"], Field(title="Interpreter/model/listRequestMethod")
+    ]
+    params: InterpreterModelListParams
 
 
 class ModelListRequest(BaseModel):
@@ -9951,6 +10175,67 @@ class ImageGenerationInputImage(BaseModel):
         str,
         Field(description="Lowercase SHA-256 of the file bytes read before image normalization."),
     ]
+
+
+class InterpreterHarness(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    config_name: Annotated[
+        InterpreterHarnessConfigName | None,
+        Field(
+            alias="configName",
+            description="Present on rebuilt servers. Older discovery responses only carried id.",
+        ),
+    ] = None
+    description: str
+    id: str | None = None
+    is_recommended: Annotated[bool, Field(alias="isRecommended")]
+    label: str
+
+
+class InterpreterHarnessListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[InterpreterHarness]
+
+
+class InterpreterLocalListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    engine_available: Annotated[bool, Field(alias="engineAvailable")]
+    models: list[InterpreterLocalModel]
+
+
+class InterpreterProvider(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    base_url: Annotated[str | None, Field(alias="baseUrl")] = None
+    configured: Annotated[
+        bool,
+        Field(
+            description="Configuration state only. No authentication or connectivity check is performed."
+        ),
+    ]
+    description: str
+    env_key: Annotated[
+        str | None, Field(alias="envKey", description="Environment variable name only.")
+    ] = None
+    id: str
+    is_current: Annotated[bool, Field(alias="isCurrent")]
+    is_default: Annotated[bool, Field(alias="isDefault")]
+    name: str
+    wire_api: Annotated[WireApiDto | None, Field(alias="wireApi")] = None
+
+
+class InterpreterProviderListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[InterpreterProvider]
 
 
 class ListMcpServerStatusParams(BaseModel):
@@ -13023,6 +13308,13 @@ class HookCompletedNotification(BaseModel):
     turn_id: Annotated[str | None, Field(alias="turnId")] = None
 
 
+class InterpreterModelListResponse(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    data: list[Model]
+
+
 class ListMcpServerStatusResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -15041,6 +15333,13 @@ class ClientRequest(
         | TurnSteerRequest
         | TurnInterruptRequest
         | ReviewStartRequest
+        | InterpreterLocalListRequest
+        | InterpreterLocalAcquireRequest
+        | InterpreterLocalCancelRequest
+        | InterpreterLocalPrepareRequest
+        | InterpreterProviderListRequest
+        | InterpreterHarnessListRequest
+        | InterpreterModelListRequest
         | ModelListRequest
         | AccountGatewayOAuthReadRequest
         | AccountGatewayOAuthLoginRequest
@@ -15154,6 +15453,13 @@ class ClientRequest(
         | TurnSteerRequest
         | TurnInterruptRequest
         | ReviewStartRequest
+        | InterpreterLocalListRequest
+        | InterpreterLocalAcquireRequest
+        | InterpreterLocalCancelRequest
+        | InterpreterLocalPrepareRequest
+        | InterpreterProviderListRequest
+        | InterpreterHarnessListRequest
+        | InterpreterModelListRequest
         | ModelListRequest
         | AccountGatewayOAuthReadRequest
         | AccountGatewayOAuthLoginRequest
@@ -15535,6 +15841,7 @@ class ServerNotification(
         | AccountRateLimitsUpdatedServerNotification
         | AppListUpdatedServerNotification
         | RemoteControlStatusChangedServerNotification
+        | InterpreterLocalProgressServerNotification
         | ExternalAgentConfigImportProgressServerNotification
         | ExternalAgentConfigImportCompletedServerNotification
         | FsChangedServerNotification
@@ -15626,6 +15933,7 @@ class ServerNotification(
         | AccountRateLimitsUpdatedServerNotification
         | AppListUpdatedServerNotification
         | RemoteControlStatusChangedServerNotification
+        | InterpreterLocalProgressServerNotification
         | ExternalAgentConfigImportProgressServerNotification
         | ExternalAgentConfigImportCompletedServerNotification
         | FsChangedServerNotification

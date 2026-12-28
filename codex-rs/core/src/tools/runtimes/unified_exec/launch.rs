@@ -1,5 +1,5 @@
 //! Reports terminal process-creation failures as command attempts without a process handle.
-//! Approval rejections retain their own lifecycle, and sandbox denials remain retryable.
+//! Approval rejections retain their own lifecycle, and only ordinary sandbox denials remain retryable.
 //! Session shutdown drains failure publications that outlive the caller.
 
 use crate::session::command_approval::CommandApproval;
@@ -11,8 +11,11 @@ use crate::tools::handlers::unified_exec::preparation::PreparedExecCommand;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
 use crate::unified_exec::UnifiedExecProcess;
+use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::SandboxErr;
 use codex_protocol::protocol::ExecCommandSource;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::Instrument;
 
 pub(super) async fn with_launch_failure_events(
@@ -21,8 +24,17 @@ pub(super) async fn with_launch_failure_events(
     ctx: &ToolCtx,
     command_approval: &mut CommandApproval,
 ) -> Result<UnifiedExecProcess, ToolError> {
-    let Err(ToolError::Rejected(message)) = &result else {
-        return result;
+    let message = match &result {
+        Err(ToolError::Rejected(message)) => Some(message.clone()),
+        Err(ToolError::Codex(err))
+            if matches!(
+                err.details(),
+                CodexErrorDetails::Sandbox(SandboxErr::BubblewrapSetup)
+            ) =>
+        {
+            None
+        }
+        _ => return result,
     };
     let plugin_attribution = if req.turn_environment.environment().is_remote() {
         let file_system = req
@@ -64,7 +76,6 @@ pub(super) async fn with_launch_failure_events(
     let session = Arc::clone(&ctx.session);
     let step_context = Arc::clone(&ctx.step_context);
     let call_id = ctx.call_id.clone();
-    let message = message.clone();
     // The failure write is registered, so the proposal can release its shutdown token.
     let (proposal_started_at_ms, _) = command_approval.handoff().unzip();
     // Dropping the join handle on cancellation leaves both lifecycle events running.
@@ -80,12 +91,18 @@ pub(super) async fn with_launch_failure_events(
         event_ctx.proposal_started_at_ms = proposal_started_at_ms;
         event_ctx.model_context = Some(&model_context);
         emitter.emit(event_ctx, ToolEventStage::Begin).await;
-        emitter
-            .emit(
-                event_ctx,
-                ToolEventStage::Failure(ToolEventFailure::Message(message)),
-            )
-            .await;
+        if let Some(message) = message {
+            emitter
+                .emit(
+                    event_ctx,
+                    ToolEventStage::Failure(ToolEventFailure::Message(message)),
+                )
+                .await;
+        } else {
+            emitter
+                .emit_sandbox_setup_failure(event_ctx, Duration::ZERO)
+                .await;
+        }
         drop(write);
     };
     if let Err(err) = tokio::spawn(publish.in_current_span()).await {
@@ -93,3 +110,7 @@ pub(super) async fn with_launch_failure_events(
     }
     result
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "setup_tests.rs"]
+mod setup_tests;

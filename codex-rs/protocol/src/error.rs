@@ -52,6 +52,12 @@ pub enum SandboxErr {
         network_policy_decision: Option<NetworkPolicyDecisionPayload>,
     },
 
+    /// A launcher diagnostic, distinct from a command that can request more access.
+    #[error(
+        "Request blocked. Bubblewrap reported a Linux sandbox setup failure. Check support for Bubblewrap and user namespaces or ask your administrator for help."
+    )]
+    BubblewrapSetup,
+
     /// Error from linux seccomp filter setup
     #[cfg(target_os = "linux")]
     #[error("seccomp setup error")]

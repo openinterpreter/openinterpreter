@@ -567,7 +567,9 @@ impl ToolOrchestrator {
 fn sandbox_outcome_from_tool_error(err: &ToolError) -> Option<&'static str> {
     match err {
         ToolError::Codex(err) => match err.details() {
-            CodexErrorDetails::Sandbox(SandboxErr::Denied { .. }) => Some("denied"),
+            CodexErrorDetails::Sandbox(SandboxErr::Denied { .. } | SandboxErr::BubblewrapSetup) => {
+                Some("denied")
+            }
             CodexErrorDetails::Sandbox(SandboxErr::Timeout { .. }) => Some("timed_out"),
             CodexErrorDetails::Sandbox(SandboxErr::Signal(_)) => Some("signal"),
             _ => None,

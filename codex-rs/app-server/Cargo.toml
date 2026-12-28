@@ -57,6 +57,7 @@ codex-external-agent-migration = { workspace = true }
 codex-features = { workspace = true }
 codex-multi-env-copy-file = { workspace = true }
 codex-goal-extension = { workspace = true }
+codex-gguf-cache = { workspace = true }
 codex-git-attribution = { workspace = true }
 codex-guardian-v2 = { workspace = true }
 codex-guardian-v3 = { workspace = true }
@@ -76,6 +77,7 @@ codex-utils-pty = { workspace = true }
 codex-backend-client = { workspace = true }
 codex-file-search = { workspace = true }
 codex-chatgpt = { workspace = true }
+codex-llama-server-runtime = { workspace = true }
 codex-login = { workspace = true }
 codex-runtime-agent-instance = { workspace = true }
 codex-image-generation-extension = { workspace = true }
@@ -89,6 +91,7 @@ codex-model-provider = { workspace = true }
 codex-model-provider-info = { workspace = true }
 codex-models-manager = { workspace = true }
 codex-prompts = { workspace = true }
+codex-provider-catalog = { workspace = true }
 codex-protocol = { workspace = true }
 codex-queue-extension = { workspace = true }
 codex-app-server-protocol = { workspace = true }

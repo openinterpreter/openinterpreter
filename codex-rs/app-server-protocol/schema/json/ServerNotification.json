@@ -2890,6 +2890,33 @@
       ],
       "type": "object"
     },
+    "InterpreterLocalProgressNotification": {
+      "properties": {
+        "downloadId": {
+          "type": "string"
+        },
+        "downloadedBytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "model": {
+          "type": "string"
+        },
+        "totalBytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "downloadId",
+        "downloadedBytes",
+        "model",
+        "totalBytes"
+      ],
+      "type": "object"
+    },
     "ItemCompletedNotification": {
       "properties": {
         "completedAtMs": {
@@ -8924,6 +8951,26 @@
         "params"
       ],
       "title": "RemoteControl/status/changedNotification",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "interpreter/local/progress"
+          ],
+          "title": "Interpreter/local/progressNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterLocalProgressNotification"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/local/progressNotification",
       "type": "object"
     },
     {

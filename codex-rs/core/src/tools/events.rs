@@ -29,6 +29,7 @@ use codex_protocol::protocol::ExecCommandStatus;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::PatchApplyStatus;
 use codex_protocol::protocol::TurnDiffEvent;
+use codex_protocol::protocol::WarningEvent;
 use codex_shell_command::parse_command::parse_command;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_with_token_budget;
@@ -507,6 +508,33 @@ impl ToolEmitter {
         }
     }
 
+    // Compact and grouped command views can hide output. Keep the guidance
+    // visible through the standard thread warning as well as the failed item.
+    pub(crate) async fn emit_sandbox_setup_failure(
+        &self,
+        mut ctx: ToolEventCtx<'_>,
+        duration: Duration,
+    ) {
+        ctx.sandbox_type = Some(codex_protocol::sandbox::SandboxType::LinuxSeccomp);
+        let output = ExecToolCallOutput {
+            duration,
+            ..crate::sandboxing::setup_failure_output()
+        };
+        self.emit(
+            ctx,
+            ToolEventStage::Failure(ToolEventFailure::Output(output)),
+        )
+        .await;
+        ctx.session
+            .send_event(
+                ctx.turn,
+                EventMsg::Warning(WarningEvent {
+                    message: SandboxErr::BubblewrapSetup.to_string(),
+                }),
+            )
+            .await;
+    }
+
     pub async fn begin(&self, ctx: ToolEventCtx<'_>) {
         self.emit(ctx, ToolEventStage::Begin).await;
     }
@@ -541,6 +569,12 @@ impl ToolEmitter {
                 (event, result)
             }
             Err(ToolError::Codex(err)) => match err.details() {
+                CodexErrorDetails::Sandbox(SandboxErr::BubblewrapSetup) => {
+                    self.emit_sandbox_setup_failure(ctx, Duration::ZERO).await;
+                    return Err(FunctionCallError::RespondToModel(
+                        SandboxErr::BubblewrapSetup.to_string(),
+                    ));
+                }
                 CodexErrorDetails::Sandbox(SandboxErr::Timeout { output }) => {
                     let output = output.as_ref().clone();
                     let response = self.format_exec_output_for_model(&output, ctx);

@@ -29,6 +29,7 @@ pub struct BundledProviderCatalogEntry {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct BundledProviderModelEntry {
     pub id: String,
+    pub gguf: Option<GgufArtifact>,
     pub display_name: String,
     pub description: Option<String>,
     #[serde(default)]
@@ -39,6 +40,17 @@ pub struct BundledProviderModelEntry {
     pub input_modalities: Vec<InputModality>,
     pub context_window: Option<i64>,
     pub priority: i32,
+}
+
+/// Pinned public file metadata. Missing values stay unusable without
+/// preventing the rest of the bundled catalogue from loading.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GgufArtifact {
+    pub revision: String,
+    pub filename: String,
+    pub expected_bytes: u64,
+    pub sha256: String,
 }
 
 #[derive(Deserialize)]

@@ -2,5 +2,9 @@ load("//:defs.bzl", "codex_rust_crate")
 
 codex_rust_crate(
     name = "chat-wire-compat",
+    compile_data = [
+        "src/advanced-v1.txt",
+        "src/simple-v1.txt",
+    ],
     crate_name = "codex_chat_wire_compat",
 )

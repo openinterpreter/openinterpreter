@@ -24,6 +24,8 @@ pub(crate) enum UnifiedExecError {
     StdinClosed,
     #[error("missing command line for unified exec request")]
     MissingCommandLine,
+    #[error("{}", codex_protocol::error::SandboxErr::BubblewrapSetup)]
+    BubblewrapSetup,
     #[error("Command denied by sandbox: {message}")]
     SandboxDenied {
         message: String,

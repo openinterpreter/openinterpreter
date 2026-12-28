@@ -1291,6 +1291,41 @@ client_request_definitions! {
         response: v2::ReviewStartResponse,
     },
 
+    InterpreterLocalList => "interpreter/local/list" {
+        params: v2::InterpreterLocalListParams,
+        serialization: None,
+        response: v2::InterpreterLocalListResponse,
+    },
+    InterpreterLocalAcquire => "interpreter/local/acquire" {
+        params: v2::InterpreterLocalAcquireParams,
+        serialization: None,
+        response: v2::InterpreterLocalAcquireResponse,
+    },
+    InterpreterLocalCancel => "interpreter/local/cancel" {
+        params: v2::InterpreterLocalCancelParams,
+        serialization: None,
+        response: v2::InterpreterLocalCancelResponse,
+    },
+    InterpreterLocalPrepare => "interpreter/local/prepare" {
+        params: v2::InterpreterLocalPrepareParams,
+        serialization: None,
+        response: v2::InterpreterLocalPrepareResponse,
+    },
+    InterpreterProviderList => "interpreter/provider/list" {
+        params: v2::InterpreterProviderListParams,
+        serialization: global_shared_read("config"),
+        response: v2::InterpreterProviderListResponse,
+    },
+    InterpreterHarnessList => "interpreter/harness/list" {
+        params: v2::InterpreterHarnessListParams,
+        serialization: global_shared_read("config"),
+        response: v2::InterpreterHarnessListResponse,
+    },
+    InterpreterModelList => "interpreter/model/list" {
+        params: v2::InterpreterModelListParams,
+        serialization: global_shared_read("config"),
+        response: v2::InterpreterModelListResponse,
+    },
     ModelList => "model/list" {
         params: v2::ModelListParams,
         serialization: None,
@@ -2255,6 +2290,7 @@ server_notification_definitions! {
     AccountRateLimitsUpdated => "account/rateLimits/updated" (v2::AccountRateLimitsUpdatedNotification),
     AppListUpdated => "app/list/updated" (v2::AppListUpdatedNotification),
     RemoteControlStatusChanged => "remoteControl/status/changed" (v2::RemoteControlStatusChangedNotification),
+    InterpreterLocalProgress => "interpreter/local/progress" (v2::InterpreterLocalProgressNotification),
     ExternalAgentConfigImportProgress => "externalAgentConfig/import/progress" (v2::ExternalAgentConfigImportProgressNotification),
     ExternalAgentConfigImportCompleted => "externalAgentConfig/import/completed" (v2::ExternalAgentConfigImportCompletedNotification),
     FsChanged => "fs/changed" (v2::FsChangedNotification),

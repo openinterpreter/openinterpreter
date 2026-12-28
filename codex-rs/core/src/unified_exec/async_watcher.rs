@@ -15,6 +15,7 @@ use super::process::UnifiedExecProcess;
 use super::take_plugin_metrics_sidecar;
 use crate::exec::MAX_EXEC_OUTPUT_DELTAS_PER_CALL;
 use crate::plugins::metrics::finish_and_track_measurements;
+use crate::sandboxing::LauncherPreview;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::events::ToolEmitter;
@@ -54,6 +55,9 @@ struct Buffer<const MAX_BYTES: usize = UNIFIED_EXEC_OUTPUT_DELTA_MAX_BYTES> {
 
 /// Spawn a background task that emits ExecCommandOutputDelta events on UTF‑8 boundaries.
 pub(crate) fn start_streaming_output(process: &UnifiedExecProcess, context: &UnifiedExecContext) {
+    let mut preview = (process.sandbox_type()
+        == Some(codex_protocol::sandbox::SandboxType::LinuxSeccomp))
+    .then(LauncherPreview::default);
     let mut receiver = process.output_receiver();
     let output_drained = process.output_drained_notify();
     let exit_token = process.cancellation_token();
@@ -100,7 +104,9 @@ pub(crate) fn start_streaming_output(process: &UnifiedExecProcess, context: &Uni
                         Err(RecvError::Closed) => break,
                     };
 
-                    output.push(chunk).await;
+                    if let Some(chunk) = LauncherPreview::filter(&mut preview, chunk) {
+                        output.push(chunk).await;
+                    }
                 }
             }
         }
@@ -117,7 +123,9 @@ pub(crate) fn start_streaming_output(process: &UnifiedExecProcess, context: &Uni
                     ) => break,
                 };
 
-                output.push(chunk).await;
+                if let Some(chunk) = LauncherPreview::filter(&mut preview, chunk) {
+                    output.push(chunk).await;
+                }
             }
         }
 
@@ -344,6 +352,13 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         process_id,
         plugin_attribution,
     );
+    // A slow launcher can exit after the initial publication window.
+    if sandbox_type.is_some_and(|kind| crate::sandboxing::bubblewrap_setup_failure(kind, &output)) {
+        emitter
+            .emit_sandbox_setup_failure(event_ctx, duration)
+            .await;
+        return;
+    }
     emitter
         .emit(
             event_ctx,

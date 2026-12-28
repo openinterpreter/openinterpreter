@@ -88,6 +88,7 @@ members = [
     "file-search",
     "file-watcher",
     "linux-sandbox",
+    "llama-server-runtime",
     "lmstudio",
     "login",
     "codex-mcp",
@@ -137,6 +138,7 @@ members = [
     "utils/audio",
     "utils/path-uri",
     "utils/cargo-bin",
+    "gguf-cache",
     "git-utils",
     "utils/cache",
     "utils/cached-str",
@@ -226,6 +228,7 @@ codex-code-mode-protocol = { path = "code-mode-protocol" }
 codex-code-mode-runtime = { path = "code-mode-runtime" }
 codex-plugin-host = { path = "plugin-host" }
 codex-home = { path = "codex-home" }
+codex-gguf-cache = { path = "gguf-cache" }
 codex-http-client = { path = "http-client" }
 codex-http-headers-helper = { path = "http-headers-helper" }
 codex-websocket-auth = { path = "websocket-auth" }
@@ -278,6 +281,7 @@ codex-history = { path = "history" }
 codex-keyring-store = { path = "keyring-store" }
 codex-linux-sandbox = { path = "linux-sandbox" }
 codex-lmstudio = { path = "lmstudio" }
+codex-llama-server-runtime = { path = "llama-server-runtime" }
 codex-login = { path = "login" }
 codex-mermaid = { path = "mermaid" }
 codex-message-history = { path = "message-history" }

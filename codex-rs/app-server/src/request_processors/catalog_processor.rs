@@ -3,10 +3,14 @@ use crate::model_catalog::ModelCatalog;
 use codex_config::ConfigPathContext;
 use codex_core::config::permission_profile_catalog;
 use codex_hooks::HookListEntryHandler;
+use codex_models_manager::manager::SharedModelsManager;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
+
+mod interpreter;
+pub(crate) mod local_models;
 
 #[derive(Clone)]
 pub(crate) struct CatalogRequestProcessor {
@@ -175,31 +179,39 @@ impl CatalogRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    /// Share active catalog reuse and temporary provider selection. Each route
+    /// decides separately whether it is allowed to refresh the selected catalog.
+    async fn model_list_source(
+        &self,
+        provider: Option<&str>,
+    ) -> std::io::Result<(Arc<Config>, SharedModelsManager)> {
+        let Some(provider_id) = provider else {
+            return self.model_catalog.current().await;
+        };
+        if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
+            return Ok(active);
+        }
+        let config = Arc::new(
+            self.config_manager
+                .load_non_project_config_with_provider(Some(provider_id))
+                .await?,
+        );
+        // A named catalog must not replace the default provider's disk cache.
+        let manager = self.thread_manager.temporary_models_manager_for_config(
+            &config,
+            &codex_models_manager::manager::ModelCatalogSettings::default(),
+        );
+        Ok((config, manager))
+    }
+
     pub(crate) async fn model_list(
         &self,
         params: ModelListParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (config, models_manager) = match params.model_provider.as_deref() {
-            None => self
-                .model_catalog
-                .current()
-                .await
-                .map_err(|err| config_load_error(&err))?,
-            Some(provider_id) => {
-                if let Some(active) = self.model_catalog.current_for_provider(provider_id).await {
-                    active
-                } else {
-                    let config =
-                        config_for_provider(&self.config_manager, Some(provider_id)).await?;
-                    // A named catalog must not replace the default provider's disk cache.
-                    let manager = self.thread_manager.temporary_models_manager_for_config(
-                        &config,
-                        &codex_models_manager::manager::ModelCatalogSettings::default(),
-                    );
-                    (config, manager)
-                }
-            }
-        };
+        let (config, models_manager) = self
+            .model_list_source(params.model_provider.as_deref())
+            .await
+            .map_err(|err| config_load_error(&err))?;
         // Gate the same provider used by the catalog, including when its model cache is warm.
         // Resolving credentials may refresh them, but explicit host policy prevents browser login.
         if let Some(gateway) = codex_model_provider::create_model_provider(

@@ -33,6 +33,10 @@ struct StreamingOutputHarness {
 }
 
 async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
+    streaming_output_for_backend(SandboxType::None).await
+}
+
+async fn streaming_output_for_backend(kind: SandboxType) -> anyhow::Result<StreamingOutputHarness> {
     let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
     let (stdout_tx, stdout_rx) = tokio::sync::broadcast::channel::<Vec<u8>>(8);
     let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<i32>();
@@ -47,7 +51,7 @@ async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
         #[cfg(windows)]
         tty: false,
     });
-    let process = Arc::new(UnifiedExecProcess::from_spawned(spawned, SandboxType::None).await?);
+    let process = Arc::new(UnifiedExecProcess::from_spawned(spawned, kind).await?);
     let (session, turn, rx_event) = make_session_and_context_with_rx().await;
     let context = UnifiedExecContext::new(
         session,
@@ -65,6 +69,76 @@ async fn streaming_output_harness() -> anyhow::Result<StreamingOutputHarness> {
         context,
         rx_event,
     })
+}
+
+#[tokio::test(start_paused = true)]
+async fn sandbox_setup_slow_launcher_redacts_split_output() -> anyhow::Result<()> {
+    use crate::unified_exec::UnifiedExecError;
+    use codex_protocol::error::SandboxErr;
+
+    let StreamingOutputHarness {
+        process,
+        stdout_tx,
+        exit_tx,
+        output_buffer,
+        context,
+        rx_event,
+    } = streaming_output_for_backend(SandboxType::LinuxSeccomp).await?;
+    start_streaming_output(&process, &context);
+    let cwd = context
+        .step_context
+        .environments
+        .resolve_env(None)
+        .unwrap()
+        .cwd()
+        .clone();
+    let watcher = tokio::spawn(exit_watcher(
+        Arc::clone(&process),
+        &context,
+        vec!["synthetic".to_owned()],
+        cwd,
+        123,
+        None,
+        output_buffer,
+        Instant::now(),
+        None,
+        None,
+        None,
+    ));
+    stdout_tx.send(b"bwr".to_vec())?;
+    stdout_tx.send(b"ap: No permissions to create a new namespace, see ".to_vec())?;
+    stdout_tx.send(b"/synthetic/private\n".to_vec())?;
+    drop(stdout_tx);
+    exit_tx.send(1).unwrap();
+    watcher.await?;
+    assert!(matches!(
+        process.check_for_sandbox_denial().await,
+        Err(UnifiedExecError::BubblewrapSetup)
+    ));
+    let mut completed = 0;
+    let mut warnings = 0;
+    while let Ok(event) = rx_event.try_recv() {
+        match event.msg {
+            EventMsg::ExecCommandOutputDelta(_) => panic!("unexpected launcher preview"),
+            EventMsg::ItemCompleted(item) => {
+                let TurnItem::CommandExecution(end) = item.item else {
+                    continue;
+                };
+                assert_eq!(end.status, CommandExecutionStatus::Failed);
+                assert_eq!(
+                    end.aggregated_output,
+                    Some(SandboxErr::BubblewrapSetup.to_string())
+                );
+                completed += 1;
+            }
+            EventMsg::Warning(w) if w.message == SandboxErr::BubblewrapSetup.to_string() => {
+                warnings += 1
+            }
+            _ => {}
+        }
+    }
+    assert_eq!((completed, warnings), (1, 1));
+    Ok(())
 }
 
 #[test_case::test_case(true; "exit_during_verification")]

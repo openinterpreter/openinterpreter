@@ -1220,6 +1220,14 @@ impl UnifiedExecProcessManager {
             }
         };
 
+        // A poll can collect the exit of a slow launcher after the initial yield.
+        if let (Some(kind), Some(code)) = (process.sandbox_type(), exit_code)
+            && !process.timed_out()
+            && crate::sandboxing::bubblewrap_setup_text(kind, code, &collected.text)
+        {
+            return Err(UnifiedExecError::BubblewrapSetup);
+        }
+
         let response = ExecCommandToolOutput {
             event_call_id,
             chunk_id,
@@ -1464,6 +1472,10 @@ impl UnifiedExecProcessManager {
         .await
         .map_err(|err| match err {
             UnifiedExecError::Cancelled => ToolError::Codex(CodexErr::TurnAborted),
+            UnifiedExecError::BubblewrapSetup => {
+                // Setup failures must never enter the permission-denial escalation path.
+                ToolError::Codex(CodexErr::Sandbox(SandboxErr::BubblewrapSetup))
+            }
             UnifiedExecError::SandboxDenied { output, .. } => {
                 ToolError::Codex(CodexErr::Sandbox(SandboxErr::Denied {
                     output: Box::new(output),
@@ -1660,6 +1672,9 @@ impl UnifiedExecProcessManager {
                             && context.cancellation_token.is_cancelled() =>
                     {
                         UnifiedExecError::Cancelled
+                    }
+                    CodexErrorDetails::Sandbox(SandboxErr::BubblewrapSetup) => {
+                        UnifiedExecError::BubblewrapSetup
                     }
                     CodexErrorDetails::Sandbox(SandboxErr::Denied { output, .. }) => {
                         let output = output.as_ref().clone();

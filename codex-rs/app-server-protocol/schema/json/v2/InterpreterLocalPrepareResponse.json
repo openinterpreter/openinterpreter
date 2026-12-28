@@ -1,0 +1,13 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "ready": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "ready"
+  ],
+  "title": "InterpreterLocalPrepareResponse",
+  "type": "object"
+}

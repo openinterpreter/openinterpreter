@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "InterpreterLocalModel": {
+      "properties": {
+        "displayName": {
+          "type": "string"
+        },
+        "downloaded": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "sizeBytes": {
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "displayName",
+        "downloaded",
+        "id",
+        "sizeBytes"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "engineAvailable": {
+      "type": "boolean"
+    },
+    "models": {
+      "items": {
+        "$ref": "#/definitions/InterpreterLocalModel"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "engineAvailable",
+    "models"
+  ],
+  "title": "InterpreterLocalListResponse",
+  "type": "object"
+}

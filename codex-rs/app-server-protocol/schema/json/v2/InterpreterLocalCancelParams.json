@@ -1,0 +1,14 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "downloadId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "downloadId"
+  ],
+  "title": "InterpreterLocalCancelParams",
+  "type": "object"
+}

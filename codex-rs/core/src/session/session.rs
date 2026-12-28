@@ -1027,6 +1027,10 @@ impl Session {
                 ));
             }
         };
+        let local_chat =
+            crate::client::local::is_native(&config, session_configuration.provider.info())?
+                .then(|| agent_control.runtime().local_chat(&config))
+                .transpose()?;
         let required_cyber_access_programs =
             thread_extension_init.get::<crate::cyber_access_program::RequiredCyberAccessPrograms>();
         let inherited_session_id = thread_extension_init
@@ -2082,6 +2086,7 @@ impl Session {
                 workspace_routing.as_ref().clone(),
                 extensions.model_request_contributors().to_vec(),
             )
+            .with_local_runtime(local_chat)
             .with_guardian_reply_rendering(
                 thread_extension_data
                     .get::<crate::client::QuoteGuardianReplies>()

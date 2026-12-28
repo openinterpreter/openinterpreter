@@ -16,15 +16,21 @@ workspace = true
 bytes = { workspace = true }
 codex-api = { workspace = true }
 codex-client = { workspace = true }
+codex-llama-server-runtime = { path = "../llama-server-runtime" }
+codex-model-provider-info = { workspace = true }
 codex-protocol = { workspace = true }
 eventsource-stream = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
+reqwest = { version = "0.12", default-features = false }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
 pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

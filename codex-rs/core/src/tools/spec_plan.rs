@@ -220,6 +220,36 @@ pub(crate) fn build_tool_router(
         wait_agent_timeouts: wait_agent_timeout_options(turn_context),
     };
     add_core_tool_sources(&context, &mut registry);
+    if turn_context.requests_terminus() || turn_context.uses_minimal_harness(&model_info.slug) {
+        let terminus = if turn_context.requests_terminus() {
+            let native = std::mem::replace(
+                &mut registry,
+                ToolRegistry::with_tool_policy(Arc::clone(&tool_policy)),
+            );
+            Some(Arc::new(assemble_tool_router(
+                turn_context,
+                model_info,
+                native,
+                Vec::new(),
+                ToolMode::Direct,
+                BTreeMap::new(),
+                /*exec_definitions*/ None,
+            )?))
+        } else {
+            None
+        };
+        // Host-supplied tools remain available in mixed sessions, too.
+        append_dynamic_tool_runtimes(dynamic_tools, &mut registry);
+        let mut router = finalize_tool_router(
+            turn_context,
+            model_info,
+            registry,
+            Vec::new(),
+            &session.services.tool_search_handler_cache,
+        )?;
+        router.terminus = terminus;
+        return Ok(router);
+    }
 
     let registered_mcp_tools = session.services.mcp_handler_cache.append_mcp_tools(
         mcp,
@@ -1452,6 +1482,22 @@ fn add_core_tool_sources(context: &CoreToolPlanContext<'_>, registry: &mut ToolR
     }
 
     add_shell_tools(context, registry);
+    if context.turn_context.requests_terminus() {
+        return;
+    }
+    if context
+        .turn_context
+        .uses_minimal_harness(&context.model_info.slug)
+    {
+        // Use the same policy-filtered registry, managed sandbox gate above
+        // and patch executor as the full plan, including for fallback models.
+        let multiple = matches!(
+            tool_environment_mode(context.environments),
+            ToolEnvironmentMode::Multiple
+        );
+        registry.add(ApplyPatchHandler::new(multiple));
+        return;
+    }
     add_mcp_resource_tools(context, registry);
     add_core_utility_tools(context, registry, id_only_context);
     add_collaboration_tools(context, registry);
@@ -1529,7 +1575,12 @@ fn add_shell_tools(context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistr
                 .is_some_and(|shell| shell.shell_type == crate::shell::ShellType::PowerShell)
         }),
     };
-    if features.enabled(Feature::UnifiedExec) {
+    if turn_context.requests_terminus() {
+        // No resumable shell or stdin channel for subsequent unreviewed commands.
+        if tool_environment_mode(context.environments) == ToolEnvironmentMode::Single {
+            registry.add(ExecCommandHandler::one_shot(options));
+        }
+    } else if features.enabled(Feature::UnifiedExec) {
         registry.add(ExecCommandHandler::new(options));
         registry.add(WriteStdinHandler);
     } else {

@@ -1945,6 +1945,116 @@
       },
       "type": "object"
     },
+    "InterpreterHarnessListParams": {
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "type": "object"
+    },
+    "InterpreterLocalAcquireParams": {
+      "additionalProperties": false,
+      "properties": {
+        "downloadId": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "downloadId",
+        "model"
+      ],
+      "type": "object"
+    },
+    "InterpreterLocalCancelParams": {
+      "additionalProperties": false,
+      "properties": {
+        "downloadId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "downloadId"
+      ],
+      "type": "object"
+    },
+    "InterpreterLocalListParams": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "description": "Omit for discovery. When present, only this exact catalog ID is checked.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "InterpreterLocalPrefix": {
+      "enum": [
+        "simple-v1",
+        "advanced-v1"
+      ],
+      "type": "string"
+    },
+    "InterpreterLocalPrepareParams": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prefix": {
+          "$ref": "#/definitions/InterpreterLocalPrefix"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
+    "InterpreterModelListParams": {
+      "properties": {
+        "includeHidden": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "modelProvider": {
+          "description": "Omit to use the active provider.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InterpreterProviderListParams": {
+      "properties": {
+        "includeUnconfigured": {
+          "description": "Include bundled presets as well as configured providers. Defaults to true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "LegacyAppPathString": {
       "type": "string"
     },
@@ -8365,6 +8475,174 @@
         "params"
       ],
       "title": "Review/startRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/local/list"
+          ],
+          "title": "Interpreter/local/listRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterLocalListParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/local/listRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/local/acquire"
+          ],
+          "title": "Interpreter/local/acquireRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterLocalAcquireParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/local/acquireRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/local/cancel"
+          ],
+          "title": "Interpreter/local/cancelRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterLocalCancelParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/local/cancelRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/local/prepare"
+          ],
+          "title": "Interpreter/local/prepareRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterLocalPrepareParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/local/prepareRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/provider/list"
+          ],
+          "title": "Interpreter/provider/listRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterProviderListParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/provider/listRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/harness/list"
+          ],
+          "title": "Interpreter/harness/listRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterHarnessListParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/harness/listRequest",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "enum": [
+            "interpreter/model/list"
+          ],
+          "title": "Interpreter/model/listRequestMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/InterpreterModelListParams"
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "title": "Interpreter/model/listRequest",
       "type": "object"
     },
     {

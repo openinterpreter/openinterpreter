@@ -44,6 +44,73 @@ use tempfile::tempdir;
 use toml::Value as TomlValue;
 
 #[tokio::test]
+async fn interpreter_harness_loads_unresolved_selection() -> anyhow::Result<()> {
+    use codex_config::harness::Harness;
+    let home = tempdir()?;
+    for (text, expected) in [
+        ("model = 'vendor/coder'", Harness::Auto),
+        ("harness = 'minimal'", Harness::Minimal),
+        ("harness = 'codex'", Harness::Codex),
+        ("harness = 'terminus'", Harness::Terminus),
+    ] {
+        let config = load_base_toml(home.abs(), text).await?;
+        assert_eq!(config.harness, expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn interpreter_harness_new_local_thread_starts_minimal() -> anyhow::Result<()> {
+    use crate::StartThreadOptions;
+    use crate::ThreadManager;
+    use crate::config::config_fixture::load_base_config_in_cwd;
+    use crate::harness::MINIMAL_INSTRUCTIONS;
+    use crate::session::turn::build_prompt;
+    use codex_config::harness::Harness;
+    use codex_login::CodexAuth;
+    use tokio_util::sync::CancellationToken;
+
+    // Exercise startup and the first real step without requesting inference.
+    let home = tempdir()?;
+    let model = "Qwen/Qwen2.5-Coder-0.5B-Instruct-GGUF:Q4_K_M";
+    let config = load_base_config_in_cwd(
+        home.abs(),
+        home.path(),
+        ConfigToml {
+            model_provider: Some("local".into()),
+            model: Some(model.into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let manager = ThreadManager::with_models_provider_and_home_for_tests(
+        CodexAuth::from_api_key("synthetic"),
+        config.model_provider.clone(),
+        home.path().to_owned(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+    );
+    let started = manager
+        .start_thread(StartThreadOptions::new(config))
+        .await?;
+    let session = &started.thread.session;
+    let turn = session.new_default_turn().await;
+    assert_eq!(turn.config.harness, Harness::Auto);
+    assert_eq!(turn.config.model_provider_id, "local");
+    let step = session
+        .capture_step_context(turn, &CancellationToken::new())
+        .await?;
+    assert_eq!(step.settings.model_info.slug, model);
+    let base = session.get_prompt_base_instructions().await;
+    let prompt = build_prompt(Vec::new(), &step, base, false);
+    assert_eq!(prompt.base_instructions.text, MINIMAL_INSTRUCTIONS);
+    assert!(step.tool_router.terminus.is_none());
+    assert!(prompt.tools.iter().any(|tool| tool.name() == "apply_patch"));
+    assert!(!home.path().join("models").exists());
+    started.thread.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_resolves_thread_unload_delay() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
     for (toml, seconds) in [

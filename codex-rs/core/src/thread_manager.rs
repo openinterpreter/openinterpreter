@@ -715,6 +715,7 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
 /// `Arc` reference that can be downgraded to by `LocalAgentControl` while preventing every single
 /// function to require an `Arc<&Self>`.
 pub(crate) struct ThreadManagerState {
+    pub(crate) local_chat: crate::client::local::SharedRuntime,
     /// Keep approved changes in order through the optional write to the shared config.
     pub(crate) settings_update: Semaphore,
     // Eviction updates this registry and residency together, locking the registry first.
@@ -770,6 +771,11 @@ pub fn local_agent_graph_store_from_state_db(
 }
 
 impl ThreadManager {
+    /// Read-only status of this manager's own Local child after policy admission.
+    pub async fn local_model_live(&self, home: &std::path::Path, id: &str) -> bool {
+        self.state.local_chat.verified_live(home, id).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &Config,
@@ -825,6 +831,7 @@ impl ThreadManager {
             };
         Self {
             state: Arc::new(ThreadManagerState {
+                local_chat: Default::default(),
                 settings_update: Semaphore::new(/*permits*/ 1),
                 threads: ThreadRegistry::default(),
                 guardian_policy_loader: None,
@@ -1073,6 +1080,7 @@ impl ThreadManager {
         let agent_graph_store = local_agent_graph_store_from_state_db(state_db.as_ref());
         Self {
             state: Arc::new(ThreadManagerState {
+                local_chat: Default::default(),
                 settings_update: Semaphore::new(/*permits*/ 1),
                 runtime_auth,
                 threads: ThreadRegistry::default(),
@@ -1915,6 +1923,33 @@ impl ThreadManager {
             .await
     }
 
+    /// Best-effort engine startup for an explicit built-in Local selection.
+    /// The desktop host checks offline device policy before calling this.
+    /// No thread, history, user prompt or model request is created.
+    pub async fn prepare_local_engine(
+        &self,
+        config: &Config,
+        model: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        self.prepare_local_engine_with_prefix(config, model, None, cancel)
+            .await
+    }
+
+    /// A matching opt-in can prefill one fixed system message without a thread.
+    pub async fn prepare_local_engine_with_prefix(
+        &self,
+        config: &Config,
+        model: &str,
+        prefix: Option<codex_chat_wire_compat::local::LocalPrefix>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        self.state
+            .local_chat
+            .prepare(config, model, prefix, cancel)
+            .await
+    }
+
     /// Tries to shut down all tracked threads concurrently within the provided timeout.
     /// Threads that complete shutdown are removed from the manager; incomplete shutdowns
     /// remain tracked so callers can retry or inspect them later.
@@ -1949,6 +1984,7 @@ impl ThreadManager {
             }
         }
 
+        self.state.local_chat.shutdown().await;
         let mut tracked_threads = self.state.threads.write().await;
         for thread_id in &report.completed {
             ThreadRegistry::remove(&mut tracked_threads, thread_id);

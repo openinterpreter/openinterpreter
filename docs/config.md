@@ -1,4 +1,11 @@
-# Configuration
+# Interpreter Code configuration
+
+The default file is `~/.openinterpreter/config.toml`. Set `INTERPRETER_HOME`
+to an existing directory to choose a different home. For model and tool
+selection, see [harness defaults and overrides](harness.md). The
+[generated schema](../codex-rs/core/config.schema.json) covers this branch.
+
+The following links describe shared settings in upstream OpenAI Codex.
 
 For basic configuration instructions, see [this documentation](https://developers.openai.com/codex/config-basic).
 

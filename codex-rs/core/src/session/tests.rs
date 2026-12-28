@@ -363,6 +363,8 @@ impl StepContext {
 #[path = "dynamic_tools_tests.rs"]
 mod dynamic_tools_tests;
 mod guardian_tests;
+#[path = "harness_tests.rs"]
+mod harness_tests;
 
 fn user_message(text: &str) -> ResponseItem {
     ResponseItem::Message {
@@ -11478,6 +11480,8 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
             CodexAuth::from_api_key("Test API Key"),
             Vec::new(),
             |config| {
+                // This test exercises upstream model templates with synthetic model IDs.
+                config.harness = codex_config::harness::Harness::Codex;
                 config.features.enable(Feature::TokenBudget).unwrap();
                 config.features.enable(Feature::IncrementalTools).unwrap();
             },

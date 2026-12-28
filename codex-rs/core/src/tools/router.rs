@@ -102,6 +102,9 @@ pub(crate) fn tool_log_payload<'a>(
 
 /// One finalized tool plan: its advertised surfaces and matching executable runtimes.
 pub struct ToolRouter {
+    // Only the completed Terminus action decoder can use this policy-filtered
+    // one-shot plan. No direct model call can select its executor.
+    pub(crate) terminus: Option<Arc<ToolRouter>>,
     registry: ToolRegistry,
     model_visible_specs: Arc<[ToolSpec]>,
     tool_mode: ToolMode,
@@ -152,6 +155,7 @@ impl ToolRouter {
         child_management_tools: &[ToolName],
     ) -> Self {
         let mut router = Self {
+            terminus: None,
             registry,
             model_visible_specs: model_visible_specs.into(),
             tool_mode,

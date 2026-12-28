@@ -1,0 +1,24 @@
+[package]
+name = "codex-llama-server-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+codex-gguf-cache = { workspace = true }
+# Readiness uses plain HTTP to a single numeric loopback address.
+reqwest = { version = "0.12", default-features = false }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[build-dependencies]
+cc = "1"

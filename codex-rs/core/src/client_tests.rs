@@ -1,3 +1,5 @@
+#[path = "client_local_tests.rs"]
+mod local_tests;
 #[path = "client_runtime_auth_tests.rs"]
 mod runtime_auth_tests;
 
@@ -124,6 +126,15 @@ fn test_model_client_with_ids(
     context_ids: ThreadContextIds,
 ) -> ModelClient {
     let provider = create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
+    test_model_client_with_provider(thread_id, session_source, context_ids, provider)
+}
+
+fn test_model_client_with_provider(
+    thread_id: ThreadId,
+    session_source: SessionSource,
+    context_ids: ThreadContextIds,
+    provider: ModelProviderInfo,
+) -> ModelClient {
     ModelClient::new(
         codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
