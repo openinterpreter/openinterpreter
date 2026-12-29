@@ -35767,40 +35767,6 @@
       "sort_priority": 100,
       "models": [
         {
-          "id": "deepseek-v4-flash",
-          "display_name": "DeepSeek V4 Flash",
-          "description": "deepseek-flash \u2022 Reasoning \u2022 Tool calling",
-          "reasoning": true,
-          "input_modalities": [
-            "text"
-          ],
-          "context_window": 1000000,
-          "priority": 0
-        },
-        {
-          "id": "Qwen3.6-35B-A3B",
-          "display_name": "Qwen3.6-35B-A3B",
-          "description": "qwen \u2022 Reasoning \u2022 Tool calling \u2022 Image input \u2022 Video input",
-          "reasoning": true,
-          "input_modalities": [
-            "text",
-            "image"
-          ],
-          "context_window": 256000,
-          "priority": 1
-        },
-        {
-          "id": "qwen3.7-max",
-          "display_name": "Qwen3.7-Max",
-          "description": "qwen3.7-max \u2022 Reasoning \u2022 Tool calling",
-          "reasoning": true,
-          "input_modalities": [
-            "text"
-          ],
-          "context_window": 256000,
-          "priority": 2
-        },
-        {
           "id": "deepseek-v4-pro",
           "display_name": "DeepSeek V4 Pro",
           "description": "deepseek-thinking \u2022 Reasoning \u2022 Tool calling",
@@ -35810,41 +35776,6 @@
           ],
           "context_window": 1000000,
           "priority": 3
-        },
-        {
-          "id": "Qwen3.5-397B-A17B",
-          "display_name": "Qwen3.5-397B-A17B",
-          "description": "qwen \u2022 Reasoning \u2022 Tool calling \u2022 Image input \u2022 Video input",
-          "reasoning": true,
-          "input_modalities": [
-            "text",
-            "image"
-          ],
-          "context_window": 262144,
-          "priority": 4
-        },
-        {
-          "id": "Kimi-K2.6",
-          "display_name": "Kimi-K2.6",
-          "description": "kimi-k2 \u2022 Reasoning \u2022 Tool calling \u2022 Image input \u2022 Video input",
-          "reasoning": true,
-          "input_modalities": [
-            "text",
-            "image"
-          ],
-          "context_window": 262144,
-          "priority": 5
-        },
-        {
-          "id": "GLM-5.1",
-          "display_name": "GLM-5.1",
-          "description": "glm \u2022 Reasoning \u2022 Tool calling",
-          "reasoning": true,
-          "input_modalities": [
-            "text"
-          ],
-          "context_window": 202752,
-          "priority": 6
         }
       ]
     },
