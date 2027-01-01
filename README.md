@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://www.openinterpreter.com/blog/open-interpreter?utm_source=github&amp;utm_medium=referral&amp;utm_campaign=readme&amp;utm_content=hero_image">
-    <img alt="Open Interpreter running in a terminal" src="docs-site/assets/open-interpreter-terminal-hero.png" width="100%" />
+    <img alt="Open Interpreter running in a terminal" src="https://www.openinterpreter.com/open-interpreter-social.jpg" width="100%" />
   </a>
 </p>
 
@@ -80,8 +80,8 @@ binary override:
 Open Interpreter speaks the same Codex exec protocol. See the [SDK guide](https://www.openinterpreter.com/docs/terminal/sdk) and run `scripts/test-codex-sdk-compat.sh` for a local, provider-free compatibility check.
 
 Want a small browser UI over raw Open Interpreter? Start with the
-[local streaming web chat guide](docs/streaming-web-chat.md). For a complete
-desktop, browser, or headless client, use
+[local streaming web chat guide](https://www.openinterpreter.com/docs/terminal/streaming-web-chat).
+For a complete desktop, browser, or headless client, use
 [Interpreter Workstation](https://github.com/openinterpreter/interpreter-workstation).
 
 ## Portable by default
@@ -98,8 +98,8 @@ not yet have a practical shared standard. Legacy product-specific skill
 directories remain readable for compatibility, but new skills belong in
 `.agents/skills` or `~/.agents/skills`.
 
-See the [portability guide](docs/portability.md) for the current boundary and
-the rules for evolving it.
+The [portability guide](https://www.openinterpreter.com/docs/terminal/portability)
+explains which files agents share and where to put new settings.
 
 ## Computer Use
 
@@ -132,9 +132,10 @@ Open Interpreter ships with a QA skill that lets any model operate and test inte
   - [Z.AI, GLM, and ZCode](https://www.openinterpreter.com/docs/terminal/zai-glm?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=zai_glm_docs)
 - [Agent Client Protocol](https://www.openinterpreter.com/docs/terminal/acp)
 - [Codex SDK](https://www.openinterpreter.com/docs/terminal/sdk)
-- [Portability](https://github.com/openinterpreter/openinterpreter/blob/main/docs/portability.md)
+- [Portability](https://www.openinterpreter.com/docs/terminal/portability)
 - [Sandbox & approvals](https://www.openinterpreter.com/docs/terminal/sandbox?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=sandbox_approvals)
-- [Branding a distribution fork](FORK_BRANDING.md)
+- To brand a distribution fork, copy and edit the [example brand file](brand/examples/example-fork.toml).
+  Set `BRAND_FILE` to the path of your copy relative to the repository root when building.
 
 Provider and model membership is generated, not maintained as Rust lists. From
 `codex-rs`, refresh all hosted providers with
